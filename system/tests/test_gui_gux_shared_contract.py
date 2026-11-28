@@ -173,13 +173,13 @@ class TestPinnedKitManifest(unittest.TestCase):
         manifest = get_pinned_kit_manifest()
         self.assertTrue(manifest.get("verified"), f"Manifest failed: {manifest.get('error')}")
         self.assertEqual(manifest.get("schema"), "ellmos-system-gui.kit-manifest.v1")
-        self.assertEqual(manifest.get("pinned_source_commit"), "6dc137ee88dc232f8de230a0a59347b6e29ee260")
+        self.assertEqual(manifest.get("pinned_source_commit"), "81ba52149f1636c1a6265f25e66f618b8ff7a99a")
         self.assertEqual(manifest.get("version"), "0.2.42")
         self.assertEqual(manifest.get("expected_page_count"), 52)
-        self.assertEqual(manifest.get("release_archive"), "ellmos-system-gui-0.2.42-6dc137ee88dc.zip")
+        self.assertEqual(manifest.get("release_archive"), "ellmos-system-gui-0.2.42-81ba52149f16.zip")
         self.assertEqual(
             manifest.get("release_archive_sha256"),
-            "121af47effcd199ac8e644e4af0f6b66b4750cee089c18b17c4a8048a340f2c7",
+            "c577b456570300eb6052540130d17c6a91ded34911c84edfaa048c6ebe35ce0c",
         )
 
     def test_dist_manifest_verification_against_local_repo(self):
@@ -190,7 +190,7 @@ class TestPinnedKitManifest(unittest.TestCase):
         dist_path = Path(configured)
         self.assertTrue(dist_path.is_dir(), "Explicit release distribution must exist")
         if dist_path.is_dir():
-            verification = verify_installed_dist(dist_path, expected_commit="6dc137ee88dc232f8de230a0a59347b6e29ee260")
+            verification = verify_installed_dist(dist_path, expected_commit="81ba52149f1636c1a6265f25e66f618b8ff7a99a")
             self.assertTrue(verification["installed"])
             self.assertTrue(verification["verified"])
             self.assertEqual(verification["reason_code"], "verified")
@@ -266,7 +266,7 @@ class TestGuiServerEndpoints(unittest.TestCase):
         dist_path = Path(configured)
         self.assertTrue(dist_path.is_dir())
         manifest = json.loads((dist_path / "dist-manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["source_commit"], "6dc137ee88dc232f8de230a0a59347b6e29ee260")
+        self.assertEqual(manifest["source_commit"], "81ba52149f1636c1a6265f25e66f618b8ff7a99a")
         self.assertIn("page-reads.v1.json", manifest["files"])
         pages = [name for name in manifest["files"] if name.endswith(".html")]
         self.assertEqual(len(pages), 52)
@@ -305,7 +305,7 @@ class TestGuiServerEndpoints(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         self.assertEqual(data.get("schema"), "ellmos-system-gui.kit-manifest.v1")
-        self.assertEqual(data.get("pinned_source_commit"), "6dc137ee88dc232f8de230a0a59347b6e29ee260")
+        self.assertEqual(data.get("pinned_source_commit"), "81ba52149f1636c1a6265f25e66f618b8ff7a99a")
         self.assertIn("installed_dist", data)
 
     def test_route_gui_architecture_concepts(self):
@@ -323,7 +323,7 @@ class TestGuiServerEndpoints(unittest.TestCase):
         data = resp.json()
         self.assertEqual(data.get("schema"), "ellmos.gui.capabilities.v1")
         self.assertIn("kit", data)
-        self.assertEqual(data["kit"].get("revision"), "6dc137ee88dc232f8de230a0a59347b6e29ee260")
+        self.assertEqual(data["kit"].get("revision"), "81ba52149f1636c1a6265f25e66f618b8ff7a99a")
         self.assertIn("brand", data)
         self.assertIn("modules", data)
 

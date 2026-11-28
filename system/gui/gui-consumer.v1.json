@@ -5,8 +5,8 @@
   "status": "pinned_release",
   "source": {
     "repository": "ellmos-ai/ellmos-system-gui",
-    "commit": "6dc137ee88dc232f8de230a0a59347b6e29ee260",
-    "archive_sha256": "121af47effcd199ac8e644e4af0f6b66b4750cee089c18b17c4a8048a340f2c7",
+    "commit": "81ba52149f1636c1a6265f25e66f618b8ff7a99a",
+    "archive_sha256": "c577b456570300eb6052540130d17c6a91ded34911c84edfaa048c6ebe35ce0c",
     "dist_manifest_schema": "ellmos-system-gui.dist.v1"
   },
   "required_backend_routes": [
@@ -15,7 +15,7 @@
     "/api/gui/capabilities"
   ],
   "installation_evidence": "Verify the served dist-manifest source_commit and every file hash against the pinned release artifact at deployment. A pin alone does not prove a live installation.",
-  "pinned_source_commit": "6dc137ee88dc232f8de230a0a59347b6e29ee260",
-  "release_archive": "ellmos-system-gui-0.2.42-6dc137ee88dc.zip",
-  "release_archive_sha256": "121af47effcd199ac8e644e4af0f6b66b4750cee089c18b17c4a8048a340f2c7"
+  "pinned_source_commit": "81ba52149f1636c1a6265f25e66f618b8ff7a99a",
+  "release_archive": "ellmos-system-gui-0.2.42-81ba52149f16.zip",
+  "release_archive_sha256": "c577b456570300eb6052540130d17c6a91ded34911c84edfaa048c6ebe35ce0c"
 }
