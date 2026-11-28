@@ -334,7 +334,7 @@ def ocean_inventory(roots: list[Path] | None = None) -> dict:
                     "runtime_active": None, "evidence": "manifest_present" if revision else "repository_present",
                     "path": str(folder)})
                 declared_ui = _declared_module_ui(meta)
-                if declared_ui is not None:
+                if declared_ui is not None and meta.get("id") == folder.name:
                     result["items"][-1]["declared_ui"] = declared_ui
         except OSError as exc:
             result["errors"].append({"source": str(root), "reason": type(exc).__name__})

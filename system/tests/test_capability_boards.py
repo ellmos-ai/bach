@@ -92,6 +92,18 @@ def test_software_files_do_not_claim_installed_runtime(tmp_path):
     assert item["installed"] is None and item["runtime_active"] is None
 
 
+def test_ocean_inventory_binds_declared_ui_to_manifest_identity(tmp_path):
+    for folder, module_id in (("ellmos-talk", "ellmos-talk"), ("renamed", "ellmos-talk")):
+        write_json(tmp_path / folder / "ellmos-module.v2.json", {
+            "schema": "ellmos.module.v2",
+            "id": module_id,
+            "ui": {"agent_only": False, "surfaces": ["/chat"]},
+        })
+    rows = {item["id"]: item for item in inventory.ocean_inventory([tmp_path])["items"]}
+    assert rows["ellmos-talk"]["declared_ui"] == {"agent_only": False, "surfaces": ["/chat"]}
+    assert "declared_ui" not in rows["renamed"]
+
+
 def test_inventory_symlinks_and_invalid_sources_are_not_followed(tmp_path):
     write_json(tmp_path / "outside/package.json", {"name":"Outside"})
     root = tmp_path / "repos"; root.mkdir()
