@@ -333,6 +333,16 @@ def ocean_inventory(roots: list[Path] | None = None) -> dict:
                     "source_version": revision, "code_present": True, "installed": None,
                     "runtime_active": None, "evidence": "manifest_present" if revision else "repository_present",
                     "path": str(folder)})
+                if meta.get("schema") == "ellmos.module.v2" and meta.get("id") == folder.name:
+                    languages = meta.get("languages")
+                    if isinstance(languages, list) and 0 < len(languages) <= 100:
+                        declared = dict.fromkeys(
+                            language for language in languages
+                            if isinstance(language, str) and len(language) <= 35
+                            and re.fullmatch(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", language)
+                        )
+                        if declared:
+                            result["items"][-1]["declared_languages"] = list(declared)
                 declared_ui = _declared_module_ui(meta)
                 if declared_ui is not None and meta.get("id") == folder.name:
                     result["items"][-1]["declared_ui"] = declared_ui
