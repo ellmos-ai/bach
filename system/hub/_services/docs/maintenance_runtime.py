@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -404,18 +404,31 @@ def _write_status(path: Path, value: dict, guard, *, clock=None, verify_owner=No
             stream.flush()
             os.fsync(stream.fileno())
             # Locks and destination safety can change during the durable write.
-            guard(path)
-            _verify_runtime_file(temporary, os.fstat(stream.fileno()))
-            if verify_owner is not None:
-                verify_owner()
-            if clock is not None:
-                age = (clock() - observed).total_seconds()
-                if not 0 <= age <= 2 * value["poll_seconds"] + 30:
-                    # Keep the old receipt. The next regular heartbeat starts
-                    # a new guarded attempt; never refresh unsynced bytes.
-                    return False
-            temporary.replace(path)
-            return True
+            if os.name == "nt":
+                # Windows cannot rename this entry while our write handle is open.
+                stream.close()
+            # A Windows reader may briefly hold the destination open.
+            attempts = 3 if os.name == "nt" else 1
+            for attempt in range(attempts):
+                guard(path)
+                identity = owned if stream.closed else os.fstat(stream.fileno())
+                _verify_runtime_file(temporary, identity)
+                if verify_owner is not None:
+                    verify_owner()
+                if clock is not None:
+                    age = (clock() - observed).total_seconds()
+                    if not 0 <= age <= 2 * value["poll_seconds"] + 30:
+                        # Keep the old receipt. The next regular heartbeat starts
+                        # a new guarded attempt; never refresh unsynced bytes.
+                        return False
+                try:
+                    temporary.replace(path)
+                except OSError as error:
+                    if getattr(error, "winerror", None) not in {5, 32} or attempt + 1 == attempts:
+                        raise
+                    time.sleep(0.01)
+                else:
+                    return True
     finally:
         # Clean only our exact entry, and only while its native authority remains.
         # A foreign replacement or unknown/locked runtime is left untouched.
@@ -1118,8 +1131,10 @@ class MaintenanceRuntime:
         )
 
     def _executor(self, payload, timeout_seconds):
+        started_at = self.clock()
+        started = time.monotonic()
         try:
-            return self._dispatch_job(payload, timeout_seconds)
+            result = self._dispatch_job(payload, timeout_seconds)
         except Exception as error:  # native errors may contain private data
             write_failure_receipt(
                 self.runtime,
@@ -1138,6 +1153,20 @@ class MaintenanceRuntime:
                 flush=True,
             )
             raise
+        elapsed = time.monotonic() - started
+        if elapsed >= self.config["poll_seconds"]:
+            # A measured dispatch interval can be matched to owner heartbeats
+            # without exposing the work payload or updating its receipt.
+            with suppress(OSError):
+                print(
+                    "maintenance long dispatch "
+                    f"generation={self.generation} "
+                    f"started_at={started_at.astimezone(timezone.utc).isoformat()} "
+                    f"finished_at={self.clock().astimezone(timezone.utc).isoformat()} "
+                    f"duration_seconds={elapsed:.3f}",
+                    flush=True,
+                )
+        return result
 
     def _dispatch_job(self, payload, timeout_seconds):
         if timeout_seconds != 60:

@@ -298,6 +298,16 @@ def test_replaced_owner_during_status_scan_cannot_overwrite_successor(tmp_path, 
     try:
         assert ctx.entered.wait(3)
         assert scanning.wait(3)
+        if os.name == "nt":
+            # Windows keeps the locked owner file in place until release.
+            identity = ctx.service.owner_path.stat()
+            with pytest.raises(PermissionError) as denied:
+                ctx.service.owner_path.rename(ctx.area / "previous-owner")
+            assert denied.value.winerror == 32
+            assert ctx.service.owner_path.stat().st_ino == identity.st_ino
+            assert not (ctx.area / "previous-owner").exists()
+            assert ctx.errors == []
+            return
         ctx.service.owner_path.rename(ctx.area / "previous-owner")
         with runtime.process_owner(ctx.service.owner_path, lambda _path: None):
             status = ctx.area / "status.json"
@@ -415,9 +425,9 @@ def test_heartbeat_preserves_non_work_state_without_starting_jobs(
         ctx.service.guard = project_locked
     ctx.thread.start()
     try:
-        assert wait_until(lambda: ctx.read().get("state") == state)
+        assert wait_until(lambda: ctx.read().get("state") == state), (ctx.errors, ctx.read())
         ctx.clock.advance(240)
-        assert wait_until(lambda: ctx.read().get("running") is True)
+        assert wait_until(lambda: ctx.read().get("running") is True), (ctx.errors, ctx.read())
         observed = ctx.read()
         assert observed["state"] == state
         assert observed["semantic_review_completed"] is False
@@ -515,6 +525,15 @@ def test_status_publication_rechecks_native_destination_guard_after_fsync(
     status.write_text("pre-existing status", encoding="utf-8")
     foreign = tmp_path / "foreign-status"
     foreign.write_text("foreign status", encoding="utf-8")
+    if late_change == "status_symlink":
+        probe = area / "symlink-probe"
+        try:
+            probe.symlink_to(foreign)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                pytest.skip("Host cannot create file symlinks")
+            raise
+        probe.unlink()
     lock = area / "LOCK.fixture.txt"
     scans = []
 
@@ -588,3 +607,54 @@ def test_late_guard_preserves_honest_timestamp_and_existing_freshness_bound(
         assert json.loads(path.read_text())["observed_at"] == NOW.isoformat()
     else:
         assert path.read_bytes() == original
+
+@pytest.mark.parametrize(("duration", "long_dispatch"), [(59.999, False), (60.0, True), (155.0, True)])
+def test_executor_reports_only_long_successful_dispatches(monkeypatch, capsys, duration, long_dispatch):
+    clock = Clock()
+    result = object()
+    payload = {"detail": "fixture-private-payload"}
+
+    def dispatch(received, timeout_seconds):
+        assert received is payload and timeout_seconds == 60
+        clock.advance(duration)
+        return result
+
+    service = SimpleNamespace(clock=clock, config={"poll_seconds": 60},
+                              generation="fixture-generation", _dispatch_job=dispatch)
+    stamps = iter((100.0, 100.0 + duration))
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: next(stamps)))
+
+    assert runtime.MaintenanceRuntime._executor(service, payload, 60) is result
+    output = capsys.readouterr().out
+    if long_dispatch:
+        assert output == (
+            "maintenance long dispatch generation=fixture-generation "
+            f"started_at={NOW.isoformat()} finished_at={clock().isoformat()} "
+            f"duration_seconds={duration:.3f}\n"
+        )
+    else:
+        assert output == ""
+    assert payload["detail"] not in output
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sharing violation")
+@pytest.mark.parametrize("winerror", [5, 32])
+def test_status_rename_rechecks_authority_after_sharing_violation(tmp_path, monkeypatch, winerror):
+    path = tmp_path / "status.json"
+    path.write_bytes(b"previous receipt")
+    replace = type(path).replace
+    attempts = []
+    checks = []
+
+    def colliding_replace(source, target):
+        attempts.append(source)
+        if len(attempts) == 1:
+            error = PermissionError("destination temporarily open")
+            error.winerror = winerror
+            raise error
+        return replace(source, target)
+
+    monkeypatch.setattr(type(path), "replace", colliding_replace)
+    assert runtime._write_status(path, {"state": "running"}, checks.append)
+    assert len(attempts) == 2
+    assert checks.count(path) == 3
+    assert json.loads(path.read_bytes()) == {"state": "running"}
