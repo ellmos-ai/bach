@@ -68,7 +68,10 @@ from hub._services.cognitive_service import (
     list_denkarium_entries,
 )
 
+from .installer_profile_preview import router as installer_profile_preview_router
+
 router = APIRouter(prefix="/api", tags=["unified"])
+router.include_router(installer_profile_preview_router)
 _COMPARE_RACE_LOCK = asyncio.Lock()
 
 try:
