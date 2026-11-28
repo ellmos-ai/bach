@@ -212,7 +212,7 @@ def test_pb7_projects_only_unambiguous_manifest_metadata(tmp_path, monkeypatch):
     manifest(source, "task-master", "task-master", ["/tasks", "/modules"],
              ["de", "en", "de", "bad language"])
     manifest(source, "doc-keeper", "different-id", ["/wrong"], ["fr"])
-    monkeypatch.setenv("BACH_OCEAN_ROOTS", str(source))
+    monkeypatch.setenv("BACH_OCEAN_ROOTS", json.dumps([str(source)]))
     rows = get_module_surfaces_matrix()["modules"]
     assert rows["task-master"]["surface_source"] == "module_manifest"
     assert rows["task-master"]["ui"]["surfaces"] == ["/tasks", "/modules"]
@@ -220,9 +220,8 @@ def test_pb7_projects_only_unambiguous_manifest_metadata(tmp_path, monkeypatch):
     assert rows["doc-keeper"]["surface_source"] == "ocean_matrix"
     assert "declared_languages" not in rows["doc-keeper"]
 
-    import os
     manifest(second, "task-master", "task-master", ["/conflicting"], ["fr"])
-    monkeypatch.setenv("BACH_OCEAN_ROOTS", os.pathsep.join(map(str, (source, second))))
+    monkeypatch.setenv("BACH_OCEAN_ROOTS", json.dumps([str(source), str(second)]))
     fallback = get_module_surfaces_matrix()["modules"]["task-master"]
     assert fallback["surface_source"] == "ocean_matrix"
     assert "declared_languages" not in fallback
