@@ -400,13 +400,15 @@ def get_module_surfaces_matrix() -> dict[str, Any]:
         inventory = {}
     declarations: dict[str, list] = {}
     for item in inventory.get("items", []):
-        declarations.setdefault(item["id"], []).append(item.get("declared_ui"))
+        declarations.setdefault(item["id"], []).append(item)
 
     surfaces = {mod_id: dict(mod) for mod_id, mod in surfaces.items()}
     for mod_id, mod in surfaces.items():
         candidates = declarations.get(mod_id, [])
-        if len(candidates) == 1 and candidates[0] is not None:
-            declaration = candidates[0]
+        candidate = candidates[0] if len(candidates) == 1 else {}
+        if languages := candidate.get("declared_languages"):
+            mod["declared_languages"] = languages
+        if declaration := candidate.get("declared_ui"):
             mod["ui"] = {"surfaces": declaration["surfaces"]}
             mod["agent_only"] = declaration["agent_only"] is True
             mod["surface_source"] = "module_manifest"
