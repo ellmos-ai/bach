@@ -552,45 +552,12 @@ def get_routines_summary(db_path: Path | None = None) -> dict[str, Any]:
 
 
 def get_health_energy_summary(db_path: Path | None = None) -> dict[str, Any]:
-    """Local-only SpoonCheck energy budget summary (PB-12).
-
-    Calculates measured daily cognitive/physical energy allocation without external network
-    calls or leaking personal health notes.
-    """
-    spoons_total = 12
-    completed_today = 0
-    today_str = date.today().isoformat()
-
-    if db_path is not None:
-        try:
-            conn = sqlite3.connect(str(db_path))
-            with conn:
-                tbl = conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'"
-                ).fetchone()
-                if tbl:
-                    row = conn.execute(
-                        "SELECT COUNT(*) FROM tasks WHERE status IN ('done', 'completed') AND (last_modified LIKE ? OR completed_at LIKE ?)",
-                        (f"{today_str}%", f"{today_str}%"),
-                    ).fetchone()
-                    if row:
-                        completed_today = int(row[0])
-        except Exception:
-            pass
-
-    spoons_used = min(spoons_total, max(1, completed_today))
-    spoons_remaining = max(0, spoons_total - spoons_used)
-    status_label = "balanced" if spoons_remaining >= 4 else "rest_recommended"
-
+    """Report local health availability until a verified health adapter exists."""
     return {
-        "data_source": "measured",
+        "data_source": "unavailable",
         "local_only": True,
-        "spoon_budget": {
-            "spoons_total": spoons_total,
-            "spoons_used": spoons_used,
-            "spoons_remaining": spoons_remaining,
-            "status": status_label,
-        },
+        "reason_code": "health_adapter_unavailable",
+        "spoon_budget": None,
     }
 
 
@@ -648,7 +615,7 @@ def get_life_overview(db_path: Path | None = None) -> dict[str, Any]:
       - data_source: 'measured'
       - finance: measured financial summary totals (no PII)
       - routines: measured local routine counts
-      - health_energy: local-only SpoonCheck energy budget
+      - health_energy: local health adapter availability
       - tasks_sequences: open tasks & MarbleRun sequences
     """
     finance_raw = get_financial_summary(db_path)

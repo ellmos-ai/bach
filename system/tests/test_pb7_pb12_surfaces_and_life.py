@@ -329,13 +329,11 @@ def test_pb12_life_overview_measured(test_db: Path) -> None:
     assert routines.get("due_today") == 2
 
     # 3. Health & Energy (SpoonCheck local-only)
-    health = overview.get("health_energy", {})
-    assert health.get("data_source") == "measured"
-    assert health.get("local_only") is True
-    spoon_budget = health.get("spoon_budget", {})
-    assert spoon_budget.get("spoons_total") == 12
-    assert isinstance(spoon_budget.get("spoons_remaining"), int)
-    assert spoon_budget.get("status") in ("balanced", "rest_recommended")
+    health = overview["health_energy"]
+    assert health["data_source"] == "unavailable"
+    assert health["local_only"] is True
+    assert health["reason_code"] == "health_adapter_unavailable"
+    assert health["spoon_budget"] is None
 
     # 4. Tasks & Sequences (MarbleRun)
     tasks_seq = overview.get("tasks_sequences", {})
@@ -346,6 +344,12 @@ def test_pb12_life_overview_measured(test_db: Path) -> None:
 
 
 # ── PB-12 PRIVACY & PII REDACTION TEST ──
+
+def test_pb12_missing_health_adapter_does_not_open_task_database(tmp_path):
+    database = tmp_path / "not-created.db"
+    assert get_health_energy_summary(database)["data_source"] == "unavailable"
+    assert not database.exists()
+
 
 def test_pb12_privacy_guard_no_pii_in_logs_or_errors(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """Verify that synthetic PII (IBAN, email, diagnosis, names) in DB rows is never logged."""
