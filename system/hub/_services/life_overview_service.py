@@ -390,8 +390,28 @@ def get_module_surfaces_matrix() -> dict[str, Any]:
     if not surfaces:
         surfaces = _CANONICAL_MODULE_SURFACES
 
-    # Verify invariants on returned dictionary
+    from hub._services.capability_inventory_service import ocean_inventory
+
+    # A local declaration changes navigation metadata, never integration state.
+    # Keep matrix entries when the inventory is unavailable or ambiguous.
+    try:
+        inventory = ocean_inventory()
+    except (OSError, ValueError):
+        inventory = {}
+    declarations: dict[str, list] = {}
+    for item in inventory.get("items", []):
+        declarations.setdefault(item["id"], []).append(item.get("declared_ui"))
+
+    surfaces = {mod_id: dict(mod) for mod_id, mod in surfaces.items()}
     for mod_id, mod in surfaces.items():
+        candidates = declarations.get(mod_id, [])
+        if len(candidates) == 1 and candidates[0] is not None:
+            declaration = candidates[0]
+            mod["ui"] = {"surfaces": declaration["surfaces"]}
+            mod["agent_only"] = declaration["agent_only"] is True
+            mod["surface_source"] = "module_manifest"
+        else:
+            mod["surface_source"] = "ocean_matrix"
         if mod.get("agent_only") is True:
             mod["ui"] = mod.get("ui") or {"surfaces": []}
         else:
