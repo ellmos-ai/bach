@@ -240,7 +240,7 @@ def resolve_effective_num_ctx(
         num_ctx_max = validate_num_ctx(tier.get("num_ctx_max", num_ctx_safe))
         recommended_rounds = int(tier.get("recommended_max_tool_rounds", 25))
         handoff_percent = int(tier.get("handoff_percent", 75))
-        supported = bool(tier.get("supported", True))
+        supported = ram_gib + 0.5 >= float(tier.get("min_ram_gib", 0)) and bool(tier.get("supported", True))
         matched_tier = int(tier.get("min_ram_gib", 0))
         base_confidence = str(entry.get("confidence_tier", "curated"))
         kv_headroom_bytes = round(float(tier.get("kv_headroom_gb", 1.5)) * GIB)
