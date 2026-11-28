@@ -190,6 +190,7 @@ def test_fastapi_lifecycle_routes_require_device_token_and_drive_full_flow(
             json={"start_trigger": "manual", "dedup_key": "api-man-1"},
         )
         assert start_res.status_code == 200
+        assert start_res.json()["worker_started"] is False
         running = start_res.json()["entry"]
         assert running["state"] == "running"
 
@@ -210,6 +211,7 @@ def test_fastapi_lifecycle_routes_require_device_token_and_drive_full_flow(
             json={"expected_fence": running["fence"]},
         )
         assert stop_res.status_code == 200
+        assert stop_res.json()["worker_stopped"] is False
         assert stop_res.json()["entry"]["state"] == "ready"
 
         cal_res = client.post(
