@@ -516,6 +516,28 @@ class _OwnerHeartbeat:
             self._thread.join()
 
 
+def _read_status_receipt(path: Path) -> dict | None:
+    """Read one bounded receipt, retrying Windows rename contention briefly."""
+    attempts = 3 if os.name == "nt" else 1
+    for attempt in range(attempts):
+        try:
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            with path.open("rb") as stream:
+                raw = stream.read(65537)
+        except FileNotFoundError:
+            if attempt + 1 == attempts:
+                return None
+        except OSError as error:
+            if getattr(error, "winerror", None) not in {5, 32} or attempt + 1 == attempts:
+                raise
+        else:
+            if len(raw) > 65536:
+                raise ValueError("Invalid maintenance receipt")
+            return json.loads(raw.decode("utf-8"))
+        time.sleep(0.01)
+
+
 def readonly_status(
     runtime: Path, *, root: Path, config_path=None, now=None, process_factory=None
 ) -> dict:
@@ -541,11 +563,9 @@ def readonly_status(
     empty = empty_status()
     path = runtime / "status.json"
     try:
-        if not path.is_file():
+        value = _read_status_receipt(path)
+        if value is None:
             return empty
-        if path.stat().st_size > 65536:
-            raise ValueError("Invalid maintenance receipt")
-        value = json.loads(path.read_text(encoding="utf-8"))
         if (
             value.get("schema") != STATUS_SCHEMA
             or value.get("service") != "bach-docs-maintenance"

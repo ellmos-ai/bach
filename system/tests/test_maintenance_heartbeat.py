@@ -144,7 +144,7 @@ def test_long_dispatch_keeps_owner_live_without_advancing_work_receipts(tmp_path
         assert wait_until(lambda: ctx.read().get("running") is True), (
             "A live owner became stale while its admitted dispatch was still active"
         )
-        raw = json.loads((ctx.area / "status.json").read_text(encoding="utf-8"))
+        raw = runtime._read_status_receipt(ctx.area / "status.json")
         assert raw["observed_at"] == "2026-11-18T03:04:00+00:00"
         assert raw["receipts_observed_at"] == "2026-11-18T03:00:00+00:00"
         assert raw["runs"][0]["finished_at"] == OLD_SUCCESS
@@ -192,7 +192,7 @@ def test_slow_final_status_guard_does_not_publish_an_old_heartbeat(tmp_path, mon
         ctx.clock.advance(240)
         release_first.set()
         assert next_guard.wait(3)
-        raw = json.loads((ctx.area / "status.json").read_text(encoding="utf-8"))
+        raw = runtime._read_status_receipt(ctx.area / "status.json")
         assert raw["observed_at"] == "2026-11-18T03:00:00+00:00"
         assert raw["receipts_observed_at"] == "2026-11-18T03:00:00+00:00"
         assert ctx.read()["running"] is False
@@ -200,7 +200,7 @@ def test_slow_final_status_guard_does_not_publish_an_old_heartbeat(tmp_path, mon
         release_next.set()
         assert wait_until(lambda: ctx.read().get("running") is True)
         assert status_visits >= 4, "Next attempt omitted its final destination guard"
-        raw = json.loads((ctx.area / "status.json").read_text(encoding="utf-8"))
+        raw = runtime._read_status_receipt(ctx.area / "status.json")
         assert raw["observed_at"] == "2026-11-18T03:04:00+00:00"
         assert raw["receipts_observed_at"] == "2026-11-18T03:00:00+00:00"
         assert raw["runs"][0]["finished_at"] == OLD_SUCCESS
