@@ -196,6 +196,39 @@ def test_pb7_modules_surfaces_matrix_contract() -> None:
     assert robotics.get("integration_status") == "demo"
 
 
+def test_pb7_projects_only_unambiguous_manifest_metadata(tmp_path, monkeypatch):
+    def manifest(root, folder, module_id, surfaces, languages):
+        path = root / folder / "ellmos-module.v2.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({
+            "schema": "ellmos.module.v2",
+            "id": module_id,
+            "ui": {"agent_only": False, "surfaces": surfaces},
+            "languages": languages,
+        }), encoding="utf-8")
+
+    source = tmp_path / "source"
+    second = tmp_path / "second"
+    manifest(source, "task-master", "task-master", ["/tasks", "/modules"],
+             ["de", "en", "de", "bad language"])
+    manifest(source, "doc-keeper", "different-id", ["/wrong"], ["fr"])
+    monkeypatch.setenv("BACH_OCEAN_ROOTS", str(source))
+    rows = get_module_surfaces_matrix()["modules"]
+    assert rows["task-master"]["surface_source"] == "module_manifest"
+    assert rows["task-master"]["ui"]["surfaces"] == ["/tasks", "/modules"]
+    assert rows["task-master"]["declared_languages"] == ["de", "en"]
+    assert rows["doc-keeper"]["surface_source"] == "ocean_matrix"
+    assert "declared_languages" not in rows["doc-keeper"]
+
+    import os
+    manifest(second, "task-master", "task-master", ["/conflicting"], ["fr"])
+    monkeypatch.setenv("BACH_OCEAN_ROOTS", os.pathsep.join(map(str, (source, second))))
+    fallback = get_module_surfaces_matrix()["modules"]["task-master"]
+    assert fallback["surface_source"] == "ocean_matrix"
+    assert "declared_languages" not in fallback
+    assert fallback["integration_status"] == rows["task-master"]["integration_status"]
+
+
 # ── PB-12 CONTRACT TESTS (DATA-SOURCE=MEASURED) ──
 
 def test_pb12_financial_summary_measured(test_db: Path) -> None:
