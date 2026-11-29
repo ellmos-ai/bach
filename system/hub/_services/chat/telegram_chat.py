@@ -1611,9 +1611,12 @@ def _prepare_bound_task_scope(binding, slot):
         binding.assert_active()
         from hub._services.chat.worker_queue_status import worker_selection_policy
         from hub._services.chat.worker_repo_registry import (
-            canonical_repository_id, registry_path, resolve_task_repository,
+            canonical_repository_id, is_verified_result_only_task, registry_path, resolve_task_repository,
         )
         allowed_repositories = worker_selection_policy(slot)["allowed_repositories"]
+        if is_verified_result_only_task(binding.task_snapshot(), slot, allowed_repositories):
+            binding.assert_active()
+            return
         has_registry = bool(allowed_repositories) or registry_path().exists()
         try:
             pinned_repository = resolve_task_repository(binding.task_id).repository

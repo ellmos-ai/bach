@@ -198,6 +198,17 @@ def load_registry(path: Path | None = None) -> dict:
     return value
 
 
+def is_verified_result_only_task(snapshot, slot, allowed_repositories):
+    """Recognise documented non-repository work from a valid local registry."""
+    tools = slot.get("allowed_tools")
+    if (not isinstance(tools, list) or set(tools) != {"task_manage"}
+            or allowed_repositories or not registry_path().exists()
+            or snapshot.get("github_pr_review_required") not in (None, False, 0)
+            or snapshot.get("completion_contract_json") is not None):
+        return False
+    return str(canonical_task_id(snapshot.get("id"))) not in load_registry()["tasks"]
+
+
 def resolve_task_repository(task_id, *, path: Path | None = None) -> RepositoryBinding:
     tid = canonical_task_id(task_id)
     registry = load_registry(path)

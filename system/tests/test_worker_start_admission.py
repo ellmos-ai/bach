@@ -150,6 +150,31 @@ def test_bound_task_scope_precedes_model_for_every_worker_type(
     assert started == [(leased_binding.task_id, False)]
 
 
+def test_result_only_task_with_confirmed_no_repository_does_not_create_worktree(
+    leased_binding, monkeypatch, tmp_path,
+):
+    from hub import worker_git
+    from hub._services.chat import telegram_chat as control, worker_repo_registry
+
+    home = tmp_path.resolve() / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    registry = worker_repo_registry.registry_path()
+    registry.parent.mkdir(parents=True, mode=0o700)
+    registry.write_text('{"schema":"bach.worker-repo-registry.v1","repositories":{},"tasks":{}}', encoding="utf-8")
+    registry.chmod(0o600)
+    monkeypatch.setattr(worker_git, "start_task_worktree",
+        lambda *_args, **_kwargs: pytest.fail("Result-only task must not create a Git worktree"))
+    from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
+    profile = {"type": "once", "allowed_tools": ["task_manage"]}
+    snapshot = leased_binding.task_snapshot()
+    assert WorkerLeaseBinding._repository_rejection_reason(snapshot, profile) is None
+    assert WorkerLeaseBinding._repository_rejection_reason(
+        {**snapshot, "github_pr_review_required": True}, profile
+    ) == "repository_unverified"
+    control._prepare_bound_task_scope(leased_binding, profile)
+
+
 def test_scope_failure_logs_the_failed_check_without_leaking_details(
     leased_binding, monkeypatch, caplog,
 ):
