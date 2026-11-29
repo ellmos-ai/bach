@@ -64,11 +64,19 @@ def offene_tasks(
             if opt_col in col_names:
                 cols.append(opt_col)
         cols_str = ", ".join(cols)
+        # ticket-master lease markers (`ticket:<ID>:ticket-master`) are a
+        # cross-host claim lock, not work: a returned (pending/open) marker
+        # must never reach the legacy worker pickup. Same exact marker form as
+        # TaskLeaseClient.task_candidates; other `ticket:<ID>:<producer>`
+        # sources stay work. Schemas without `source` are unaffected.
+        marker = (" AND COALESCE(source, '') NOT LIKE 'ticket:%:ticket-master'"
+                  if "source" in col_names else "")
 
         if project == "all":
             rows = con.execute(
                 "SELECT * FROM tasks "
                 "WHERE status NOT IN ('done','cancelled','completed','in_progress','blocked') "
+                + marker + " "
                 "ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 "
                 "WHEN 'P3' THEN 3 ELSE 4 END, id"
             ).fetchall()
@@ -82,6 +90,7 @@ def offene_tasks(
                 "SELECT * FROM tasks "
                 "WHERE (project = ? OR category = ?) "
                 "AND status NOT IN ('done','cancelled','completed','in_progress','blocked') "
+                + marker + " "
                 "ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 "
                 "WHEN 'P3' THEN 3 ELSE 4 END, id",
                 (project, project),
