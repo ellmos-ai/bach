@@ -3069,6 +3069,8 @@ async def download_task_result_document(task_id: int, request: Request):
     record = data.get("result")
     if not isinstance(record, dict) or type(record.get("result_id")) is not int:
         raise HTTPException(status_code=404, detail="Kein kanonisches Worker-Ergebnis vorhanden")
+    if record.get("reason") not in {"awaiting_review", "accepted"}:
+        raise HTTPException(status_code=409, detail="Ergebnis ist nicht mehr aktuell")
     result_id = record["result_id"]
     text = record.get("result")
     digest = record.get("result_sha256")

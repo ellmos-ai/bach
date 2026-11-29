@@ -545,3 +545,20 @@ def test_document_download_preserves_review_result_bytes(api_review):
     )
     assert response.headers["x-content-sha256"] == hashlib.sha256(response.body).hexdigest()
     assert response.headers["x-content-sha256"] == submitted["result_sha256"]
+
+
+@pytest.mark.parametrize("change, reason", [
+    ("UPDATE tasks SET title = 'Changed' WHERE id = ?", "task_content_changed"),
+    ("UPDATE tasks SET claim_fence = claim_fence + 1 WHERE id = ?", "fence_changed"),
+    ("UPDATE worker_task_results SET submission_event_id = -1 WHERE task_id = ?", "submission_receipt_invalid"),
+])
+def test_document_download_rejects_stale_result(api_review, change, reason):
+    server, keeper, task_id, client, _, read_token, _ = api_review
+    keeper.execute(change, (task_id,))
+    keeper.commit()
+    assert client.task_result_snapshot(task_id)["result"]["reason"] == reason
+
+    with pytest.raises(HTTPException) as rejected:
+        asyncio.run(server.download_task_result_document(task_id, _request(read_token)))
+
+    assert rejected.value.status_code == 409
