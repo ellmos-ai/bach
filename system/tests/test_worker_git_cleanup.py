@@ -639,6 +639,19 @@ class TestAbandonedTaskWorktreeGC:
         assert res["cleaned_task_ids"] == []
         assert wt.exists() and self._branch_exists(repo, 7)
 
+    def test_blocked_with_work_pushed_only_to_task_branch_is_kept(self, tmp_path, monkeypatch):
+        # Neu bereitgestellt wird ab main: nur auf origin/bach-task/<id> gesicherte Arbeit würde verwaisen.
+        live, repo, wts, db, trees, _ = self._setup(tmp_path, monkeypatch, {10: "blocked"})
+        wt = trees[10]
+        (wt / "x.txt").write_text("partial", encoding="utf-8")
+        subprocess.run(["git", "add", "x.txt"], cwd=str(wt), check=True)
+        subprocess.run(["git", "commit", "-m", "partial"], cwd=str(wt), check=True, capture_output=True)
+        subprocess.run(["git", "update-ref", "refs/remotes/origin/bach-task/10", self.H._head_oid(wt)],
+                       cwd=str(repo), check=True)
+        res = gc_completed_task_worktrees(db_path=db, repo_root=live, worktrees_dir=wts, dry_run=False)
+        assert res["cleaned_task_ids"] == []
+        assert wt.exists() and self._branch_exists(repo, 10)
+
     def test_cache_only_ignored_content_does_not_block(self, tmp_path, monkeypatch):
         live, repo, wts, db, trees, _ = self._setup(tmp_path, monkeypatch, {8: "blocked"})
         wt = trees[8]

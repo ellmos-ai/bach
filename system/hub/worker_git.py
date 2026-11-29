@@ -2352,6 +2352,25 @@ def _has_unpushed_commits(
         return True, "git_push_check_failed"
 
 
+def _reachable_from_origin_main(repo: Path, head_oid: str) -> bool:
+    """True nur, wenn origin/main existiert und head_oid darin enthalten ist (fail-closed)."""
+    try:
+        main = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}"],
+            cwd=str(repo), capture_output=True, text=True, check=False, timeout=10,
+        )
+        main_oid = (main.stdout or "").strip()
+        if main.returncode != 0 or not _PUBLIC_SHA.fullmatch(main_oid):
+            return False
+        anc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", head_oid, main_oid],
+            cwd=str(repo), capture_output=True, text=True, check=False, timeout=10,
+        )
+        return anc.returncode == 0
+    except Exception:
+        return False
+
+
 # Zurückgegebene/blockierte Tasks behalten sonst ewig ihren Worktree (nur "done" wurde je aufgeräumt).
 _CLEANUP_ABANDONED_STATUSES = frozenset({"blocked", "pending", "open", "cancelled"})
 _CLEANUP_ABANDONED_MIN_IDLE_SECONDS = 3600
@@ -2668,6 +2687,19 @@ def inspect_task_worktree_cleanup(
             "eligible": False,
             "reason": "unpushed_commits",
             "detail": f"Task-Branch enthält ungepushte Commits ({push_detail})",
+            "task_status": task_status,
+            "head_oid": head_oid,
+        }
+    if abandoned and not _reachable_from_origin_main(repo, head_oid):
+        # Eine erneute Bereitstellung startet immer bei main, nie bei origin/bach-task/<id>:
+        # nur auf dem Task-Branch gepushte Arbeit würde verwaisen. Fail-closed (auch ohne origin/main).
+        return {
+            "task_id": tid,
+            "worktree_path": str(target),
+            "branch": branch_name,
+            "eligible": False,
+            "reason": "pushed_unmerged_work",
+            "detail": "HEAD liegt nicht in origin/main (Arbeit nur auf origin/bach-task gesichert oder origin/main fehlt)",
             "task_status": task_status,
             "head_oid": head_oid,
         }
