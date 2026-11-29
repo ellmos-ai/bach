@@ -139,6 +139,9 @@ class WorkerLeaseBinding:
         self._client = client
         self._snapshot = copy.deepcopy(snapshot)
         self._ack = ack
+        self.resume_after_429 = getattr(ack, "resume_after_429", False)
+        self.cooldown_scope_id = getattr(ack, "cooldown_scope_id", None)
+        self.cooldown_session = None
         self._generation = generation
         self._is_current = is_current
         self._stop_event = stop_event
@@ -1589,6 +1592,8 @@ class WorkerLeaseBinding:
                 try:
                     release = self._operation(self._client.submit_result,
                                               generation=self._generation, result=text,
+                                              **({"cooldown_scope_id": self.cooldown_scope_id}
+                                                 if self.cooldown_session is not None else {}),
                                               **({"_review_binding": self} if self._review_grant is not None else {}))
                 except LeaseDeniedError:
                     # A correlated explicit denial is not an ambiguous commit.

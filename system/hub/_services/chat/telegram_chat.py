@@ -6704,6 +6704,9 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                     assignment_task_id = control.task_binding.task_id
                     assignment_open = True
                 if control.lease_supervisor is None:
+                    if getattr(control.task_binding, "resume_after_429", False):
+                        runtime.clear_session(worker_id, archive_reason="OpenRouter 429")
+                        control.task_binding.assert_active()
                     control.lease_supervisor = WorkerLeaseSupervisor(control.task_binding)
                     control.lease_supervisor.__enter__()
                     # PB-14: every later return of this lease first commits the task tree locally.
@@ -6824,6 +6827,12 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                 try:
                     try:
                         worker_session = runtime.get_session(worker_id)
+                        if getattr(control.task_binding, "resume_after_429", False):
+                            bound_session = control.task_binding.cooldown_session
+                            if bound_session is None and not worker_session.messages:
+                                control.task_binding.cooldown_session = worker_session
+                            elif bound_session is not worker_session:
+                                raise RuntimeError("429-Session-Scope ist nicht mehr aktuell")
                         if overrides_assignment and (current_slot.get("task_prompt") or current_slot.get("prompt")):
                             # Keep the per-run task in the user message. The profile's
                             # default assignment must not compete from the system prompt.
@@ -7058,8 +7067,6 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                         if supervisor.is_alive or supervisor.failure is not None:
                             raise RuntimeError("Lease-Supervisor vor Rückgabe nicht beendet")
                         control.lease_supervisor = None
-                        from hub._services.worker_rate_limit_cooldown import OPENROUTER_429_RETURN_REASON
-                        reset_after_rate_limit = control.return_note == OPENROUTER_429_RETURN_REASON
                         if not control.task_binding.return_lease(note=control.return_note):
                             raise RuntimeError("Task-Lease vor Wiederaufnahme nicht bestätigt zurückgegeben")
                         control.return_note = ""
@@ -7171,8 +7178,6 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                             )
                         if not retry_waited:
                             return
-                        if reset_after_rate_limit:
-                            runtime.clear_session(worker_id, archive_reason="OpenRouter 429")
                         if persistent_retry_binding is not None:
                             ready_observation = _wait_persistent_core_capacity(
                                 control, persistent_retry_binding

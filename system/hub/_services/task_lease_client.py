@@ -299,6 +299,8 @@ class LeaseAck:
     replayed: bool = False
     task_version: str | None = None
     result_generation: str | None = None
+    resume_after_429: bool = False
+    cooldown_scope_id: str | None = None
 
     def __post_init__(self) -> None:
         if (not isinstance(self.lease_id, str) or type(self.fence) is not int or self.fence <= 0
@@ -1475,7 +1477,9 @@ class TaskLeaseClient:
             raise LeaseProtocolError("Lease-ACK stimmt nicht mit der Workergeneration überein")
         ack = LeaseAck(**{key: data[key] for key in required},
                        replayed=data.get("replayed") is True, local_receive_time=receive_time,
-                       result_generation=generation)
+                       result_generation=generation,
+                       resume_after_429=data.get("resume_after_429") is True,
+                       cooldown_scope_id=data.get("cooldown_scope_id"))
         self._held[ack.task_id] = ack
         return ack
 
@@ -1751,18 +1755,21 @@ class TaskLeaseClient:
         return {"schema": SCHEMA, "task_id": task_id, "events": events,
                 "count": len(events), "limit": limit, "offset": offset}
 
-    def submit_result(self, task_id, *, lease_id, fence, task_version, generation, result,
+    def submit_result(self, task_id, *, lease_id, fence, task_version, generation, result, cooldown_scope_id=None,
                       config=None, now=None, _review_binding=None, _project_binding=None):
         from .task_result_service import validate_submission
         _identity(task_id, lease_id, fence)
         _version(task_version, required=True)
+        payload = {"generation": generation, "result": result}
+        if cooldown_scope_id is not None:
+            payload["cooldown_scope_id"] = cooldown_scope_id
         try:
-            _, _, digest = validate_submission({"generation": generation, "result": result})
+            _, _, digest = validate_submission(payload)
         except ValueError as exc:
             raise LeaseProtocolError(str(exc)) from None
         data = self._call("release", task_id, {
             "lease_id": lease_id, "fence": fence, "task_version": task_version,
-            "outcome": "review", "worker_result": {"generation": generation, "result": result},
+            "outcome": "review", "worker_result": payload,
             **({"_review_binding": _review_binding} if _review_binding is not None else {}),
             **({"_project_binding": _project_binding} if _project_binding is not None else {}),
         }, config=config, now=now)
@@ -1775,6 +1782,7 @@ class TaskLeaseClient:
                 or type(record.get("fence")) is not int or record["fence"] != fence
                 or record.get("generation") != generation or record.get("task_version") != task_version
                 or record.get("result_sha256") != digest or record.get("result") != result
+                or record.get("cooldown_scope_id") != cooldown_scope_id
                 or record.get("accepted") is not False
                 or type(record.get("submission_event_id")) is not int
                 or type(record.get("status_revision")) is not int

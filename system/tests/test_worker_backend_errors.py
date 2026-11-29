@@ -365,7 +365,7 @@ def loopback_openrouter():
         thread.join(2)
 
 
-@pytest.mark.parametrize("scenario", ["recover", "connection_recover", "gateway_retry", "gateway_recover", "openrouter_429",
+@pytest.mark.parametrize("scenario", ["recover", "connection_recover", "gateway_retry", "gateway_recover", "openrouter_429", "openrouter_429_handoff",
     "sustained_rate_limit", "stop", "return_denied", "foreign_claim", "quota_after_retry",
     "unknown_none", "unknown_false", "unknown_true", "unknown_negative", "unknown_string", "unknown_float"])
 def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
@@ -379,7 +379,8 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
     from hub._services.llm.model_backend import OpenRouterBackend
     connection = scenario == "connection_recover"
     gateway = scenario in {"gateway_retry", "gateway_recover"}
-    openrouter_429 = scenario == "openrouter_429"
+    handoff = scenario == "openrouter_429_handoff"
+    openrouter_429 = scenario == "openrouter_429" or handoff
     openrouter = connection or gateway or openrouter_429
     model = "openrouter/free" if openrouter else "glm-5.3:cloud"
     control = importlib.import_module("hub._services.chat.telegram_chat")
@@ -453,13 +454,16 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kw:
             real_client(transport=httpx.MockTransport(reply), **kw))
     async def process(*a, **kw):
-        active_session = runtime.get_session(ident)
+        active_session = runtime.get_session(a[1])
         if openrouter_429:
             if not fences:
                 pre_cooldown_sessions.append(active_session)
                 active_session.messages.append({"role": "user", "content": "Previous context"})
             else:
                 assert active_session is not pre_cooldown_sessions[0]
+                if handoff:
+                    assert a[1] == successor_slot
+                    assert active_session is not successor_prior_session
                 assert not active_session.messages
         binding = active_session.worker_task_binding
         assert binding.task_id == 42 and not binding.closed
@@ -514,6 +518,9 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
             assert receipt["outcome"] == "return"
             assert receipt["fence"] == 1
             assert receipt["note"] == "backend_error:openrouter:rate_limited:429"
+            if handoff:
+                worker.stop_event.set()
+                return False
         elif gateway:
             assert public["backend_error"]["status_code"] == 504
             assert fences == [1] and inner_waits == [7, 10, 20]
@@ -544,10 +551,30 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
         thread = execution.thread
         thread.join(10)
         assert not thread.is_alive()
+        if handoff:
+            assert client.read(42).status == "pending"
+            assert not client.read(42).leased
+            successor_slot = _add_test_worker({"name": "Cloud retry successor", "type": "continuous"}, path)
+            slots.update_slot(successor_slot, {"backend": "openrouter", "model": model,
+                "enabled": True, "mode": "safe", "task_id": 42, "pause_after": 0}, path)
+            successor_prior_session = runtime.get_session(successor_slot)
+            successor_prior_session.messages.append({"role": "user", "content": "Other task context"})
+            conn.execute("UPDATE tasks SET assigned_slot=? WHERE id=42", (successor_slot,))
+            conn.commit()
+            ident = successor_slot
+            response, code = control.start_worker_execution(ident)
+            assert code == 200 and response["ok"] is True
+            execution = control._WORKER_EXECUTIONS[ident]
+            thread = execution.thread
+            thread.join(10)
+            assert not thread.is_alive()
+            recorded = client.task_result_snapshot(42)["result"]
+            assert recorded["fence"] == 2 and recorded["accepted"] is False
+            assert recorded["submission"]["cooldown_scope_id"]
         assert all(json.loads(request.content)["model"] == model for request in calls)
         task = dict(conn.execute("SELECT * FROM tasks WHERE id=42").fetchone())
         current = slots.get_slot(ident, path)
-        if scenario in {"recover", "connection_recover", "gateway_retry", "gateway_recover", "openrouter_429"}:
+        if scenario in {"recover", "connection_recover", "gateway_retry", "gateway_recover"} or openrouter_429:
             if gateway:
                 assert all(request.url.path == "/api/v1/chat/completions" for request in calls)
             if scenario == "gateway_retry":
