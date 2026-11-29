@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -130,9 +131,10 @@ def verify_installed_dist(dist_dir: Path, expected_commit: str | None = None, *,
         root = dist_dir.resolve()
         actual_files = set()
         for item in dist_dir.rglob("*"):
-            if item.is_symlink():
+            mode = item.lstat().st_mode
+            if stat.S_ISLNK(mode):
                 return {"installed": True, "verified": False, "reason_code": "dist_symlink", "page_count": 0}
-            if item.is_file() and item != manifest_file:
+            if stat.S_ISREG(mode) and item != manifest_file:
                 actual_files.add(item.relative_to(dist_dir).as_posix())
         page_reads_raw = None
         page_payload = None
