@@ -151,34 +151,51 @@ def test_bound_task_scope_precedes_model_for_every_worker_type(
 
 
 def test_result_only_task_with_confirmed_no_repository_does_not_create_worktree(
-    leased_binding, monkeypatch, tmp_path,
+    mem_db, monkeypatch, tmp_path,
 ):
     from hub import worker_git
     from hub._services.chat import telegram_chat as control, worker_repo_registry
+    from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
+    from hub._services.task_lease_client import TaskLeaseClient
 
     home = tmp_path.resolve() / "home"
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("BACH_TASK_LEASE_CREATOR_WINDOW", "0")
     registry = worker_repo_registry.registry_path()
     registry.parent.mkdir(parents=True, mode=0o700)
     registry.write_text('{"schema":"bach.worker-repo-registry.v1","repositories":{},"tasks":{}}', encoding="utf-8")
     registry.chmod(0o600)
     monkeypatch.setattr(worker_git, "start_task_worktree",
         lambda *_args, **_kwargs: pytest.fail("Result-only task must not create a Git worktree"))
-    from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
     profile = {"id": "document-worker", "type": "once", "allowed_tools": ["task_manage"]}
-    unrouted = leased_binding.task_snapshot()
-    assert WorkerLeaseBinding._repository_rejection_reason(unrouted, profile) == "repository_unverified"
-    snapshot = {**unrouted, "assigned_slot": profile["id"]}
-    assert WorkerLeaseBinding._repository_rejection_reason(snapshot, profile) is None
-    assert WorkerLeaseBinding._repository_rejection_reason(
-        snapshot, {**profile, "id": "other-worker"}
-    ) == "repository_unverified"
-    monkeypatch.setattr(leased_binding, "task_snapshot", lambda: snapshot)
+    task_id = mem_db.execute("INSERT INTO tasks (title, status) VALUES (?, ?)",
+                             ("Draft a document", "pending")).lastrowid
+    mem_db.commit()
+    client = TaskLeaseClient(conn=mem_db)
+
+    def acquire_next(worker):
+        return WorkerLeaseBinding.acquire_next(
+            client, worker, worker_id=f"{worker['id']}@local", host="local",
+            generation="document-run", is_current=lambda: True, stop_event=threading.Event(),
+        )
+
+    assert acquire_next(profile) is None
+    mem_db.execute("UPDATE tasks SET assigned_slot = ?, assigned_to = ? WHERE id = ?",
+                   (profile["id"], "user", task_id))
+    mem_db.commit()
+    assert acquire_next({**profile, "id": "other-worker"}) is None
+    snapshot = client.task_snapshot(task_id)
     assert WorkerLeaseBinding._repository_rejection_reason(
         {**snapshot, "github_pr_review_required": True}, profile
     ) == "repository_unverified"
-    control._prepare_bound_task_scope(leased_binding, profile)
+
+    binding = acquire_next(profile)
+    assert binding is not None and binding.task_id == task_id
+    try:
+        control._prepare_bound_task_scope(binding, profile)
+    finally:
+        binding.return_lease()
 
 
 def test_scope_failure_logs_the_failed_check_without_leaking_details(
