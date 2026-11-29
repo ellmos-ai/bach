@@ -71,7 +71,12 @@ from hub._services.cognitive_service import (
 from .installer_profile_preview import router as installer_profile_preview_router
 
 router = APIRouter(prefix="/api", tags=["unified"])
-router.include_router(installer_profile_preview_router)
+# Register the installer preview routes directly: a nested include_router would leave
+# a non-route entry in router.routes on newer FastAPI, and callers iterate those routes.
+for _installer_route in installer_profile_preview_router.routes:
+    router.add_api_route(_installer_route.path, _installer_route.endpoint,
+                         methods=sorted(_installer_route.methods), name=_installer_route.name,
+                         tags=_installer_route.tags)
 _COMPARE_RACE_LOCK = asyncio.Lock()
 
 try:
