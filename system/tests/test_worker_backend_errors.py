@@ -365,7 +365,7 @@ def loopback_openrouter():
         thread.join(2)
 
 
-@pytest.mark.parametrize("scenario", ["recover", "connection_recover", "gateway_retry", "gateway_recover",
+@pytest.mark.parametrize("scenario", ["recover", "connection_recover", "gateway_retry", "gateway_recover", "openrouter_429", "openrouter_429_handoff",
     "sustained_rate_limit", "stop", "return_denied", "foreign_claim", "quota_after_retry",
     "unknown_none", "unknown_false", "unknown_true", "unknown_negative", "unknown_string", "unknown_float"])
 def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
@@ -379,7 +379,9 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
     from hub._services.llm.model_backend import OpenRouterBackend
     connection = scenario == "connection_recover"
     gateway = scenario in {"gateway_retry", "gateway_recover"}
-    openrouter = connection or gateway
+    handoff = scenario == "openrouter_429_handoff"
+    openrouter_429 = scenario == "openrouter_429" or handoff
+    openrouter = connection or gateway or openrouter_429
     model = "openrouter/free" if openrouter else "glm-5.3:cloud"
     control = importlib.import_module("hub._services.chat.telegram_chat")
     path = str(tmp_path / "slots.json")
@@ -412,7 +414,9 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
     monkeypatch.setattr(control, "runtime", runtime)
     session = ChatSession()
     session.chat_id = ident
-    monkeypatch.setattr(runtime, "get_session", lambda _: session)
+    pre_cooldown_sessions = []
+    if not openrouter_429:
+        monkeypatch.setattr(runtime, "get_session", lambda _: session)
     monkeypatch.setattr(control, "_snapshot_chat_backend", lambda *a, **kw: (backend, model))
     real_client = httpx.AsyncClient
     async def inner_wait(seconds, *, check_active):
@@ -426,6 +430,11 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
         if connection:
             if len(calls) <= 4:
                 raise httpx.ConnectError("PRIVATE_PROVIDER_BODY", request=request)
+            return httpx.Response(200, json={"choices": [{
+                "message": {"role": "assistant", "content": "Healthy fixture"}}]})
+        if openrouter_429:
+            if len(calls) <= 4:
+                return httpx.Response(429, json={"error": {"message": "rate limit"}})
             return httpx.Response(200, json={"choices": [{
                 "message": {"role": "assistant", "content": "Healthy fixture"}}]})
         if len(calls) > 1 and scenario == "recover":
@@ -445,12 +454,23 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kw:
             real_client(transport=httpx.MockTransport(reply), **kw))
     async def process(*a, **kw):
-        binding = session.worker_task_binding
+        active_session = runtime.get_session(a[1])
+        if openrouter_429:
+            if not fences:
+                pre_cooldown_sessions.append(active_session)
+                active_session.messages.append({"role": "user", "content": "Previous context"})
+            else:
+                assert active_session is not pre_cooldown_sessions[0]
+                if handoff:
+                    assert a[1] == successor_slot
+                    assert active_session is not successor_prior_session
+                assert not active_session.messages
+        binding = active_session.worker_task_binding
         assert binding.task_id == 42 and not binding.closed
         fences.append(binding._ack.fence)
         messages = [{"role": "user", "content": "fixture"}]
         if openrouter:
-            result = await runtime._chat_with_cloud_call_retry(session, backend, model, messages)
+            result = await runtime._chat_with_cloud_call_retry(active_session, backend, model, messages)
             answer = (FailedAnswer(result["error"], backend_error=result["backend_error"],
                                    reason_code=result["reason_code"])
                       if result.get("error") else _managed_backend_answer(result))
@@ -486,6 +506,21 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
             assert public["backend_error"]["kind"] == "connection_error"
             assert fences == [1] and inner_waits == [5, 10, 20]
             assert len(calls) == 4
+        elif openrouter_429:
+            assert public["backend_error"]["status_code"] == 429
+            assert fences == [1] and inner_waits == [60, 120, 240]
+            assert len(calls) == 4
+            row = conn.execute(
+                "SELECT new_value FROM task_history WHERE task_id=? AND action='lease_release'",
+                (42,),
+            ).fetchone()
+            receipt = json.loads(row["new_value"])
+            assert receipt["outcome"] == "return"
+            assert receipt["fence"] == 1
+            assert receipt["note"] == "backend_error:openrouter:rate_limited:429"
+            if handoff:
+                worker.stop_event.set()
+                return False
         elif gateway:
             assert public["backend_error"]["status_code"] == 504
             assert fences == [1] and inner_waits == [7, 10, 20]
@@ -516,10 +551,30 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
         thread = execution.thread
         thread.join(10)
         assert not thread.is_alive()
+        if handoff:
+            assert client.read(42).status == "pending"
+            assert not client.read(42).leased
+            successor_slot = _add_test_worker({"name": "Cloud retry successor", "type": "continuous"}, path)
+            slots.update_slot(successor_slot, {"backend": "openrouter", "model": model,
+                "enabled": True, "mode": "safe", "task_id": 42, "pause_after": 0}, path)
+            successor_prior_session = runtime.get_session(successor_slot)
+            successor_prior_session.messages.append({"role": "user", "content": "Other task context"})
+            conn.execute("UPDATE tasks SET assigned_slot=? WHERE id=42", (successor_slot,))
+            conn.commit()
+            ident = successor_slot
+            response, code = control.start_worker_execution(ident)
+            assert code == 200 and response["ok"] is True
+            execution = control._WORKER_EXECUTIONS[ident]
+            thread = execution.thread
+            thread.join(10)
+            assert not thread.is_alive()
+            recorded = client.task_result_snapshot(42)["result"]
+            assert recorded["fence"] == 2 and recorded["accepted"] is False
+            assert recorded["submission"]["cooldown_scope_id"]
         assert all(json.loads(request.content)["model"] == model for request in calls)
         task = dict(conn.execute("SELECT * FROM tasks WHERE id=42").fetchone())
         current = slots.get_slot(ident, path)
-        if scenario in {"recover", "connection_recover", "gateway_retry", "gateway_recover"}:
+        if scenario in {"recover", "connection_recover", "gateway_retry", "gateway_recover"} or openrouter_429:
             if gateway:
                 assert all(request.url.path == "/api/v1/chat/completions" for request in calls)
             if scenario == "gateway_retry":
@@ -1547,6 +1602,14 @@ def test_worker_return_note_uses_fixed_codes_only():
             == "backend_error:ollama:quota_exceeded:429")
     assert (control._worker_return_note({"provider": "openrouter", "kind": "connection_error"}, None)
             == "backend_error:openrouter:connection_error")
+    assert control._worker_return_note(
+        {"provider": "openrouter", "kind": "http_error", "status_code": 429},
+        "cloud_call_retry_exhausted",
+    ) == "backend_error:openrouter:rate_limited:429"
+    assert control._worker_return_note(
+        {"provider": "openrouter", "kind": "http_error", "status_code": 504},
+        "cloud_call_retry_exhausted",
+    ) == "model_failure:cloud_call_retry_exhausted"
     assert control._worker_return_note(None, None) == "model_failure:unclassified"
 
 
