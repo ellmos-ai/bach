@@ -3,6 +3,7 @@
 ## Unreleased — Ticket-Lease-Marker sind keine Worker-Arbeit (T-20261129-475993187)
 
 - `TaskLeaseClient.task_candidates` lässt Tasks mit genau dem Marker `ticket:<ID>:ticket-master` aus, lokal per SQL und remote als Filter, wie bisher die Review-Marker. Andere Ticket-Provenienz (`ticket:<ID>:<Erzeuger>`, Claim-Salt nach TASKDB-SALT-LEASE-VERTRAG-v1) bleibt gewöhnliche Arbeit. ticket-master legt sie über `POST /api/tasks` als Claim-Sperre über Hosts hinweg an (`ticket:<ID>:ticket-master`). Bisher nahmen die allgemeinen Worker sie als gewöhnliche Aufgabe auf und arbeiteten den Tickettitel ab (Task #4502 am 29.11.). Ein solches Ticket blieb dabei für alle ticket-master-Hosts gesperrt.
+- Auch der Legacy-Pfad `offene_tasks` (`task_runner.py`, genutzt von `worker.py --category tickets|all`) lässt genau diesen Marker aus, in beiden Abfragen. Ein per `return` auf `pending` zurückgesetzter Marker wäre dort sonst wieder Arbeit gewesen. Schemata ohne `source`-Spalte bleiben unverändert. Tests in `system/tests/test_task_runner_ticket_lease_markers.py` (T-20261129-247807941, F3).
 - Die Lease selbst bleibt erhalten: `POST /api/tasks/{id}/lease` prüft die Quelle nicht.
 - Tests in `system/tests/test_native_lease_content.py` (lokal und remote).
 
