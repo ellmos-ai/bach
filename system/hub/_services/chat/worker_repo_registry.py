@@ -199,9 +199,10 @@ def load_registry(path: Path | None = None) -> dict:
 
 
 def is_verified_result_only_task(snapshot, slot, allowed_repositories):
-    """Recognise documented non-repository work from a valid local registry."""
-    tools = slot.get("allowed_tools")
-    if (not isinstance(tools, list) or set(tools) != {"task_manage"}
+    """Recognise an explicitly routed result-only task with no repository binding."""
+    slot_id = slot.get("id")
+    if (not isinstance(slot_id, str) or not slot_id or snapshot.get("assigned_slot") != slot_id
+            or slot.get("allowed_tools") != ["task_manage"]
             or allowed_repositories or not registry_path().exists()
             or snapshot.get("github_pr_review_required") not in (None, False, 0)
             or snapshot.get("completion_contract_json") is not None):

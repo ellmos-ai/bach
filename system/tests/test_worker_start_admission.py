@@ -166,9 +166,15 @@ def test_result_only_task_with_confirmed_no_repository_does_not_create_worktree(
     monkeypatch.setattr(worker_git, "start_task_worktree",
         lambda *_args, **_kwargs: pytest.fail("Result-only task must not create a Git worktree"))
     from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
-    profile = {"type": "once", "allowed_tools": ["task_manage"]}
-    snapshot = leased_binding.task_snapshot()
+    profile = {"id": "document-worker", "type": "once", "allowed_tools": ["task_manage"]}
+    unrouted = leased_binding.task_snapshot()
+    assert WorkerLeaseBinding._repository_rejection_reason(unrouted, profile) == "repository_unverified"
+    snapshot = {**unrouted, "assigned_slot": profile["id"]}
     assert WorkerLeaseBinding._repository_rejection_reason(snapshot, profile) is None
+    assert WorkerLeaseBinding._repository_rejection_reason(
+        snapshot, {**profile, "id": "other-worker"}
+    ) == "repository_unverified"
+    monkeypatch.setattr(leased_binding, "task_snapshot", lambda: snapshot)
     assert WorkerLeaseBinding._repository_rejection_reason(
         {**snapshot, "github_pr_review_required": True}, profile
     ) == "repository_unverified"
