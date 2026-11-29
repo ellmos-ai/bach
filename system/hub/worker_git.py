@@ -2355,7 +2355,7 @@ def _has_unpushed_commits(
 # Zurückgegebene/blockierte Tasks behalten sonst ewig ihren Worktree (nur "done" wurde je aufgeräumt).
 _CLEANUP_ABANDONED_STATUSES = frozenset({"blocked", "pending", "open", "cancelled"})
 _CLEANUP_ABANDONED_MIN_IDLE_SECONDS = 3600
-_CLEANUP_CACHE_PARTS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+_CLEANUP_CACHE_PARTS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache"})
 
 
 def _task_cleanup_repo(target: Path, live_repo: Path) -> Path:

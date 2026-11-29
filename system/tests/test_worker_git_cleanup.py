@@ -642,7 +642,9 @@ class TestAbandonedTaskWorktreeGC:
     def test_cache_only_ignored_content_does_not_block(self, tmp_path, monkeypatch):
         live, repo, wts, db, trees, _ = self._setup(tmp_path, monkeypatch, {8: "blocked"})
         wt = trees[8]
-        self._commit_gitignore(repo, wt, "__pycache__/\n")
+        self._commit_gitignore(repo, wt, "__pycache__/\n.cache/\n")
+        (wt / ".cache" / ".worker-check" / "home").mkdir(parents=True)
+        (wt / ".cache" / ".worker-check" / "home" / "c").write_bytes(b"x")
         (wt / "__pycache__").mkdir()
         (wt / "__pycache__" / "m.pyc").write_bytes(b"x")
         res = gc_completed_task_worktrees(db_path=db, repo_root=live, worktrees_dir=wts, dry_run=False)
