@@ -1988,8 +1988,12 @@ class SharedGUIReleaseMiddleware(BaseHTTPMiddleware):
                     verify_installed_dist,
                 )
                 kit = get_pinned_kit_manifest()
-                dist = verify_installed_dist(ASTRO_DIST_DIR, expected_commit=kit.get("pinned_source_commit"),
-                                             requested_page=page)
+                dist = await asyncio.to_thread(
+                    verify_installed_dist,
+                    ASTRO_DIST_DIR,
+                    expected_commit=kit.get("pinned_source_commit"),
+                    requested_page=page,
+                )
                 trusted = (kit.get("verified") is True and dist.get("verified") is True
                            and type(kit.get("expected_page_count")) is int
                            and dist.get("page_count") == kit["expected_page_count"])
