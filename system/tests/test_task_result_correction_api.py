@@ -158,6 +158,12 @@ def test_service_identity_headers_are_forwarded_and_required_by_middleware(api_r
         call_next,
     ))
     assert incomplete.status_code == 403
+    headers = {"X-BACH-Result-Service-ID": service_id, "X-BACH-Result-Service": service_token}
+    document_path = "/api/tasks/42/result/document"
+    assert asyncio.run(middleware.dispatch(request_for(document_path, headers), call_next)) == "passed"
+    forbidden = asyncio.run(middleware.dispatch(request_for(document_path, headers, method="POST"), call_next))
+    assert forbidden.status_code == 403
+
     unrelated = asyncio.run(middleware.dispatch(
         request_for("/api/tasks/42/lease", {
             "X-BACH-Result-Service-ID": service_id,
@@ -522,3 +528,20 @@ def test_capability_discovery_routes_keep_device_and_headless_auth(monkeypatch):
     monkeypatch.setattr(headless, "_verify_api_key", lambda _key: True)
     valid_key = request("/api/v1/task-capabilities", (("X-BACH-Key", "valid"),))
     assert asyncio.run(headless.verify_auth(valid_key, api_key=None)) is True
+
+
+def test_document_download_preserves_review_result_bytes(api_review):
+    server, _, task_id, client, submitted, read_token, _ = api_review
+    result_id = submitted["result_id"]
+    result = client.task_result_snapshot(task_id)["result"]
+    response = asyncio.run(server.download_task_result_document(task_id, _request(read_token)))
+
+    assert result["accepted"] is False
+    assert client.read(task_id).status == "review"
+    assert client.read(task_id).leased is False
+    assert response.body == submitted["result"].encode("utf-8")
+    assert response.headers["content-disposition"] == (
+        f'attachment; filename="task-{task_id}-result-{result_id}.md"'
+    )
+    assert response.headers["x-content-sha256"] == hashlib.sha256(response.body).hexdigest()
+    assert response.headers["x-content-sha256"] == submitted["result_sha256"]
