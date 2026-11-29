@@ -9199,7 +9199,11 @@ def _persistent_worker_trace_contract():
         return None
 
 def _persistent_worker_reconciliation_scan(client, checkpoint, profile_status):
-    """Read every task eligible for normal-loop pickup and its native lease/traces."""
+    """Read every task eligible for normal-loop pickup and its native lease/traces.
+
+    ticket-master lease markers are included: they are not pickup work, but an
+    old generation may still hold a lease or have left a trace on one.
+    """
     import hashlib
     import json
     from hub._services.task_lease_client import LeaseProtocolError
@@ -9216,7 +9220,8 @@ def _persistent_worker_reconciliation_scan(client, checkpoint, profile_status):
     while True:
         if offset > max_candidates:
             raise LeaseProtocolError("Task-Inventar überschreitet das Scanlimit")
-        page = client.task_candidates(limit=limit, offset=offset)
+        page = client.task_candidates(limit=limit, offset=offset,
+                                      include_ticket_lease_markers=True)
         if (not isinstance(page, dict) or set(page) != {"tasks", "total", "has_more", "offset"}
                 or not isinstance(page.get("tasks"), list)
                 or type(page.get("total")) is not int or page["total"] < 0
