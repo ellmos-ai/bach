@@ -70,15 +70,20 @@ class TestGuxLifeRoutinenKalender(unittest.TestCase):
     # ── GUX-048 & GUX-049: Separation of System- and Personal Routines ──
 
     def test_gux_048_routinen_tab_bach_separation(self):
-        """GUX-048: /routinen?tab=bach serves daemon system jobs and provides link to personal life routines."""
+        """GUX-048: the routines page separates BACH jobs from personal Life routines."""
         client = TestClient(server.app, base_url="http://127.0.0.1:8000")
         try:
             resp = client.get("/routinen?tab=bach")
             self.assertEqual(resp.status_code, 200)
             text = resp.text
-            # Checks for BACH system routines tab
-            self.assertIn("tab-bach", text)
-            self.assertIn("Zeitgesteuerte BACH-Jobs", text)
+            if os.environ.get("ELLMOS_SYSTEM_GUI_DIST"):
+                self.assertIn('data-source-card="bach"', text)
+                self.assertIn('id="routine-source-filter"', text)
+                self.assertIn('<option value="bach">BACH</option>', text)
+                self.assertIn('<option value="life">Life', text)
+            else:
+                self.assertIn("tab-bach", text)
+                self.assertIn("Zeitgesteuerte BACH-Jobs", text)
             # Checks for clear reference/link to /life?tab=routinen for personal routines
             self.assertIn("/life?tab=routinen", text)
         finally:
@@ -221,7 +226,12 @@ class TestGuxLifeRoutinenKalender(unittest.TestCase):
             res = client.get("/life?tab=selbstmanagement")
             self.assertEqual(res.status_code, 200)
             self.assertIn("btn-focus-window", res.text)
-            self.assertIn("openFocusWindow()", res.text)
+            if os.environ.get("ELLMOS_SYSTEM_GUI_DIST"):
+                self.assertIn("getElementById('btn-focus-window')?.addEventListener('click'", res.text)
+                self.assertIn("if (url.origin !== location.origin) return;", res.text)
+                self.assertIn("window.open(url.href, 'life-focus-timer'", res.text)
+            else:
+                self.assertIn("openFocusWindow()", res.text)
             self.assertIn("life?tab=selbstmanagement&focus=1", res.text)
 
             # 2. When loaded with ?focus=1, script applies .standalone-focus
