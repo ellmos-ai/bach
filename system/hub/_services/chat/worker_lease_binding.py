@@ -253,7 +253,8 @@ class WorkerLeaseBinding:
                 or (model is not None and (type(model) is not str or not model.strip()))):
             return None
         fields = ("id", "model", "backend", "role_id", "sub_mode",
-                  "require_assigned_slot", "enforce_model_binding", "pickup_filter", "allowed_repositories")
+                  "require_assigned_slot", "enforce_model_binding", "pickup_filter",
+                  "allowed_repositories", "allowed_tools")
         return {key: copy.deepcopy(slot[key]) for key in fields if key in slot}
 
     @staticmethod
@@ -420,7 +421,9 @@ class WorkerLeaseBinding:
         except Exception:  # noqa: BLE001 -- malformed worker policy fails closed.
             return "repository_capability_missing"
         try:
-            from .worker_repo_registry import registry_path, resolve_task_repository
+            from .worker_repo_registry import is_verified_result_only_task, registry_path, resolve_task_repository
+            if is_verified_result_only_task(snapshot, slot, repositories):
+                return None
             binding = resolve_task_repository(snapshot.get("id"))
         except Exception:  # noqa: BLE001 -- unreadable/malformed registry fails closed.
             from .worker_repo_registry import registry_path
