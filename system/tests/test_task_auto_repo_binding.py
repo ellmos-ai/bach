@@ -430,3 +430,61 @@ def test_heal_hook_skips_borrowed_connections_and_throttles(canonical_env, monke
     assert calls == [{"limit": wlb._RESOLVER_HEAL_LIMIT}]
     wlb._heal_resolver_repository_bindings(canonical, monotonic=lambda: 1200.0)
     assert len(calls) == 2
+
+
+def _unbound_origin_resolver(canonical_env):
+    from hub import task_audit
+
+    with sqlite3.connect(canonical_env.db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        origin = conn.execute(
+            "INSERT INTO tasks (title, status, priority) VALUES ('Ohne Repo', 'pending', 'P2')").lastrowid
+        row = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (origin,)).fetchone())
+        resolver = task_audit._ensure_block_resolver(
+            conn, origin, row, reason="x", changed_by="test", now="2026-11-28T10:00:00+00:00")
+        conn.commit()
+    return resolver
+
+
+def test_resolver_sweep_limit_bounds_attempts_not_successes(canonical_env, monkeypatch):
+    monkeypatch.setattr(registry, "_resolver_sweep_failures", {})
+    unbindable = [_unbound_origin_resolver(canonical_env) for _ in range(4)]
+    attempted = []
+    real = registry.enroll_resolver_task_repository
+    monkeypatch.setattr(registry, "enroll_resolver_task_repository",
+                        lambda tid, **kw: attempted.append(tid) or real(tid, **kw))
+
+    first = registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: 1000.0)
+    assert attempted == unbindable[:3]
+    assert first["skipped"] == {tid: "parent_binding_missing" for tid in unbindable[:3]}
+
+    # Failed resolvers rest; the next sweep reaches the remaining one instead of
+    # re-trying the same three (no starvation, constant work per sweep).
+    attempted.clear()
+    second = registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: 1100.0)
+    assert attempted == unbindable[3:]
+    assert second["skipped"] == {unbindable[3]: "parent_binding_missing"}
+
+    attempted.clear()
+    assert registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: 1200.0) == {
+        "enrolled": [], "skipped": {}}
+    assert attempted == []
+
+    # After the cooldown they are retried again.
+    later = 1000.0 + registry._RESOLVER_RETRY_COOLDOWN_SECONDS
+    registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: later)
+    assert attempted == unbindable[:3]
+
+
+def test_resolver_sweep_binds_good_resolver_behind_unbindable_ones(canonical_env, monkeypatch):
+    monkeypatch.setattr(registry, "_resolver_sweep_failures", {})
+    unbindable = [_unbound_origin_resolver(canonical_env) for _ in range(3)]
+    _origin, good = _blocked_origin_with_resolver(canonical_env, "ellmos-ai/bach")
+
+    first = registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: 1000.0)
+    assert first["enrolled"] == []
+    assert set(first["skipped"]) == set(unbindable)
+
+    second = registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: 1120.0)
+    assert second["enrolled"] == [good]
+    assert registry.resolve_task_repository(good).repository == "ellmos-ai/bach"

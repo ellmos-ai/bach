@@ -15,6 +15,8 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1355,12 +1357,24 @@ def enroll_resolver_task_repository(task_id, *, operator: str = _RESOLVER_OPERAT
     return auto_enroll_created_task(tid, repository=parent["repository"], operator=operator)
 
 
-def enroll_pending_resolver_tasks(*, limit: int = 3) -> dict:
-    """Self-healing sweep: bind up to ``limit`` unbound pending native resolvers.
+# Resolvers that could not be bound (e.g. ``parent_binding_missing``) are not
+# retried on every sweep: they rest for a cooldown so that ``limit`` bounds the
+# actual work per sweep and later resolvers are not starved by earlier ones.
+_RESOLVER_RETRY_COOLDOWN_SECONDS = 1800.0
+_resolver_sweep_failures: dict = {}
+_resolver_sweep_failures_lock = threading.Lock()
 
+
+def enroll_pending_resolver_tasks(*, limit: int = 3, monotonic=None) -> dict:
+    """Self-healing sweep: attempt at most ``limit`` unbound pending native resolvers.
+
+    ``limit`` bounds attempts, not successes. A resolver that could not be bound
+    is skipped by later sweeps until ``_RESOLVER_RETRY_COOLDOWN_SECONDS`` passed.
     Never raises; skipped/failed tasks are reported by reason code only.
     """
     result = {"enrolled": [], "skipped": {}}
+    now = (monotonic or time.monotonic)()
+    database = None
     try:
         path = registry_path()
         database = Path.home() / ".bach" / "bach.db"
@@ -1379,11 +1393,19 @@ def enroll_pending_resolver_tasks(*, limit: int = 3) -> dict:
             conn.close()
     except Exception:  # noqa: BLE001 -- a sweep must never disturb the caller.
         return result
+    db_key = str(database)
+    with _resolver_sweep_failures_lock:
+        for key in [k for k, failed_at in _resolver_sweep_failures.items()
+                    if now - failed_at >= _RESOLVER_RETRY_COOLDOWN_SECONDS]:
+            del _resolver_sweep_failures[key]
+        resting = {k[1] for k in _resolver_sweep_failures if k[0] == db_key}
+    attempts = 0
     for (tid,) in rows:
-        if len(result["enrolled"]) >= limit:
+        if attempts >= limit:
             break
-        if str(tid) in bound:
+        if str(tid) in bound or tid in resting:
             continue
+        attempts += 1
         try:
             receipt = enroll_resolver_task_repository(tid)
             if receipt.get("state") in {"enrolled", "already_bound"}:
@@ -1394,6 +1416,10 @@ def enroll_pending_resolver_tasks(*, limit: int = 3) -> dict:
             result["skipped"][tid] = exc.reason_code
         except Exception:  # noqa: BLE001
             result["skipped"][tid] = "enrollment_failed"
+    if result["skipped"]:
+        with _resolver_sweep_failures_lock:
+            for tid in result["skipped"]:
+                _resolver_sweep_failures[(db_key, tid)] = now
     if result["enrolled"] or result["skipped"]:
         _log.info("resolver_enrollment_sweep enrolled=%s skipped=%s",
                   result["enrolled"], sorted(set(result["skipped"].values())))
