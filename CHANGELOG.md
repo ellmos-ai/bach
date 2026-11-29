@@ -5,6 +5,7 @@
 - `TaskLeaseClient.task_candidates` lässt Tasks mit genau dem Marker `ticket:<ID>:ticket-master` aus, lokal per SQL und remote als Filter, wie bisher die Review-Marker. Andere Ticket-Provenienz (`ticket:<ID>:<Erzeuger>`, Claim-Salt nach TASKDB-SALT-LEASE-VERTRAG-v1) bleibt gewöhnliche Arbeit. ticket-master legt sie über `POST /api/tasks` als Claim-Sperre über Hosts hinweg an (`ticket:<ID>:ticket-master`). Bisher nahmen die allgemeinen Worker sie als gewöhnliche Aufgabe auf und arbeiteten den Tickettitel ab (Task #4502 am 29.11.). Ein solches Ticket blieb dabei für alle ticket-master-Hosts gesperrt.
 - Die Lease selbst bleibt erhalten: `POST /api/tasks/{id}/lease` prüft die Quelle nicht.
 - Tests in `system/tests/test_native_lease_content.py` (lokal und remote).
+- Die Neustart-Reconciliation persistenter Worker (`_persistent_worker_reconciliation_scan`) liest ihr Inventar mit `task_candidates(include_ticket_lease_markers=True)` und sieht Marker damit wieder. Lease oder Trace einer alten Worker-Generation auf einem Marker blockiert die Freigabe wie bei jeder anderen Task; bisher galt die Generation dann als `settled`. Die normale Abholung schließt Marker weiter aus. Der Quelltext von `task_candidates` gehört zum Tracevertrag, ältere Checkpoints enden deshalb fail-closed in `checkpoint_contract_mismatch`. Tests in `system/tests/test_persistent_worker_recovery.py` (T-20261129-247807941, F2).
 
 ## Unreleased — Kredite und Umschuldung über credits-core
 
