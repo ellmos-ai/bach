@@ -142,6 +142,7 @@ def test_candidate_page_bounds_are_strict(mem_db, limit, offset):
 
 
 TICKET_MARKER = "ticket:T-20261129-160997089:ticket-master"
+OTHER_TICKET_SOURCE = "ticket:T-20261129-160997089:codex"
 
 
 def test_ticket_lease_markers_are_never_ordinary_candidates(mem_db):
@@ -150,10 +151,13 @@ def test_ticket_lease_markers_are_never_ordinary_candidates(mem_db):
     marker = _insert_task(mem_db, title="T-20261129-160997089 Logs mergen", status="pending")
     mem_db.execute("UPDATE tasks SET source=?, category='tickets', assigned_to='TICKET-MASTER' WHERE id=?",
                    (TICKET_MARKER, marker))
+    # Other ticket provenance (claim salt of a real software task) stays ordinary work.
+    salted = _insert_task(mem_db, title="ticket work", status="pending")
+    mem_db.execute("UPDATE tasks SET source=? WHERE id=?", (OTHER_TICKET_SOURCE, salted))
     mem_db.commit()
     client = TaskLeaseClient(conn=mem_db)
     page = client.task_candidates()
-    assert [task["id"] for task in page["tasks"]] == [ordinary] and page["total"] == 1
+    assert sorted(task["id"] for task in page["tasks"]) == sorted([ordinary, salted]) and page["total"] == 2
     # The lease itself stays available to ticket-master.
     assert acquire(client, marker).task_id == marker
 
@@ -163,7 +167,8 @@ def test_remote_candidate_pages_drop_ticket_lease_markers(mem_db, monkeypatch):
                         lambda: {"mode": "worker", "lead_url": "http://lead.invalid"})
     client = TaskLeaseClient(conn=mem_db, device_token="test-device")
     tasks = [{"id": 7, "task_version": "a" * 64},
-             {"id": 8, "task_version": "b" * 64, "source": TICKET_MARKER}]
+             {"id": 8, "task_version": "b" * 64, "source": TICKET_MARKER},
+             {"id": 9, "task_version": "c" * 64, "source": OTHER_TICKET_SOURCE}]
     monkeypatch.setattr(client, "_http_request", lambda method, path: (200, {
-        "success": True, "tasks": tasks, "has_more": False, "count": 2, "total": 2, "offset": 0}))
-    assert [task["id"] for task in client.task_candidates()["tasks"]] == [7]
+        "success": True, "tasks": tasks, "has_more": False, "count": 3, "total": 3, "offset": 0}))
+    assert [task["id"] for task in client.task_candidates()["tasks"]] == [7, 9]
