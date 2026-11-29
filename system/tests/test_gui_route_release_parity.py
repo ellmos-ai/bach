@@ -1,7 +1,11 @@
 """A configured shared release must serve its exact bytes at every pinned page."""
 
+import asyncio
 import hashlib
 import json
+from threading import Event
+
+import httpx
 
 import pytest
 from starlette.testclient import TestClient
@@ -134,3 +138,36 @@ def test_static_shells_do_not_grant_private_api_access(shared_release):
     ):
         assert client.get(path).status_code == 401
     assert client.get("/not-a-page").status_code == 401
+
+
+def test_release_verification_does_not_block_other_requests(shared_release, monkeypatch):
+    from hub._services import gui_contract_service
+
+    server, payloads = shared_release
+    verify = gui_contract_service.verify_installed_dist
+    started = Event()
+    release = Event()
+
+    def wait_during_verification(*args, **kwargs):
+        started.set()
+        assert release.wait(timeout=5), "another request could not proceed during verification"
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(gui_contract_service, "verify_installed_dist", wait_during_verification)
+
+    async def exercise():
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            path = "/system/installation-updates"
+            page = asyncio.create_task(client.get(path))
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                response = await client.get("/api/tasks")
+                assert response.status_code == 401
+            finally:
+                release.set()
+                verified = await page
+            assert verified.status_code == 200
+            assert verified.content == payloads[path]
+
+    asyncio.run(exercise())
