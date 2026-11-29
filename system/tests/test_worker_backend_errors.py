@@ -413,7 +413,9 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
     monkeypatch.setattr(control, "runtime", runtime)
     session = ChatSession()
     session.chat_id = ident
-    monkeypatch.setattr(runtime, "get_session", lambda _: session)
+    pre_cooldown_sessions = []
+    if not openrouter_429:
+        monkeypatch.setattr(runtime, "get_session", lambda _: session)
     monkeypatch.setattr(control, "_snapshot_chat_backend", lambda *a, **kw: (backend, model))
     real_client = httpx.AsyncClient
     async def inner_wait(seconds, *, check_active):
@@ -451,12 +453,20 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kw:
             real_client(transport=httpx.MockTransport(reply), **kw))
     async def process(*a, **kw):
-        binding = session.worker_task_binding
+        active_session = runtime.get_session(ident)
+        if openrouter_429:
+            if not fences:
+                pre_cooldown_sessions.append(active_session)
+                active_session.messages.append({"role": "user", "content": "Previous context"})
+            else:
+                assert active_session is not pre_cooldown_sessions[0]
+                assert not active_session.messages
+        binding = active_session.worker_task_binding
         assert binding.task_id == 42 and not binding.closed
         fences.append(binding._ack.fence)
         messages = [{"role": "user", "content": "fixture"}]
         if openrouter:
-            result = await runtime._chat_with_cloud_call_retry(session, backend, model, messages)
+            result = await runtime._chat_with_cloud_call_retry(active_session, backend, model, messages)
             answer = (FailedAnswer(result["error"], backend_error=result["backend_error"],
                                    reason_code=result["reason_code"])
                       if result.get("error") else _managed_backend_answer(result))

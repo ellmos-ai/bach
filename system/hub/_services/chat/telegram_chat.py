@@ -7058,6 +7058,8 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                         if supervisor.is_alive or supervisor.failure is not None:
                             raise RuntimeError("Lease-Supervisor vor Rückgabe nicht beendet")
                         control.lease_supervisor = None
+                        from hub._services.worker_rate_limit_cooldown import OPENROUTER_429_RETURN_REASON
+                        reset_after_rate_limit = control.return_note == OPENROUTER_429_RETURN_REASON
                         if not control.task_binding.return_lease(note=control.return_note):
                             raise RuntimeError("Task-Lease vor Wiederaufnahme nicht bestätigt zurückgegeben")
                         control.return_note = ""
@@ -7169,6 +7171,8 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                             )
                         if not retry_waited:
                             return
+                        if reset_after_rate_limit:
+                            runtime.clear_session(worker_id, archive_reason="OpenRouter 429")
                         if persistent_retry_binding is not None:
                             ready_observation = _wait_persistent_core_capacity(
                                 control, persistent_retry_binding

@@ -140,3 +140,19 @@ def test_bind_post_cooldown_rejects_unchanged_result_and_stale_fence_or_scope():
     assert bound.claim_fence == 75
     assert bound.session_scope_id == "sess-new"
     assert bound.result_sha256 != prior_sha
+
+
+@pytest.mark.parametrize("previous", [
+    {"previous_claim_fence": True},
+    {"previous_claim_fence": 0},
+    {"previous_claim_fence": "1"},
+    {"previous_result_sha256": False},
+    {"previous_result_sha256": "a" * 63},
+    {"previous_result_sha256": "z" * 64},
+])
+def test_cooldown_submission_rejects_invalid_previous_receipt(previous):
+    with pytest.raises(RateLimitCooldownError, match=next(iter(previous))):
+        bind_post_cooldown_submission(
+            task_id=1, claim_fence=2, result_text="New evidence",
+            session_scope_id="new-session", cooldown_generation=1, **previous,
+        )
