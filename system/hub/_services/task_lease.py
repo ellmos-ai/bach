@@ -441,6 +441,15 @@ def _cooldown_scope_id(lease_id):
     return hashlib.sha256(f"bach:cooldown-chat:{lease_id}".encode()).hexdigest()
 
 
+def cooldown_scope_for_lease(conn, task_id, lease_id, fence):
+    """Scope a result submission by this lease holder must carry, or None.
+
+    Same derivation as the grant ack; release still verifies it under the fence.
+    Lets the holder-run CLI (no ack at hand) satisfy the post-429 binding.
+    """
+    return _cooldown_scope_id(lease_id) if resume_after_429(conn, task_id, fence) else None
+
+
 def _ack(conn, row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
     resumed = resume_after_429(conn, row["id"], int(row["claim_fence"]))
     return {
