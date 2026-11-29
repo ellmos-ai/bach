@@ -1409,6 +1409,9 @@ class TaskLeaseClient:
                 # so damaged review jobs cannot leak into ordinary pickup.
                 if "source" in columns:
                     where += " AND COALESCE(source, '') NOT LIKE 'worker-result-review:v1:%'"
+                    # ticket-master lease markers (`ticket:<ID>:ticket-master`) are a
+                    # cross-host claim lock, not work: never ordinary pickup.
+                    where += " AND COALESCE(source, '') NOT LIKE 'ticket:%'"
                 intent_table = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' "
                     "AND name='worker_result_review_intents'"
@@ -1452,7 +1455,7 @@ class TaskLeaseClient:
             # from a title, category, source, or remote metadata.
             tasks = [item for item in tasks if not (
                 (type(item.get("source")) is str
-                 and item["source"].startswith("worker-result-review:v1:"))
+                 and item["source"].startswith(("worker-result-review:v1:", "ticket:")))
                 or isinstance(item.get("review_intent"), dict)
                 or item.get("category") == "worker-review")]
         if len({item["id"] for item in tasks}) != len(tasks):

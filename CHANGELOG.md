@@ -1,5 +1,11 @@
 # BACH Changelog
 
+## Unreleased — Ticket-Lease-Marker sind keine Worker-Arbeit (T-20261129-475993187)
+
+- `TaskLeaseClient.task_candidates` lässt Tasks mit `source`-Präfix `ticket:` aus, lokal per SQL und remote als Filter, wie bisher die Review-Marker. ticket-master legt sie über `POST /api/tasks` als Claim-Sperre über Hosts hinweg an (`ticket:<ID>:ticket-master`). Bisher nahmen die allgemeinen Worker sie als gewöhnliche Aufgabe auf und arbeiteten den Tickettitel ab (Task #4502 am 29.11.). Ein solches Ticket blieb dabei für alle ticket-master-Hosts gesperrt.
+- Die Lease selbst bleibt erhalten: `POST /api/tasks/{id}/lease` prüft die Quelle nicht.
+- Tests in `system/tests/test_native_lease_content.py` (lokal und remote).
+
 ## Unreleased — Kredite und Umschuldung über credits-core
 
 - Neuer Handler `bach kredit` (`import`, `list`, `ueberblick`, `vergleich --angebot ZINS/MONATE`) als dünner Adapter auf das Ocean-Modul `credits-core` (Finanzbündel `ellmos-finance-assist-bundle`). Fachlogik und Speicher liegen im Modul, BACH übersetzt nur das Format `umschuldung-state/1` und formatiert die Ausgabe.
