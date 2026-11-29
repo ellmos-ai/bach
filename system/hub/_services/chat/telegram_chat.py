@@ -2376,6 +2376,9 @@ def _worker_return_note(detail, reason_code, transient_failure=None, task_id=Non
 
     With ``task_id`` a ReadTimeout is recorded for the host-stall signal.
     """
+    if (reason_code == "cloud_call_retry_exhausted" and detail
+            and detail.get("provider") == "openrouter" and detail.get("status_code") == 429):
+        return "backend_error:openrouter:rate_limited:429"
     if reason_code:
         return f"model_failure:{reason_code}"
     if detail:
