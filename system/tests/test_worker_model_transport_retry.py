@@ -131,8 +131,7 @@ def test_transport_exhaustion_keeps_policy_bound_queue_continuation(monkeypatch,
     for retries, expected in [(0, 60), (1, 120), (4, 900), (40, 900)]:
         assert _worker_backend_retry_delay(
             profile, answer.backend_error, model=model, retries=retries,
-            waited_seconds=1200, reason_code=answer.reason_code) == (
-                expected if kind == "connection_error" else None)
+            waited_seconds=1200, reason_code=answer.reason_code) == expected
     for changes in ({"type": "once"}, {"max_model_requests": 3},
                     {"backend": "ollama-cloud"}):
         assert _worker_backend_retry_delay(

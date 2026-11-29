@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from hub._services.chat.chat_runtime import ChatRuntime
+from hub._services.chat.slots_config import task_matches_slot_binding
 from hub._services.llm.backend_errors import BackendRequestFailure, cloud_call_retry_delay
 from hub._services.llm.model_backend import OllamaBackend, OpenRouterBackend
 
@@ -30,7 +31,8 @@ def test_backoff_limit_and_retry_after(provider):
     assert cloud_call_retry_delay(_error(provider, retry_after_seconds=701), retries=0, waited_seconds=200) is None
     for value in (True, -1, math.nan, math.inf):
         assert cloud_call_retry_delay(_error(provider), retries=0, waited_seconds=value) is None
-    assert cloud_call_retry_delay(_error(provider, status_code=503), retries=0, waited_seconds=0) is None
+    expected = 5 if provider == "openrouter" else None
+    assert cloud_call_retry_delay(_error(provider, status_code=503), retries=0, waited_seconds=0) == expected
     assert cloud_call_retry_delay(_error("ollama", kind="quota_exceeded", quota_exceeded=True), retries=0, waited_seconds=0) is None
 
 
@@ -43,15 +45,20 @@ def test_openrouter_retry_after_is_whitelisted_and_redacted():
 
 
 class Binding:
-    def __init__(self):
+    def __init__(self, slot_id="", model=""):
         self.active = True
+        self.slot_id = slot_id
+        self.model = model
 
     def assert_active(self):
         if not self.active:
             raise RuntimeError("inactive")
 
     def task_snapshot(self):
-        return {"assigned_slot": "", "required_model": ""}
+        return {"assigned_slot": self.slot_id, "required_model": self.model}
+
+    def matches_execution_slot(self, slot):
+        return task_matches_slot_binding(self.task_snapshot(), slot)
 
 
 def _runtime(monkeypatch, *, provider="ollama"):
@@ -61,7 +68,7 @@ def _runtime(monkeypatch, *, provider="ollama"):
     session = runtime.get_session("worker-fixture")
     profile = {"id": session.chat_id, "enabled": True, "type": "continuous", "status": "running", "model_fallbacks": [],
                "backend": "ollama-cloud" if provider == "ollama" else provider, "model": model}
-    session.worker_task_binding = Binding()
+    session.worker_task_binding = Binding(session.chat_id, model)
     session.require_task_binding = True
     session.worker_slot_reader = lambda: dict(profile)
     return runtime, session, backend, model, profile
