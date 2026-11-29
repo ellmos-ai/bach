@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import sqlite3
 import subprocess
+import threading
 
 import pytest
 
@@ -554,3 +555,124 @@ class TestCompletedWorktreeCleanupAndGC:
         )
         assert branch_check2.returncode == 0
         conn.close()
+
+
+class TestAbandonedTaskWorktreeGC:
+    """Zurückgegebene/blockierte Tasks und Worktrees an gepinnten Quellklonen (PB-14, Dauerhygiene)."""
+
+    H = TestCompletedWorktreeCleanupAndGC
+
+    def _setup(self, tmp_path, monkeypatch, statuses, *, source_clone=False):
+        from hub._services.chat import worker_repo_registry, worker_write_guard
+        from hub import worker_git
+        monkeypatch.setattr(worker_write_guard, "_fresh_locks", lambda *a, **k: None)
+        live_repo, fake_worktrees = self.H._init_repo(tmp_path)
+        repo = live_repo
+        if source_clone:
+            src_root = tmp_path / "sources"
+            repo = src_root / "ellmos-ai" / "bach" / ("a" * 40)
+            repo.parent.mkdir(parents=True)
+            sub_tmp = tmp_path / "srcbuild"
+            sub_tmp.mkdir()
+            built, _ = self.H._init_repo(sub_tmp)
+            built.rename(repo)
+            monkeypatch.setattr(worker_repo_registry, "source_root", lambda: src_root)
+        monkeypatch.setenv("BACH_WORKTREES_DIR", str(fake_worktrees))
+        # Frisch angelegte Bäume gelten sonst als "gerade aktiv".
+        idle = {"s": 7200.0}
+        monkeypatch.setattr(worker_git, "_worktree_idle_seconds", lambda target: idle["s"])
+        conn, db_file = self.H._init_db(tmp_path)
+        trees = {}
+        for tid, status in statuses.items():
+            trees[tid] = start_task_worktree(tid, base_branch="main", repo_root=repo)
+            conn.execute("INSERT INTO tasks (id, title, status) VALUES (?, 'T', ?)", (tid, status))
+        conn.commit()
+        conn.close()
+        return live_repo, repo, fake_worktrees, db_file, trees, idle
+
+    @staticmethod
+    def _branch_exists(repo, tid):
+        return subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/bach-task/{tid}"],
+            cwd=str(repo), check=False,
+        ).returncode == 0
+
+    def _commit_gitignore(self, repo, wt, content):
+        (wt / ".gitignore").write_text(content, encoding="utf-8")
+        subprocess.run(["git", "add", ".gitignore"], cwd=str(wt), check=True)
+        subprocess.run(["git", "commit", "-m", "ign"], cwd=str(wt), check=True, capture_output=True)
+        subprocess.run(["git", "update-ref", "refs/remotes/origin/main", self.H._head_oid(wt)],
+                       cwd=str(repo), check=True)
+
+    def test_blocked_clean_worktree_is_removed_with_branch(self, tmp_path, monkeypatch):
+        live, repo, wts, db, trees, _ = self._setup(
+            tmp_path, monkeypatch, {1: "blocked", 2: "pending", 3: "in_progress", 4: "review"})
+        res = gc_completed_task_worktrees(db_path=db, repo_root=live, worktrees_dir=wts, dry_run=False)
+        assert sorted(res["cleaned_task_ids"]) == [1, 2]
+        assert not trees[1].exists() and not trees[2].exists()
+        assert trees[3].exists() and trees[4].exists()
+        # Branch muss weg, sonst scheitert die erneute Provisionierung ("Task-Branch existiert bereits").
+        assert not self._branch_exists(repo, 1)
+        assert self._branch_exists(repo, 3)
+
+    @pytest.mark.parametrize("case", ["dirty", "unpushed", "ignored", "lease", "recent"])
+    def test_abandoned_gates_fail_closed(self, tmp_path, monkeypatch, case):
+        live, repo, wts, db, trees, idle = self._setup(tmp_path, monkeypatch, {7: "blocked"})
+        wt = trees[7]
+        if case == "dirty":
+            (wt / "x.txt").write_text("wip", encoding="utf-8")
+        elif case == "unpushed":
+            (wt / "x.txt").write_text("wip", encoding="utf-8")
+            subprocess.run(["git", "add", "x.txt"], cwd=str(wt), check=True)
+            subprocess.run(["git", "commit", "-m", "wip"], cwd=str(wt), check=True, capture_output=True)
+        elif case == "ignored":
+            self._commit_gitignore(repo, wt, "secret.env\n")
+            (wt / "secret.env").write_text("TOKEN=1", encoding="utf-8")
+        elif case == "lease":
+            c = sqlite3.connect(db)
+            c.execute("UPDATE tasks SET claim_id='lease-7' WHERE id=7")
+            c.commit()
+            c.close()
+        elif case == "recent":
+            idle["s"] = 10.0
+        res = gc_completed_task_worktrees(db_path=db, repo_root=live, worktrees_dir=wts, dry_run=False)
+        assert res["cleaned_task_ids"] == []
+        assert wt.exists() and self._branch_exists(repo, 7)
+
+    def test_cache_only_ignored_content_does_not_block(self, tmp_path, monkeypatch):
+        live, repo, wts, db, trees, _ = self._setup(tmp_path, monkeypatch, {8: "blocked"})
+        wt = trees[8]
+        self._commit_gitignore(repo, wt, "__pycache__/\n")
+        (wt / "__pycache__").mkdir()
+        (wt / "__pycache__" / "m.pyc").write_bytes(b"x")
+        res = gc_completed_task_worktrees(db_path=db, repo_root=live, worktrees_dir=wts, dry_run=False)
+        assert res["cleaned_task_ids"] == [8]
+
+    def test_worktree_at_pinned_source_clone_is_cleaned(self, tmp_path, monkeypatch):
+        # Gebundene Worker-Worktrees hängen am Quellklon, nicht am Live-Repo (Ursache des ausbleibenden Abbaus).
+        live, src, wts, db, trees, _ = self._setup(
+            tmp_path, monkeypatch, {9: "blocked"}, source_clone=True)
+        res = gc_completed_task_worktrees(db_path=db, repo_root=live, worktrees_dir=wts, dry_run=False)
+        assert res["cleaned_task_ids"] == [9]
+        assert not trees[9].exists() and not self._branch_exists(src, 9)
+
+    def test_foreign_repo_outside_source_root_is_not_trusted(self, tmp_path, monkeypatch):
+        from hub._services.chat import worker_repo_registry
+        live, src, wts, db, trees, _ = self._setup(
+            tmp_path, monkeypatch, {9: "blocked"}, source_clone=True)
+        monkeypatch.setattr(worker_repo_registry, "source_root", lambda: tmp_path / "elsewhere")
+        res = gc_completed_task_worktrees(db_path=db, repo_root=live, worktrees_dir=wts, dry_run=False)
+        assert res["cleaned_task_ids"] == []
+        assert trees[9].exists()
+
+    def test_maybe_gc_is_throttled(self, monkeypatch):
+        from hub import worker_git
+        calls = []
+        done = threading.Event()
+        monkeypatch.setattr(worker_git, "gc_completed_task_worktrees",
+                            lambda **kw: (calls.append(kw), done.set()))
+        monkeypatch.setattr(worker_git, "_gc_last_start", None)
+        assert worker_git.maybe_gc_task_worktrees() is True
+        assert done.wait(5)
+        assert worker_git.maybe_gc_task_worktrees() is False
+        assert calls == [{"dry_run": False}]
