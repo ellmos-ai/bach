@@ -1410,8 +1410,10 @@ class TaskLeaseClient:
                 if "source" in columns:
                     where += " AND COALESCE(source, '') NOT LIKE 'worker-result-review:v1:%'"
                     # ticket-master lease markers (`ticket:<ID>:ticket-master`) are a
-                    # cross-host claim lock, not work: never ordinary pickup.
-                    where += " AND COALESCE(source, '') NOT LIKE 'ticket:%'"
+                    # cross-host claim lock, not work: never ordinary pickup. Only the
+                    # exact marker: other `ticket:<ID>:<producer>` sources stay work
+                    # (TASKDB-SALT-LEASE-VERTRAG-v1 §1/§7).
+                    where += " AND COALESCE(source, '') NOT LIKE 'ticket:%:ticket-master'"
                 intent_table = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' "
                     "AND name='worker_result_review_intents'"
@@ -1455,7 +1457,9 @@ class TaskLeaseClient:
             # from a title, category, source, or remote metadata.
             tasks = [item for item in tasks if not (
                 (type(item.get("source")) is str
-                 and item["source"].startswith(("worker-result-review:v1:", "ticket:")))
+                 and (item["source"].startswith("worker-result-review:v1:")
+                      or (item["source"].startswith("ticket:")
+                          and item["source"].endswith(":ticket-master"))))
                 or isinstance(item.get("review_intent"), dict)
                 or item.get("category") == "worker-review")]
         if len({item["id"] for item in tasks}) != len(tasks):
