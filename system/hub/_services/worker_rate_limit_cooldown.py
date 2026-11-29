@@ -18,6 +18,9 @@ MIN_429_COOLDOWN_SECONDS = 1.0
 MAX_429_COOLDOWN_SECONDS = 3600.0
 
 
+OPENROUTER_429_RETURN_REASON = "backend_error:openrouter:rate_limited:429"
+
+
 class RateLimitCooldownError(ValueError):
     """Raised when a 429 cooldown or result-revision binding is invalid or stale."""
 

@@ -29,6 +29,10 @@ class WorkerSelfCheckRequired(ValueError):
     """A confirmed simple-task submission lacks its required full self-check."""
 
 
+class CooldownResultUnchanged(ValueError):
+    """A result after a 429 return repeats the preceding result revision."""
+
+
 class ResultConflict(ValueError):
     """The result, task content or status changed since the operator read it."""
 
@@ -551,6 +555,28 @@ def insert_submission(conn, row, payload, *, worker, now, max_chars=None):
                 if not self_check_met and not completion_asserted:
                     raise WorkerSelfCheckRequired("Vollständiger Selbstcheck erforderlich")
     ensure_result_schema(conn)
+    previous = conn.execute(
+        "SELECT fence, result_sha256 FROM worker_task_results "
+        "WHERE task_id=? AND fence<? ORDER BY fence DESC LIMIT 1",
+        (row["id"], row["claim_fence"]),
+    ).fetchone()
+    if previous is not None and previous[1] == digest:
+        from .worker_rate_limit_cooldown import OPENROUTER_429_RETURN_REASON
+        cooldown_return = conn.execute(
+            """SELECT 1 FROM task_history
+               WHERE task_id=? AND action='lease_release'
+                 AND CASE WHEN json_valid(new_value) THEN
+                     json_extract(new_value, '$.outcome')='return'
+                     AND json_extract(new_value, '$.note')=?
+                     AND json_type(new_value, '$.fence')='integer'
+                     AND json_extract(new_value, '$.fence')>?
+                     AND json_extract(new_value, '$.fence')<?
+                 END
+               LIMIT 1""",
+            (row["id"], OPENROUTER_429_RETURN_REASON, previous[0], row["claim_fence"]),
+        ).fetchone()
+        if cooldown_return is not None:
+            raise CooldownResultUnchanged("Nach einer 429-Rückgabe ist eine geänderte Ergebnisrevision erforderlich")
     version = task_content_version(row)
     cursor = conn.execute("""INSERT INTO worker_task_results
         (task_id,fence,generation,task_version,result,result_sha256,submitted_by,submitted_at,
