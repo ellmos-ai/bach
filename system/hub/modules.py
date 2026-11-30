@@ -61,6 +61,25 @@ def parse_semver(ver: str) -> Tuple[int, int, int]:
 _MODULES_UPDATE_CACHE: Dict[str, Any] = {"data": None, "timestamp": 0.0}
 
 
+
+_SAFE_MODULE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def _safe_module_dir(modules_dir: Path, name: Any) -> Optional[Path]:
+    """Return modules_dir/<name> only for a plain single-segment module name.
+
+    Manifest names and URL path parameters are untrusted: an absolute path or
+    ".." would make the later rmtree/copytree act outside .MODULES.
+    """
+    if not isinstance(name, str) or ".." in name or not _SAFE_MODULE_NAME_RE.fullmatch(name):
+        return None
+    base = modules_dir.resolve()
+    target = (base / name).resolve()
+    if target.parent != base:
+        return None
+    return modules_dir / name
+
+
 class ModulesHandler(BaseHandler):
     """Handler für Modul-Paketverwaltung und Modularer Core Lifecycle."""
 
@@ -998,6 +1017,9 @@ class ModulesHandler(BaseHandler):
         failed_version: str = "",
     ) -> Tuple[bool, str]:
         """Setzt ein Modul auf die jüngste Sicherung aus .MODULES/.backup zurück."""
+        target_dir = _safe_module_dir(self.modules_dir, name)
+        if target_dir is None:
+            return False, f"Ungültiger Modulname: {name!r}"
         backup_parent = self.modules_dir / ".backup"
         if not backup_parent.is_dir():
             return False, f"Kein Backup-Verzeichnis für Modul '{name}' vorhanden."
@@ -1011,7 +1033,6 @@ class ModulesHandler(BaseHandler):
             return False, f"Keine Sicherung für Modul '{name}' gefunden."
 
         latest_backup = candidates[0]
-        target_dir = self.modules_dir / name
 
         if target_dir.exists():
             shutil.rmtree(target_dir)
@@ -1135,7 +1156,9 @@ class ModulesHandler(BaseHandler):
             if not name:
                 return False, "Fehlender 'name' im Manifest."
 
-            target_dir = self.modules_dir / name
+            target_dir = _safe_module_dir(self.modules_dir, name)
+            if target_dir is None:
+                return False, f"Ungültiger Modulname im Manifest: {name!r}"
 
             if dry_run:
                 return True, f"[DRY-RUN] Modul '{name}' v{version} würde nach {target_dir} installiert."
