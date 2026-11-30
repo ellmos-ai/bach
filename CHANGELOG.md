@@ -1,5 +1,10 @@
 # BACH Changelog
 
+## Unreleased — Sicherheit: Modulnamen bei Install/Rollback
+
+- `ModulesHandler._install_module` und `_rollback_module` akzeptieren nur noch einen schlichten Modulnamen (ein Pfadsegment, kein `..`, kein absoluter Pfad), der direkt unter `.MODULES` liegt (`_safe_module_dir`). Vorher konnte ein Name aus einem Modul-Manifest oder aus `POST /api/modules/rollback/{module_name}` `.MODULES` verlassen, und das folgende `shutil.rmtree` hätte einen fremden Ordner gelöscht.
+- Regressionstests `system/tests/test_modules_install_name_guard.py`.
+
 ## Unreleased — Kredite und Umschuldung über credits-core
 
 - Neuer Handler `bach kredit` (`import`, `list`, `ueberblick`, `vergleich --angebot ZINS/MONATE`) als dünner Adapter auf das Ocean-Modul `credits-core` (Finanzbündel `ellmos-finance-assist-bundle`). Fachlogik und Speicher liegen im Modul, BACH übersetzt nur das Format `umschuldung-state/1` und formatiert die Ausgabe.
