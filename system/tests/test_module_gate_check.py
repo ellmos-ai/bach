@@ -140,3 +140,18 @@ def test_main_cli_execution_with_base_flag(clean_feature_repo):
     report_content = report_path.read_text(encoding="utf-8")
     assert "system/hub/test_module.py" in report_content
     assert "Modul-Gate bestanden" in report_content or "PASS" in report_content
+
+
+def test_module_gate_workflow_reruns_when_pr_title_or_body_is_edited():
+    """The bauort is read from the PR title/body; a corrected bauort must re-run the gate.
+
+    A manual re-run replays the original event payload, so without the ``edited`` type a
+    PR whose title was fixed after opening stays red (bach#821).
+    """
+    import yaml
+
+    workflow = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "module_gate.yml"
+    data = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+    triggers = data.get("on", data.get(True))
+    types = set(triggers["pull_request"]["types"])
+    assert {"opened", "synchronize", "reopened", "edited"} <= types
