@@ -18,10 +18,7 @@ FOREIGN = "codex@WORKSTATION-LG"
 
 @pytest.fixture
 def config_db(conn):
-    conn.execute("""CREATE TABLE system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL,
-        type TEXT DEFAULT 'string', category TEXT, description TEXT, updated_at TEXT,
-        dist_type INTEGER DEFAULT 2)""")
-    conn.commit()
+    # system_config already comes from test_task_lease_service._create_db
     return conn
 
 

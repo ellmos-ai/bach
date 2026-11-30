@@ -16,12 +16,21 @@ import importlib
 import importlib.util
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 EXTERNAL_MODULE = "ellmos_scheduler"
 ROLLBACK_ENV_VAR = "BACH_USE_EXTERNAL_SCHEDULER"
 ADAPTER_FACTORY = "create_bach_adapter"
 _ROLLBACK_OFF_VALUES = {"0", "false", "no", "off"}
+
+
+def external_scheduler_state_db(data_dir: Path) -> Path:
+    """Resolve the configured native store used by scheduler consumers."""
+    configured = os.environ.get("BACH_EXTERNAL_SCHEDULER_DB")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return data_dir / "scheduler_external" / "state.db"
 
 
 @dataclass(frozen=True)

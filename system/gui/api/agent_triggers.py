@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 import sqlite3
 from pathlib import Path
@@ -135,14 +134,8 @@ def _provider():
     ):
         if not hasattr(module, name):
             _error(503, "unavailable", "provider_unavailable")
-    configured = os.environ.get("BACH_EXTERNAL_SCHEDULER_DB")
-    path = (
-        Path(configured).expanduser().resolve()
-        if configured
-        else Path(__file__).resolve().parents[2]
-        / "data"
-        / "scheduler_external"
-        / "state.db"
+    path = scheduler_provider.external_scheduler_state_db(
+        Path(__file__).resolve().parents[2] / "data"
     )
     store = module.SchedulerStore(path)
     return module, store, module.AgentTriggers(store)

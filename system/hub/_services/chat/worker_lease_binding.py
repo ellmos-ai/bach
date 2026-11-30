@@ -139,6 +139,9 @@ class WorkerLeaseBinding:
         self._client = client
         self._snapshot = copy.deepcopy(snapshot)
         self._ack = ack
+        self.resume_after_429 = getattr(ack, "resume_after_429", False)
+        self.cooldown_scope_id = getattr(ack, "cooldown_scope_id", None)
+        self.cooldown_session = None
         self._generation = generation
         self._is_current = is_current
         self._stop_event = stop_event
@@ -253,7 +256,8 @@ class WorkerLeaseBinding:
                 or (model is not None and (type(model) is not str or not model.strip()))):
             return None
         fields = ("id", "model", "backend", "role_id", "sub_mode",
-                  "require_assigned_slot", "enforce_model_binding", "pickup_filter", "allowed_repositories")
+                  "require_assigned_slot", "enforce_model_binding", "pickup_filter",
+                  "allowed_repositories", "allowed_tools")
         return {key: copy.deepcopy(slot[key]) for key in fields if key in slot}
 
     @staticmethod
@@ -420,7 +424,9 @@ class WorkerLeaseBinding:
         except Exception:  # noqa: BLE001 -- malformed worker policy fails closed.
             return "repository_capability_missing"
         try:
-            from .worker_repo_registry import registry_path, resolve_task_repository
+            from .worker_repo_registry import is_verified_result_only_task, registry_path, resolve_task_repository
+            if is_verified_result_only_task(snapshot, slot, repositories):
+                return None
             binding = resolve_task_repository(snapshot.get("id"))
         except Exception:  # noqa: BLE001 -- unreadable/malformed registry fails closed.
             from .worker_repo_registry import registry_path
@@ -1586,6 +1592,8 @@ class WorkerLeaseBinding:
                 try:
                     release = self._operation(self._client.submit_result,
                                               generation=self._generation, result=text,
+                                              **({"cooldown_scope_id": self.cooldown_scope_id}
+                                                 if self.cooldown_session is not None else {}),
                                               **({"_review_binding": self} if self._review_grant is not None else {}))
                 except LeaseDeniedError:
                     # A correlated explicit denial is not an ambiguous commit.

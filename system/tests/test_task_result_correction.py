@@ -688,12 +688,16 @@ def _insert_result_service(conn, scopes, *, principal_id="reviewer-fixture", gen
 
 
 def test_persisted_scopes_compose_with_installed_open_ocean_policy(mem_db):
-    try:
-        importlib.metadata.distribution("open-ocean")
-    except importlib.metadata.PackageNotFoundError:
-        pytest.skip("requires the candidate Open Ocean distribution in the isolated integration environment")
-
     from hub._services import task_result_service
+
+    try:
+        files = importlib.metadata.distribution("open-ocean").files or []
+    except importlib.metadata.PackageNotFoundError:
+        files = []
+    # Editable/older installs list no RECORD entry for the policy file; the loader rejects them by design.
+    if not any(str(f).replace(chr(92), "/") == task_result_service._RESULT_SERVICE_POLICY_RELATIVE_PATH
+               for f in files):
+        pytest.skip("requires the candidate Open Ocean distribution in the isolated integration environment")
     from hub._services.task_result_service import (
         ResultServicePermissionDenied,
         accept_result,

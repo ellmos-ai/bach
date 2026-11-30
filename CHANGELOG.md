@@ -1,9 +1,16 @@
 # BACH Changelog
 
+## Unreleased — Ticket-Lease-Marker sind keine Worker-Arbeit (T-20261129-475993187)
+
+- `TaskLeaseClient.task_candidates` lässt Tasks mit genau dem Marker `ticket:<ID>:ticket-master` aus, lokal per SQL und remote als Filter, wie bisher die Review-Marker. Andere Ticket-Provenienz (`ticket:<ID>:<Erzeuger>`, Claim-Salt nach TASKDB-SALT-LEASE-VERTRAG-v1) bleibt gewöhnliche Arbeit. ticket-master legt sie über `POST /api/tasks` als Claim-Sperre über Hosts hinweg an (`ticket:<ID>:ticket-master`). Bisher nahmen die allgemeinen Worker sie als gewöhnliche Aufgabe auf und arbeiteten den Tickettitel ab (Task #4502 am 29.11.). Ein solches Ticket blieb dabei für alle ticket-master-Hosts gesperrt.
+- Die Lease selbst bleibt erhalten: `POST /api/tasks/{id}/lease` prüft die Quelle nicht.
+- Tests in `system/tests/test_native_lease_content.py` (lokal und remote).
+
 ## Unreleased — Migrationsbackup: Symmetrische Prüfung leerer WAL-Dateien
 
 - `system/core/db.py`: `_same_source_state_with_empty_wal_transition()` akzeptiert nun symmetrisch zu `_same_source_state_for_backup_reuse()` auch den Übergang von einer leeren `0`-Byte-`-wal`-Sidecar-Datei zu `absent` bei unveränderter Datenbank-Identität, wie er nach `_mark_applied([])` auf WAL-Datenbanken beim Schließen des Read-Only-Backup-Handles auftreten kann. Nicht-leere WAL-Änderungen und ausgetauschte leere WAL-Inodes bleiben weiterhin strikt blockiert.
 - Tests `system/tests/test_migration_backup.py`: Regressionstests für `empty -> absent`-WAL-Übergänge und `UpdateHandler._run_migrations` auf WAL-Datenbanken ergänzt.
+- `system/hub/db_sync_readiness.py` (und die Standalone-Kopie `.MODULES/db_sync_readiness`): Quell-Pin `CORE_DB_SHA256` auf den geänderten Stand von `system/core/db.py` nachgezogen; ohne Nachpinnen lehnte `validate_native_db()` jede native DB mit `core-source-pin-mismatch` ab.
 
 ## Unreleased — Kredite und Umschuldung über credits-core
 
