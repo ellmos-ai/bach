@@ -415,7 +415,43 @@ def _validate_task_version(value: Any, *, required: bool = False) -> str | None:
     return value
 
 
-def _ack(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+def resume_after_429(conn, task_id, fence):
+    """An ordinary return does not consume a cooldown before result submission."""
+    if fence <= 1:
+        return False
+    from .worker_rate_limit_cooldown import OPENROUTER_429_RETURN_REASON
+
+    row = conn.execute(
+        """SELECT json_extract(new_value, '$.outcome') FROM task_history
+           WHERE task_id=? AND action='lease_release'
+             AND CASE WHEN json_valid(new_value) THEN
+                 json_type(new_value, '$.fence')='integer'
+                 AND json_extract(new_value, '$.fence') BETWEEN 1 AND ?
+                 AND (json_extract(new_value, '$.outcome') IN ('review', 'done')
+                      OR (json_extract(new_value, '$.outcome')='return'
+                          AND json_extract(new_value, '$.note')=?))
+             END
+           ORDER BY id DESC LIMIT 1""",
+        (task_id, fence - 1, OPENROUTER_429_RETURN_REASON),
+    ).fetchone()
+    return row is not None and row[0] == "return"
+
+
+def _cooldown_scope_id(lease_id):
+    return hashlib.sha256(f"bach:cooldown-chat:{lease_id}".encode()).hexdigest()
+
+
+def cooldown_scope_for_lease(conn, task_id, lease_id, fence):
+    """Scope a result submission by this lease holder must carry, or None.
+
+    Same derivation as the grant ack; release still verifies it under the fence.
+    Lets the holder-run CLI (no ack at hand) satisfy the post-429 binding.
+    """
+    return _cooldown_scope_id(lease_id) if resume_after_429(conn, task_id, fence) else None
+
+
+def _ack(conn, row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+    resumed = resume_after_429(conn, row["id"], int(row["claim_fence"]))
     return {
         "granted": True,
         "task_id": row["id"],
@@ -429,6 +465,8 @@ def _ack(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
         "server_now": _fmt(now),
         "task_version": row.get("claim_task_version"),
         "result_generation": row.get("claim_result_generation"),
+        "resume_after_429": resumed,
+        **({"cooldown_scope_id": _cooldown_scope_id(row["claim_id"])} if resumed else {}),
     }
 
 
@@ -619,7 +657,7 @@ def _acquire_lease(conn: sqlite3.Connection, task_id: int, *, worker_id: str, ho
                     return _deny(task_id, "stale_task_version", now)
                 if row.get("claim_result_generation") != result_generation:
                     return _deny(task_id, "conflict", now)
-                return LeaseResult(_ack(row, now) | {"replayed": True})
+                return LeaseResult(_ack(conn, row, now) | {"replayed": True})
             conn.rollback()
             reason = "already_held_by_caller" if row.get("claimed_by") == worker_id else "held"
             return _deny(task_id, reason, now, holder=_holder_view(row, state),
@@ -700,7 +738,7 @@ def _acquire_lease(conn: sqlite3.Connection, task_id: int, *, worker_id: str, ho
             "requested_profile": (ttl_profile or cfg.default_profile).upper(),
             "took_over": state["kind"], "device": device,
         }, old_value=status)
-        ack = _ack(_row(conn, task_id) or {}, now)
+        ack = _ack(conn, _row(conn, task_id) or {}, now)
         conn.commit()
     except BaseException:
         if conn.in_transaction:
@@ -865,7 +903,7 @@ def renew_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fence:
             return _deny(task_id, "stale_fence", now)
         _history(conn, task_id, "lease_renew", row.get("claimed_by") or "unknown", now,
                  {"fence": fence, "expires_at": new_expires})
-        ack = _ack(_row(conn, task_id) or {}, now)
+        ack = _ack(conn, _row(conn, task_id) or {}, now)
         conn.commit()
     except BaseException:
         if conn.in_transaction:
@@ -954,6 +992,11 @@ def release_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fenc
             return _deny(task_id, "completion_guard", now,
                          detail="Native Worker geben ihr generationgebundenes Ergebnis zur getrennten Review-Abnahme ab")
         if worker_result is not None:
+            resume = resume_after_429(conn, task_id, fence)
+            expected_scope = _cooldown_scope_id(lease_id) if resume else None
+            if worker_result.get("cooldown_scope_id") != expected_scope:
+                conn.rollback()
+                return _deny(task_id, "completion_guard", now, detail="429-Session-Scope fehlt oder ist ungültig")
             from .worker_result_review import review_task_marker, validate_review_release
             if review_task_marker(conn, task_id) and not validate_review_release(
                     conn, row, worker_result, _review_binding):
@@ -961,13 +1004,16 @@ def release_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fenc
                 return _deny(task_id, "completion_guard", now,
                              detail="Review-Abgabe hat keinen aktuellen privaten Ziel- und Ausführungsbeleg")
         if worker_result is not None:
-            from .task_result_service import (WorkerSelfCheckRequired, insert_submission,
+            from .task_result_service import (CooldownResultUnchanged, WorkerSelfCheckRequired, insert_submission,
                                               result_reference)
             try:
                 submitted = insert_submission(
                     conn, row, worker_result, worker=worker, now=_local_naive(now),
                     max_chars=row.get("result_max_chars"),
                 )
+            except CooldownResultUnchanged as exc:
+                conn.rollback()
+                return _deny(task_id, "completion_guard", now, detail=str(exc))
             except WorkerSelfCheckRequired:
                 raise LeaseSelfCheckRequired("Vollständiger Selbstcheck erforderlich") from None
             except ValueError as exc:
@@ -995,6 +1041,8 @@ def release_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fenc
         receipt = None
         if submitted is not None:
             from .task_result_service import prepare_submission_receipt
+            if expected_scope is not None:
+                submitted["cooldown_scope_id"] = expected_scope
             receipt = prepare_submission_receipt(conn, submitted)
             release_detail["submission_receipt"] = receipt
         event_id = _history(conn, task_id, "lease_release", worker, now,

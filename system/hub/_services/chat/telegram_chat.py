@@ -1611,9 +1611,12 @@ def _prepare_bound_task_scope(binding, slot):
         binding.assert_active()
         from hub._services.chat.worker_queue_status import worker_selection_policy
         from hub._services.chat.worker_repo_registry import (
-            canonical_repository_id, registry_path, resolve_task_repository,
+            canonical_repository_id, is_verified_result_only_task, registry_path, resolve_task_repository,
         )
         allowed_repositories = worker_selection_policy(slot)["allowed_repositories"]
+        if is_verified_result_only_task(binding.task_snapshot(), slot, allowed_repositories):
+            binding.assert_active()
+            return
         has_registry = bool(allowed_repositories) or registry_path().exists()
         try:
             pinned_repository = resolve_task_repository(binding.task_id).repository
@@ -2373,6 +2376,10 @@ def _worker_return_note(detail, reason_code, transient_failure=None, task_id=Non
 
     With ``task_id`` a ReadTimeout is recorded for the host-stall signal.
     """
+    if (reason_code == "cloud_call_retry_exhausted" and detail
+            and detail.get("provider") == "openrouter" and detail.get("status_code") == 429):
+        from hub._services.worker_rate_limit_cooldown import OPENROUTER_429_RETURN_REASON
+        return OPENROUTER_429_RETURN_REASON
     if reason_code:
         return f"model_failure:{reason_code}"
     if detail:
@@ -6026,9 +6033,12 @@ def _start_worker_execution(worker_id: str, *, custom_prompt: str | None = None,
                 elif worker_id == "buddha_always_on" and slot.get("_controller_run") is not None:
                     try:
                         _assert_worker_profile_inactive(slot)
-                    except Exception:
-                        return rejected({"error": "Vorheriger Core-Lauf nicht beendet oder leasefrei bestätigt",
-                                         "error_code": "core_previous_run_unconfirmed"}, 409)
+                    except Exception as exc:
+                        payload = {"error": "Vorheriger Core-Lauf nicht beendet oder leasefrei bestätigt",
+                                   "error_code": "core_previous_run_unconfirmed"}
+                        if str(exc) == "worker_delete_leased":
+                            payload["reason"] = "prior_lease_active"
+                        return rejected(payload, 409)
                 budget_record = None
                 if slot.get("max_model_requests") is not None:
                     from hub._services.chat.slots_config import (
@@ -6694,6 +6704,9 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                     assignment_task_id = control.task_binding.task_id
                     assignment_open = True
                 if control.lease_supervisor is None:
+                    if getattr(control.task_binding, "resume_after_429", False):
+                        runtime.clear_session(worker_id, archive_reason="OpenRouter 429")
+                        control.task_binding.assert_active()
                     control.lease_supervisor = WorkerLeaseSupervisor(control.task_binding)
                     control.lease_supervisor.__enter__()
                     # PB-14: every later return of this lease first commits the task tree locally.
@@ -6814,6 +6827,12 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                 try:
                     try:
                         worker_session = runtime.get_session(worker_id)
+                        if getattr(control.task_binding, "resume_after_429", False):
+                            bound_session = control.task_binding.cooldown_session
+                            if bound_session is None and not worker_session.messages:
+                                control.task_binding.cooldown_session = worker_session
+                            elif bound_session is not worker_session:
+                                raise RuntimeError("429-Session-Scope ist nicht mehr aktuell")
                         if overrides_assignment and (current_slot.get("task_prompt") or current_slot.get("prompt")):
                             # Keep the per-run task in the user message. The profile's
                             # default assignment must not compete from the system prompt.
@@ -10066,6 +10085,9 @@ def _resume_always_on_at_startup(stop_event):
     if status == 409:
         if response.get("error_code") == "configuration_version_conflict":
             return {"state": "configuration_changed", "retry": True}
+        if (response.get("error_code") == "core_previous_run_unconfirmed"
+                and response.get("reason") == "prior_lease_active"):
+            return {"state": "waiting_prior_lease", "retry": True}
         pending = response.get("execution", {}).get("terminal") is False
         return {"state": "existing_admission" if pending else "denied", "retry": False,
                 "execution": response.get("execution")}

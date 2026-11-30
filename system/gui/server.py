@@ -1868,15 +1868,15 @@ class DeviceAuthMiddleware(BaseHTTPMiddleware):
             request.state.device = device
             return await call_next(request)
 
-        # A separate service credential may reach only the four exact result
+        # A separate service credential may reach only the exact result
         # routes. The handler verifies its scoped identity and revision in BACH.
         service_id = request.headers.get("X-BACH-Result-Service-ID")
         service_token = request.headers.get("X-BACH-Result-Service")
         if service_id is not None or service_token is not None:
             import re
-            match = re.fullmatch(r"/api/tasks/[1-9][0-9]*/result(?:/history|/correction|/accept)?", path)
+            match = re.fullmatch(r"/api/tasks/[1-9][0-9]*/result(?:/history|/document|/correction|/accept)?", path)
             allowed_methods = {
-                "/result": {"GET"}, "/result/history": {"GET"},
+                "/result": {"GET"}, "/result/history": {"GET"}, "/result/document": {"GET"},
                 "/result/correction": {"POST"}, "/result/accept": {"POST"},
             }
             suffix = path[path.find("/result"):]
@@ -1988,8 +1988,12 @@ class SharedGUIReleaseMiddleware(BaseHTTPMiddleware):
                     verify_installed_dist,
                 )
                 kit = get_pinned_kit_manifest()
-                dist = verify_installed_dist(ASTRO_DIST_DIR, expected_commit=kit.get("pinned_source_commit"),
-                                             requested_page=page)
+                dist = await asyncio.to_thread(
+                    verify_installed_dist,
+                    ASTRO_DIST_DIR,
+                    expected_commit=kit.get("pinned_source_commit"),
+                    requested_page=page,
+                )
                 trusted = (kit.get("verified") is True and dist.get("verified") is True
                            and type(kit.get("expected_page_count")) is int
                            and dist.get("page_count") == kit["expected_page_count"])
@@ -2090,6 +2094,8 @@ try:
     app.include_router(governance_registry_router)
     from gui.api.catalog_projection import router as catalog_projection_router
     app.include_router(catalog_projection_router)
+    from gui.api.automation_lifecycle import router as automation_lifecycle_router
+    app.include_router(automation_lifecycle_router)
 except Exception as e:
     import logging
     logging.getLogger(__name__).warning("System-Agenten-API konnte nicht geladen werden: %s", e)
@@ -3058,6 +3064,29 @@ async def read_task_result(task_id: int, request: Request):
     if isinstance(data.get("result"), dict) and data["result"].get("completion_policy_version") == 1:
         data["completion_evaluation"] = await asyncio.to_thread(_completion_evaluation_read, task_id)
     return data
+
+
+@app.get("/api/tasks/{task_id}/result/document")
+async def download_task_result_document(task_id: int, request: Request):
+    """Download the exact canonical worker result as a Markdown attachment."""
+    data = await read_task_result(task_id, request)
+    record = data.get("result")
+    if not isinstance(record, dict) or type(record.get("result_id")) is not int:
+        raise HTTPException(status_code=404, detail="Kein kanonisches Worker-Ergebnis vorhanden")
+    if record.get("reason") not in {"awaiting_review", "accepted"}:
+        raise HTTPException(status_code=409, detail="Ergebnis ist nicht mehr aktuell")
+    result_id = record["result_id"]
+    text = record.get("result")
+    digest = record.get("result_sha256")
+    if record.get("task_id") != task_id or result_id <= 0 or not isinstance(text, str):
+        raise HTTPException(status_code=409, detail="Ergebnisbeleg ist unvollständig")
+    body = text.encode("utf-8")
+    if hashlib.sha256(body).hexdigest() != digest:
+        raise HTTPException(status_code=409, detail="Ergebnis-Hash stimmt nicht")
+    return Response(body, media_type="text/markdown",
+                    headers={"Content-Disposition": f'attachment; filename="task-{task_id}-result-{result_id}.md"',
+                             "X-Content-SHA256": digest, "Cache-Control": "no-store",
+                             "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/api/tasks/{task_id}/result/history")

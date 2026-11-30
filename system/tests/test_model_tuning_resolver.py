@@ -85,6 +85,13 @@ def test_unified_precedence_chain_with_hardware_catalog_and_reserve(tmp_path: Pa
     assert r_base["num_ctx_source"] == "safe_baseline"
 
 
+@pytest.mark.parametrize(("ram_gib", "supported"), [(4.0, False), (8.0, True)])
+def test_model_support_requires_minimum_ram_tier(ram_gib, supported):
+    result = resolve_effective_num_ctx("qwen3:4b", host_ram_gib=ram_gib)
+    assert result["matched_tier_min_ram_gib"] == 8
+    assert result["supported_on_host"] is supported
+
+
 def test_apply_model_num_ctx_change_syncs_config_reserve_and_unloads(tmp_path: Path):
     cfg_path = tmp_path / "ollama_config.json"
     reserve_path = tmp_path / "resource-reserve.json"
