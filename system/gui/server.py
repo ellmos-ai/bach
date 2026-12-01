@@ -6675,7 +6675,11 @@ async def logs_page():
 
 @app.get("/chat", response_class=HTMLResponse, tags=["shared-gui"])
 async def chat_page():
-    """Buddha Chat Seite."""
+    """Serve the shared chat when present, with the BACH template as fallback."""
+    shared_chat = ASTRO_DIST_DIR / "chat.html"
+    if shared_chat.is_file():
+        return FileResponse(shared_chat)
+
     chat_file = TEMPLATES_DIR / "chat.html"
     if chat_file.exists():
         return FileResponse(chat_file)
