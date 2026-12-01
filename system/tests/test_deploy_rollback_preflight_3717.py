@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 
+import pytest
 from hub._services import gui_contract_service
 from tools.deploy_rollback_preflight import (
     PREFLIGHT_SCHEMA,
@@ -48,6 +50,24 @@ def test_deploy_preflight_receipt_and_artifact(tmp_path: Path, monkeypatch):
     assert receipt["scope_boundary"]["preflight_replaces_browser_acceptance"] is False
     assert receipt["scope_boundary"]["preflight_replaces_tray_acceptance"] is False
     assert out_file.is_file()
+
+
+@pytest.mark.parametrize("failed_step", ["rev-parse", "status"])
+def test_preflight_rejects_failed_git_commands(monkeypatch, failed_step):
+    def run_git(args, *, check=False, **kwargs):
+        stdout = "a" * 40 + "\n" if args[1] == "rev-parse" else ""
+        result = subprocess.CompletedProcess(args, 1 if args[1] == failed_step else 0, stdout)
+        if check:
+            result.check_returncode()
+        return result
+
+    monkeypatch.delenv("ELLMOS_SYSTEM_GUI_DIST", raising=False)
+    monkeypatch.setattr(subprocess, "run", run_git)
+
+    for require_clean in (False, True):
+        receipt = run_deploy_preflight(require_clean_git=require_clean)
+        assert receipt["git_state"]["clean_worktree"] is False
+        assert receipt["preflight_ok"] is False
 
 
 def test_installed_gui_missing_and_wrong_commit_fail_preflight(tmp_path, monkeypatch):

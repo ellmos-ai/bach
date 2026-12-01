@@ -113,6 +113,7 @@ def check_git_state(repo_root: Path) -> dict[str, Any]:
         head_proc = subprocess.run(
             ["git", "rev-parse", "HEAD"],
             cwd=str(repo_root),
+            check=True,
             capture_output=True,
             text=True,
             timeout=10,
@@ -120,16 +121,17 @@ def check_git_state(repo_root: Path) -> dict[str, Any]:
         status_proc = subprocess.run(
             ["git", "status", "--porcelain"],
             cwd=str(repo_root),
+            check=True,
             capture_output=True,
             text=True,
             timeout=10,
         )
-        head_commit = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+        head_commit = head_proc.stdout.strip() or None
         dirty_lines = [ln for ln in status_proc.stdout.splitlines() if ln.strip()]
         return {
-            "git_available": head_proc.returncode == 0,
+            "git_available": head_commit is not None,
             "head_commit": head_commit,
-            "clean_worktree": len(dirty_lines) == 0,
+            "clean_worktree": head_commit is not None and not dirty_lines,
             "dirty_count": len(dirty_lines),
             "dirty_files": dirty_lines[:25],
         }
