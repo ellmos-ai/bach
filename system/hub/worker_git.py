@@ -15,6 +15,7 @@ Implementiert:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -32,6 +33,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
+
+from filelock import FileLock, Timeout
 
 log = logging.getLogger(__name__)
 
@@ -795,6 +798,15 @@ def is_live_path_blocked(path: str | Path) -> Optional[str]:
     return None
 
 
+def _task_worktree_lifecycle_lock(worktrees_dir: Path, task_id: int | str) -> FileLock:
+    """Serialize provisioning and removal for the same worktree across processes."""
+    key = hashlib.sha256(str(task_id).strip().encode("utf-8")).hexdigest()
+    lock_path = worktrees_dir / f".task-lifecycle-{key}.lock"
+    if lock_path.is_symlink():
+        raise RuntimeError("Worktree-Sperrdatei ist ein Link")
+    return FileLock(str(lock_path))
+
+
 def start_task_worktree(
     task_id: int | str,
     *,
@@ -813,8 +825,33 @@ def start_task_worktree(
     if task_code_capability:
         # Reject aliases before authorization, mkdir, or any Git side effect.
         _public_source_config_key(task_id)
-    task_id_str = str(task_id).strip()
     worktrees_dir = get_worktrees_dir()
+    try:
+        with _task_worktree_lifecycle_lock(worktrees_dir, task_id).acquire(timeout=30):
+            return _start_task_worktree(
+                task_id,
+                worktrees_dir=worktrees_dir,
+                base_branch=base_branch,
+                repo_root=repo_root,
+                worker_task_binding=worker_task_binding,
+                task_code_capability=task_code_capability,
+                expected_repository=expected_repository,
+            )
+    except Timeout as exc:
+        raise RuntimeError("Task-Worktree wird gerade bereitgestellt oder bereinigt") from exc
+
+
+def _start_task_worktree(
+    task_id: int | str,
+    *,
+    worktrees_dir: Path,
+    base_branch: str,
+    repo_root: Path | None,
+    worker_task_binding,
+    task_code_capability: bool,
+    expected_repository: str | None,
+) -> Path:
+    task_id_str = str(task_id).strip()
     target_dir = worktrees_dir / f"task-{task_id_str}"
     branch_name = f"bach-task/{task_id_str}"
     repo = Path(repo_root or get_live_repo_root()).resolve()
@@ -1640,7 +1677,6 @@ def _finish_task(
 
 
 from contextlib import contextmanager
-import hashlib
 
 
 @contextmanager
@@ -2740,52 +2776,53 @@ def cleanup_task_worktree(
         tid = int(task_id_str)
         if isinstance(task_id, bool) or tid <= 0 or str(tid) != task_id_str:
             return False
-        repo = _task_cleanup_repo(wt_root / f"task-{tid}", repo)
-        if enforce_completion_contract or db_path is not None:
-            diag = inspect_task_worktree_cleanup(
-                tid, db_path=db_path, repo_root=repo, worktrees_dir=wt_root,
+        with _task_worktree_lifecycle_lock(wt_root, tid).acquire(timeout=0):
+            repo = _task_cleanup_repo(wt_root / f"task-{tid}", repo)
+            if enforce_completion_contract or db_path is not None:
+                diag = inspect_task_worktree_cleanup(
+                    tid, db_path=db_path, repo_root=repo, worktrees_dir=wt_root,
+                )
+                if not diag.get("eligible"):
+                    return False
+            from hub._services.chat import worker_write_guard as guard
+            _, resolved_wt_root = guard._paths(repo, wt_root)
+            target = guard._registered_tree(repo, resolved_wt_root, tid)
+            guard._fresh_locks(repo, resolved_wt_root, target)
+            status = subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=all"],
+                cwd=str(target), capture_output=True, text=True, check=False, timeout=15,
             )
-            if not diag.get("eligible"):
+            if status.returncode != 0 or status.stdout.strip():
                 return False
-        from hub._services.chat import worker_write_guard as guard
-        _, resolved_wt_root = guard._paths(repo, wt_root)
-        target = guard._registered_tree(repo, resolved_wt_root, tid)
-        guard._fresh_locks(repo, resolved_wt_root, target)
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"],
-            cwd=str(target), capture_output=True, text=True, check=False, timeout=15,
-        )
-        if status.returncode != 0 or status.stdout.strip():
-            return False
-        head_res = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD^{commit}"],
-            cwd=str(target), capture_output=True, text=True, check=False, timeout=10,
-        )
-        head_oid = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
-        unpushed, _ = _has_unpushed_commits(repo, target, tid, head_oid)
-        if unpushed:
-            return False
-        guard._fresh_locks(repo, resolved_wt_root, target)
-        removed = subprocess.run(
-            ["git", "worktree", "remove", str(target)],
-            cwd=str(repo), capture_output=True, text=True, check=False, timeout=30,
-        )
-        if removed.returncode != 0:
-            return False
-        if delete_branch:
-            guard._fresh_locks(repo, resolved_wt_root, None)
-            deleted = subprocess.run(
-                ["git", "branch", "-d", f"bach-task/{task_id_str}"],
-                cwd=str(repo), capture_output=True, text=True, check=False, timeout=15,
+            head_res = subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+                cwd=str(target), capture_output=True, text=True, check=False, timeout=10,
             )
-            if deleted.returncode != 0:
-                cas_del = subprocess.run(
-                    ["git", "update-ref", "-d", f"refs/heads/bach-task/{task_id_str}", head_oid],
+            head_oid = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
+            unpushed, _ = _has_unpushed_commits(repo, target, tid, head_oid)
+            if unpushed:
+                return False
+            guard._fresh_locks(repo, resolved_wt_root, target)
+            removed = subprocess.run(
+                ["git", "worktree", "remove", str(target)],
+                cwd=str(repo), capture_output=True, text=True, check=False, timeout=30,
+            )
+            if removed.returncode != 0:
+                return False
+            if delete_branch:
+                guard._fresh_locks(repo, resolved_wt_root, None)
+                deleted = subprocess.run(
+                    ["git", "branch", "-d", f"bach-task/{task_id_str}"],
                     cwd=str(repo), capture_output=True, text=True, check=False, timeout=15,
                 )
-                if cas_del.returncode != 0:
-                    return False
-        return True
+                if deleted.returncode != 0:
+                    cas_del = subprocess.run(
+                        ["git", "update-ref", "-d", f"refs/heads/bach-task/{task_id_str}", head_oid],
+                        cwd=str(repo), capture_output=True, text=True, check=False, timeout=15,
+                    )
+                    if cas_del.returncode != 0:
+                        return False
+            return True
     except Exception:
         return False
 

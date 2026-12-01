@@ -691,3 +691,39 @@ class TestAbandonedTaskWorktreeGC:
         assert done.wait(5)
         assert worker_git.maybe_gc_task_worktrees() is False
         assert calls == [{"dry_run": False}]
+
+
+
+def test_worktree_start_and_cleanup_share_lifecycle_lock(tmp_path, monkeypatch):
+    from filelock import Timeout
+    from hub import worker_git
+
+    root = tmp_path / "worktrees"
+    root.mkdir()
+    target = root / "task-41"
+    monkeypatch.setattr(worker_git, "get_worktrees_dir", lambda: root)
+    inspections = []
+
+    def inspect(task_id, **kwargs):
+        lock = worker_git._task_worktree_lifecycle_lock(root, task_id)
+        with pytest.raises(Timeout), lock.acquire(timeout=0):
+            pytest.fail("Cleanup did not hold the lifecycle lock")
+        inspections.append(task_id)
+        return {"eligible": False}
+
+    def start(task_id, *, worktrees_dir, **kwargs):
+        with pytest.raises(Timeout), worker_git._task_worktree_lifecycle_lock(worktrees_dir, task_id).acquire(timeout=0):
+            pytest.fail("Provisioning did not hold the lifecycle lock")
+        assert not worker_git.cleanup_task_worktree(
+            task_id, repo_root=tmp_path, worktrees_dir=root, enforce_completion_contract=True,
+        )
+        assert not inspections
+        return target
+
+    monkeypatch.setattr(worker_git, "inspect_task_worktree_cleanup", inspect)
+    monkeypatch.setattr(worker_git, "_start_task_worktree", start)
+    assert worker_git.start_task_worktree(41, repo_root=tmp_path) == target
+    assert not worker_git.cleanup_task_worktree(
+        41, repo_root=tmp_path, worktrees_dir=root, enforce_completion_contract=True,
+    )
+    assert inspections == [41]
