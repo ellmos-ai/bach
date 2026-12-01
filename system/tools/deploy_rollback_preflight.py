@@ -189,6 +189,7 @@ def run_deploy_preflight(
     require_clean_git: bool = False,
     artifact_output: Path | None = None,
     gui_dist: Path | None = None,
+    require_gui_dist: bool = False,
 ) -> dict[str, Any]:
     """Execute deployment preflight and rollback boundary verification (#3717)."""
     root = repo_root or _bach_root()
@@ -223,10 +224,13 @@ def run_deploy_preflight(
     }
 
     git_ok = git_state["clean_worktree"] if require_clean_git else bool(git_state["git_available"])
+    gui_dist_ok = installed_dist["verified"] is True or (
+        not require_gui_dist and not installed_dist["checked"]
+    )
     preflight_ok = (
         git_ok
         and pin_parity.get("pins_identical") is True
-        and (not installed_dist["checked"] or installed_dist.get("verified") is True)
+        and gui_dist_ok
         and all(v is not None for v in file_hashes.values())
         and rollback_boundary_self_test["ok"] is True
         and forbidden_probe["ok"] is False
@@ -240,6 +244,7 @@ def run_deploy_preflight(
         "git_state": git_state,
         "pin_parity": pin_parity,
         "installed_dist": installed_dist,
+        "gui_dist_required": require_gui_dist,
         "file_hashes": file_hashes,
         "service_snapshot": service_snapshot,
         "rollback_boundary": {
@@ -272,6 +277,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="BACH Deployment Preflight & Rollback Boundary Tool (#3717).")
     parser.add_argument("--require-clean-git", action="store_true", help="Fail if git worktree has uncommitted files")
     parser.add_argument("--gui-dist", type=Path, help="Verify installed GUI bytes against the pinned source commit")
+    parser.add_argument("--require-gui-dist", action="store_true",
+                        help="Fail unless the configured GUI distribution passes byte verification")
     parser.add_argument("--output", type=Path, help="Write JSON preflight receipt to file")
     parser.add_argument("--check-rollback-path", action="append", default=[], help="Validate candidate rollback path")
     parser.add_argument("--json", action="store_true", help="Print full JSON receipt")
@@ -285,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     receipt = run_deploy_preflight(
         require_clean_git=args.require_clean_git,
         gui_dist=args.gui_dist,
+        require_gui_dist=args.require_gui_dist,
         artifact_output=args.output,
     )
     if args.json:
@@ -292,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(
             f"Deploy Preflight: ok={receipt['preflight_ok']} | "
+            f"gui_dist={receipt['installed_dist']['reason_code']} | "
             f"head={receipt['git_state'].get('head_commit')} | "
             f"pins_identical={receipt['pin_parity'].get('pins_identical')} | "
             f"taskdb_excluded={receipt['rollback_boundary']['taskdb_and_userdata_excluded']}"
@@ -300,4 +309,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     raise SystemExit(main())
