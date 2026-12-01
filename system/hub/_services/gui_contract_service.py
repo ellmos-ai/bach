@@ -78,8 +78,9 @@ def get_pinned_kit_manifest(manifest_path: Path = KIT_MANIFEST_PATH) -> dict[str
 
 
 def verify_installed_dist(dist_dir: Path, expected_commit: str | None = None, *,
-                          requested_page: str | None = None) -> dict[str, Any]:
-    """Verify that an installed or referenced dist/ directory matches its dist-manifest."""
+                          requested_page: str | None = None,
+                          expected_files: dict[str, str] | None = None) -> dict[str, Any]:
+    """Verify the distribution and, when provided, its pinned file inventory."""
     if not dist_dir.exists() or not dist_dir.is_dir():
         return {
             "installed": False,
@@ -126,6 +127,14 @@ def verify_installed_dist(dist_dir: Path, expected_commit: str | None = None, *,
                 "expected_commit": expected_commit,
                 "actual_commit": dist_meta.get("source_commit"),
                 "page_count": len(files_map),
+            }
+
+        if expected_files is not None and files_map != expected_files:
+            return {
+                "installed": True,
+                "verified": False,
+                "reason_code": "pinned_file_map_mismatch",
+                "page_count": 0,
             }
 
         root = dist_dir.resolve()

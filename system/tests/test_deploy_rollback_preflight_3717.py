@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from hub._services import gui_contract_service
 from tools.deploy_rollback_preflight import (
     PREFLIGHT_SCHEMA,
     main,
@@ -87,11 +88,14 @@ def test_required_preflight_checks_configured_gui_bytes(tmp_path, monkeypatch):
     content = b"<!doctype html><title>Preflight test</title>"
     page.write_bytes(content)
     monkeypatch.delenv("ELLMOS_SYSTEM_GUI_DIST", raising=False)
-    pin = run_deploy_preflight()["pin_parity"]["source_commit"]
+    kit = gui_contract_service.get_pinned_kit_manifest()
+    trusted_files = {"index.html": hashlib.sha256(content).hexdigest()}
+    kit["files"] = trusted_files
+    monkeypatch.setattr(gui_contract_service, "get_pinned_kit_manifest", lambda _: kit)
     (tmp_path / "dist-manifest.json").write_text(json.dumps({
         "schema": "ellmos-system-gui.dist.v1",
-        "source_commit": pin,
-        "files": {"index.html": hashlib.sha256(content).hexdigest()},
+        "source_commit": kit["pinned_source_commit"],
+        "files": trusted_files,
     }), encoding="utf-8")
     monkeypatch.setenv("ELLMOS_SYSTEM_GUI_DIST", str(tmp_path))
 
@@ -99,6 +103,17 @@ def test_required_preflight_checks_configured_gui_bytes(tmp_path, monkeypatch):
     assert receipt["preflight_ok"] is True
     assert receipt["installed_dist"]["verified"] is True
 
+    kit["files"] = {"index.html": "0" * 64}
+    receipt = run_deploy_preflight(require_gui_dist=True)
+    assert receipt["preflight_ok"] is False
+    assert receipt["installed_dist"]["reason_code"] == "pinned_file_map_mismatch"
+
+    kit["files"] = {}
+    receipt = run_deploy_preflight(require_gui_dist=True)
+    assert receipt["preflight_ok"] is False
+    assert receipt["installed_dist"]["reason_code"] == "pinned_file_map_unavailable"
+
+    kit["files"] = trusted_files
     page.write_bytes(b"Changed after manifest generation")
     receipt = run_deploy_preflight(require_gui_dist=True)
     assert receipt["preflight_ok"] is False

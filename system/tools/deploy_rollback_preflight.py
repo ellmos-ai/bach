@@ -198,9 +198,28 @@ def run_deploy_preflight(
     configured_dist = gui_dist if gui_dist is not None else os.environ.get("ELLMOS_SYSTEM_GUI_DIST")
     installed_dist = {"checked": False, "verified": False, "reason_code": "source_only"}
     if configured_dist is not None:
-        from hub._services.gui_contract_service import verify_installed_dist
-        installed_dist = {"checked": True, **verify_installed_dist(
-            Path(configured_dist), expected_commit=pin_parity.get("source_commit"))}
+        from hub._services.gui_contract_service import (
+            get_pinned_kit_manifest,
+            verify_installed_dist,
+        )
+
+        kit = get_pinned_kit_manifest(root / "system" / "gui" / "kit_manifest.json")
+        pinned_files = kit.get("files")
+        if kit["verified"] and isinstance(pinned_files, dict) and pinned_files:
+            installed_dist = {
+                "checked": True,
+                **verify_installed_dist(
+                    Path(configured_dist),
+                    expected_commit=kit["pinned_source_commit"],
+                    expected_files=pinned_files,
+                ),
+            }
+        else:
+            installed_dist = {
+                "checked": True,
+                "verified": False,
+                "reason_code": "pinned_file_map_unavailable",
+            }
 
     file_hashes: dict[str, str | None] = {}
     for rel in CRITICAL_HASH_FILES:
@@ -276,7 +295,7 @@ def run_deploy_preflight(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="BACH Deployment Preflight & Rollback Boundary Tool (#3717).")
     parser.add_argument("--require-clean-git", action="store_true", help="Fail if git worktree has uncommitted files")
-    parser.add_argument("--gui-dist", type=Path, help="Verify installed GUI bytes against the pinned source commit")
+    parser.add_argument("--gui-dist", type=Path, help="Verify installed GUI bytes against the pinned file inventory")
     parser.add_argument("--require-gui-dist", action="store_true",
                         help="Fail unless the configured GUI distribution passes byte verification")
     parser.add_argument("--output", type=Path, help="Write JSON preflight receipt to file")
