@@ -9,6 +9,8 @@ Entscheidung (siehe decide()):
     ``labeled``/``unlabeled``-Ereignis fuer ``HOLD`` nach vollstaendigem Issue-Events-Readback ein ``labeled`` von
     ``github-actions[bot]`` (Typ Bot) ist. Menschliche, andere oder unklare Herkunft bleibt erhalten.
   * Fehlende, fehlerhafte oder unvollstaendige API-/Ereignisdaten: nichts aendern (fail-closed).
+  * Alte Gate-Kommentare derselben Automation werden nur fuer den noch aktuellen PR-Head
+    und ohne verbleibende Gate-Labels als erledigt markiert.
 
 Aufruf im Workflow: Umgebung GITHUB_TOKEN, GITHUB_REPOSITORY, PR_NUMBER.
 Trockenlauf ohne Netz: ``--labels-json <datei> --events-json <datei>`` (synthetische Daten); es wird nichts geaendert.
@@ -16,6 +18,7 @@ Trockenlauf ohne Netz: ``--labels-json <datei> --events-json <datei>`` (syntheti
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -25,6 +28,10 @@ BOT_LOGIN = "github-actions[bot]"
 BOT_TYPE = "Bot"
 HOLD = "HOLD"
 MARKER = "module-gate-fehler"
+GATE_HOLD_COMMENT = (
+    "⚠️ **HOLD**: Der module-gate-Check ist nicht grün. Dieser PR kann nicht freigegeben werden, "
+    "bis der Gate-Check bestanden ist. Bitte prüfe den Gate-Report und korrigiere die Modul-Grenzen."
+)
 API = "https://api.github.com"
 PER_PAGE = 100
 MAX_PAGES = 30
@@ -81,9 +88,16 @@ def decide(labels, events):
     return {"remove": [marker], "reason": f"HOLD-Herkunft nicht der Workflow-Bot ({who}): HOLD erhalten, veralteten Marker entfernt"}
 
 
-def _request(method, path, token):
-    request = urllib.request.Request(API + path, method=method, headers={
-        "Authorization": f"token {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+def _request(method, path, token, body=None):
+    headers = {
+        "Authorization": f"token {token}", "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(API + path, method=method, headers=headers, data=data)
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             body = response.read()
@@ -121,7 +135,41 @@ def read_events(api, repo, number, token):
         return None
 
 
-def run(api, repo, number, token, dry_run=False, log=print):
+def _retire_gate_comments(api, repo, number, token, expected_head, log):
+    """Mark the workflow's exact failure message as resolved without lifting other stops."""
+    try:
+        comments = _pages(api, f"/repos/{repo}/issues/{number}/comments", token)
+        for comment in comments:
+            if not isinstance(comment, dict) or comment.get("body") != GATE_HOLD_COMMENT:
+                continue
+            actor = comment.get("user")
+            comment_id = comment.get("id")
+            if (not isinstance(actor, dict) or actor.get("login") != BOT_LOGIN
+                    or actor.get("type") != BOT_TYPE or type(comment_id) is not int or comment_id < 1):
+                continue
+
+            labels = read_labels(api, repo, number, token)
+            if labels is None or any(
+                _same_label(label, HOLD) or _same_label(label, MARKER) for label in labels
+            ):
+                return
+            status, pull = api("GET", f"/repos/{repo}/pulls/{number}", token)
+            head = pull.get("head") if isinstance(pull, dict) else None
+            if (status != 200 or not isinstance(head, dict) or head.get("sha") != expected_head
+                    or pull.get("state") != "open"):
+                return
+
+            status, _ = api("PATCH", f"/repos/{repo}/issues/comments/{comment_id}", token, {
+                "body": "Der zuvor fehlgeschlagene Modul-Gate-Check ist inzwischen grün "
+                        f"für Commit `{expected_head}`. Dieser automatische Hinweis ist erledigt.",
+            })
+            if status != 200:
+                log(f"WARNUNG: Gate-Kommentar {comment_id} konnte nicht aktualisiert werden (HTTP {status})")
+    except ApiError as exc:
+        log(f"WARNUNG: Gate-Kommentare konnten nicht vollständig geprüft werden ({exc})")
+
+
+def run(api, repo, number, token, dry_run=False, log=print, *, expected_head=None):
     labels = read_labels(api, repo, number, token)
     events = None
     if labels is not None and any(_same_label(n, HOLD) for n in labels) and any(_same_label(n, MARKER) for n in labels):
@@ -137,6 +185,8 @@ def run(api, repo, number, token, dry_run=False, log=print):
             log(f"Label '{label}' entfernt" if status != 404 else f"Label '{label}' war bereits entfernt")
         else:
             log(f"WARNUNG: Label '{label}' konnte nicht entfernt werden (HTTP {status}); Fork-PR mit lesendem Token?")
+    if not dry_run and labels is not None and expected_head and re.fullmatch(r"[a-f0-9]{40}", expected_head):
+        _retire_gate_comments(api, repo, number, token, expected_head, log)
     return decision
 
 
@@ -155,7 +205,7 @@ def main(argv=None):
     if not (token and repo and number and number.isdigit()):
         print("HOLD-Entscheidung: Umgebung unvollstaendig: nichts geaendert (fail-closed)")
         return 0
-    run(_request, repo, int(number), token)
+    run(_request, repo, int(number), token, expected_head=os.environ.get("PR_HEAD_SHA"))
     return 0
 
 
