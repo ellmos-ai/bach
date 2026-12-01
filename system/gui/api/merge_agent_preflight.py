@@ -25,6 +25,7 @@ from hub.merge_agent_service import (
     MergeApproval,
     PullRequestContext,
     SecretProviderReference,
+    normalize_commit_sha,
 )
 
 router = APIRouter(prefix=MERGE_AGENT_API_PREFIX, tags=["merge-agent-preflight"])
@@ -101,11 +102,11 @@ def _identity_from_body(payload: Any) -> MergeAgentIdentity:
 def _context_from_body(payload: Any) -> PullRequestContext:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Feld 'pr' muss ein JSON-Objekt sein.")
-    head_sha = str(payload.get("head_sha") or "").strip()
-    if not head_sha:
+    head_sha = normalize_commit_sha(payload.get("head_sha"))
+    if head_sha is None:
         raise HTTPException(
             status_code=400,
-            detail="Feld 'pr.head_sha' ist erforderlich und darf nicht leer sein.",
+            detail="Feld 'pr.head_sha' muss eine vollständige GitHub-Commit-ID sein.",
         )
     try:
         pr_number = int(payload.get("pr_number") or 0)
@@ -156,11 +157,15 @@ def _approvals_from_body(payload: Any) -> List[MergeApproval]:
                 status_code=400, detail="Jede Freigabe in 'approvals' muss ein JSON-Objekt sein."
             )
         approver = str(item.get("approver") or "").strip()
-        commit_sha = str(item.get("commit_sha") or "").strip()
-        if not approver or not commit_sha:
+        commit_sha = normalize_commit_sha(item.get("commit_sha"))
+        if not approver:
+            raise HTTPException(
+                status_code=400, detail="Freigaben benötigen 'approver'.",
+            )
+        if commit_sha is None:
             raise HTTPException(
                 status_code=400,
-                detail="Freigaben benötigen 'approver' und 'commit_sha'.",
+                detail="Feld 'commit_sha' muss eine vollständige GitHub-Commit-ID sein.",
             )
         expires_at = None
         ttl_minutes = item.get("ttl_minutes")

@@ -283,6 +283,14 @@ def test_valid_approval_covers_head():
     assert result.approved_by == ["devon@bach.local"]
 
 
+def test_approval_requires_complete_object_ids():
+    approval = MergeApproval(approver="devon@bach.local", commit_sha=HEAD_SHA.upper())
+    assert approval.covers(HEAD_SHA)
+    assert not approval.covers(HEAD_SHA[:8])
+    invalid = MergeApproval(approver="devon@bach.local", commit_sha="draft")
+    assert not invalid.covers(HEAD_SHA)
+
+
 def test_approval_stale_new_head():
     service, _ = make_service()
     result = service.evaluate_preflight(
@@ -512,6 +520,25 @@ def test_api_accepts_default_secret_provider_reference(api_client, identity):
 def test_api_rejects_additional_credential_keys(api_client, key):
     response = api_client.post(API_ROUTE, json={"pr": _api_pr(), key: "x"})
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize("sha", [None, "draft", "a" * 39, "a" * 41, "g" * 40, 42])
+def test_api_requires_complete_head_commit_id(api_client, sha):
+    pr = _api_pr()
+    pr["head_sha"] = sha
+    response = api_client.post(API_ROUTE, json={"pr": pr})
+    assert response.status_code == 400
+    assert "pr.head_sha" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("sha", [None, "draft", "a" * 39, "a" * 41, "g" * 40, 42])
+def test_api_requires_complete_approval_commit_id(api_client, sha):
+    response = api_client.post(
+        API_ROUTE,
+        json={"pr": _api_pr(), "approvals": [{"approver": "devon@bach.local", "commit_sha": sha}]},
+    )
+    assert response.status_code == 400
+    assert "commit_sha" in response.json()["detail"]
 
 
 def test_api_rejects_non_boolean_revoked(api_client):

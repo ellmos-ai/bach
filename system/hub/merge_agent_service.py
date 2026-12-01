@@ -24,6 +24,7 @@ Auditor-Callback.
 from __future__ import annotations
 
 import copy
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -131,8 +132,12 @@ def _normalize_principal(value: Any) -> str:
     return str(value).strip().lower()
 
 
-def _normalize_sha(value: Any) -> str:
-    return str(value).strip().lower()
+def normalize_commit_sha(value: Any) -> str | None:
+    """Return a canonical GitHub commit object ID or None for invalid input."""
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip().lower()
+    return candidate if re.fullmatch(r"[0-9a-f]{40}", candidate) else None
 
 
 def _normalize_branch(value: Any) -> str:
@@ -191,7 +196,8 @@ class MergeApproval:
     revoked: bool = False
 
     def approval_state(self, head_sha: str, now: Optional[datetime] = None) -> str:
-        if _normalize_sha(head_sha) != _normalize_sha(self.commit_sha):
+        head = normalize_commit_sha(head_sha)
+        if head is None or head != normalize_commit_sha(self.commit_sha):
             return "stale"
         if self.revoked:
             return "revoked"
@@ -490,5 +496,6 @@ __all__ = [
     "PreflightViolation",
     "PullRequestContext",
     "SecretProviderReference",
+    "normalize_commit_sha",
     "role_merge_agent_seed",
 ]
