@@ -80,6 +80,12 @@ def test_get_and_put_local_model_tuning_roundtrip_and_reset(monkeypatch, tmp_pat
     bad_cloud = client.put("/api/system/models/tuning", json={"model": "kimi-k3:cloud", "num_ctx": 8192})
     assert bad_cloud.status_code == 400
 
+    existing_model_settings = {"num_ctx_recommended": 8192}
+    cfg_path.write_text(
+        json.dumps({"models": {"inkling-2-mini:latest": existing_model_settings}}),
+        encoding="utf-8",
+    )
+
     # Save manual override and verify both ollama_config.json & resource-reserve.json sync
     upd = client.put("/api/system/models/tuning", json={"model": "inkling-2-mini:latest", "num_ctx": 10240})
     assert upd.status_code == 200
@@ -101,4 +107,7 @@ def test_get_and_put_local_model_tuning_roundtrip_and_reset(monkeypatch, tmp_pat
     assert rst_json["ok"] is True
     assert rst_json["reserve_policy_synced"] is True
     assert rst_json["resolved"]["num_ctx"] == 12288
+    assert json.loads(cfg_path.read_text(encoding="utf-8"))["models"] == {
+        "inkling-2-mini:latest": existing_model_settings,
+    }
     assert json.loads(reserve_path.read_text(encoding="utf-8"))["models"]["inkling-2-mini:latest"]["num_ctx"] == 12288
