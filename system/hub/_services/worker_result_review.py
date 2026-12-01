@@ -1143,7 +1143,9 @@ def guard_review_dispatch(conn, binding, *, route, requested_model,
                     backend_id=route["backend_id"], route_sha256=route["route_sha256"],
                     requested_model=requested_model) != grant.principal_id):
             return False
-        return True
+        # The target projection can perform Git I/O. Confirm the parent result
+        # and its authority again before handing the review to the model.
+        return _same_target_db(conn, target, authority)
     except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError,
             settings.PolicyUnavailable):
         return False
