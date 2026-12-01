@@ -202,26 +202,11 @@ def run_deploy_preflight(
     if configured_dist is not None:
         from hub._services.gui_contract_service import (
             get_pinned_kit_manifest,
-            verify_installed_dist,
+            verify_pinned_dist,
         )
 
         kit = get_pinned_kit_manifest(root / "system" / "gui" / "kit_manifest.json")
-        pinned_files = kit.get("files")
-        if kit["verified"] and isinstance(pinned_files, dict) and pinned_files:
-            installed_dist = {
-                "checked": True,
-                **verify_installed_dist(
-                    Path(configured_dist),
-                    expected_commit=kit["pinned_source_commit"],
-                    expected_files=pinned_files,
-                ),
-            }
-        else:
-            installed_dist = {
-                "checked": True,
-                "verified": False,
-                "reason_code": "pinned_file_map_unavailable",
-            }
+        installed_dist = {"checked": True, **verify_pinned_dist(Path(configured_dist), kit)}
 
     file_hashes: dict[str, str | None] = {}
     for rel in CRITICAL_HASH_FILES:

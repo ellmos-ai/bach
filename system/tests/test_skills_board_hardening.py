@@ -346,7 +346,8 @@ def test_gui_capabilities_pages_name_the_endpoints_the_gui_reads(board, monkeypa
         "/skills": [{"method": "GET", "path": "/api/capabilities/skills/library", "required": True}]
     }}).encode())
     monkeypatch.setattr(gui_contract_service, "get_pinned_kit_manifest",
-                        lambda: {"verified": True, "pinned_source_commit": "a" * 40, "expected_page_count": 1})
+                        lambda: {"verified": True, "pinned_source_commit": "a" * 40,
+                                 "expected_page_count": 1, "files": {"skills.html": "b" * 64}})
     monkeypatch.setattr(gui_contract_service, "verify_installed_dist",
                         lambda *args, **kwargs: {"verified": True, "page_count": 1, "page_reads": info})
     pages = {p["path"]: p for p in board.client.get("/api/gui/capabilities").json()["pages"]}

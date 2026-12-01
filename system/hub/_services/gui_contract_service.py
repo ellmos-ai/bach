@@ -206,6 +206,23 @@ def verify_installed_dist(dist_dir: Path, expected_commit: str | None = None, *,
         }
 
 
+def verify_pinned_dist(dist_dir: Path, kit: dict[str, Any]) -> dict[str, Any]:
+    """Compare installed bytes with the release inventory committed by BACH."""
+    pinned_files = kit.get("files")
+    if kit.get("verified") is not True or not isinstance(pinned_files, dict) or not pinned_files:
+        return {
+            "installed": dist_dir.is_dir(),
+            "verified": False,
+            "reason_code": "pinned_file_map_unavailable",
+            "page_count": 0,
+        }
+    return verify_installed_dist(
+        dist_dir,
+        expected_commit=kit["pinned_source_commit"],
+        expected_files=pinned_files,
+    )
+
+
 def get_architectural_concepts() -> dict[str, Any]:
     """Canonical definitions for SALT, Trithon, and Muschelgrund (GUX-004).
 

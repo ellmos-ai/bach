@@ -308,6 +308,46 @@ class TestGuiServerEndpoints(unittest.TestCase):
         self.assertEqual(data.get("pinned_source_commit"), "95cf176ba7f80bf94ce56de8fa15a9aab5a975e0")
         self.assertIn("installed_dist", data)
 
+    def test_live_gui_status_requires_pinned_file_inventory(self):
+        from gui import server
+        from hub._services import gui_contract_service
+
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            page = b"<h1>Test release</h1>"
+            (dist / "index.html").write_bytes(page)
+            files = {"index.html": hashlib.sha256(page).hexdigest()}
+            kit = get_pinned_kit_manifest()
+            kit.update(expected_page_count=1, files=files)
+            (dist / "dist-manifest.json").write_text(json.dumps({
+                "schema": kit["dist_manifest_schema"],
+                "source_commit": kit["pinned_source_commit"],
+                "files": files,
+            }), encoding="utf-8")
+
+            with (
+                patch.object(server, "ASTRO_DIST_DIR", dist),
+                patch.object(gui_contract_service, "get_pinned_kit_manifest", return_value=kit),
+            ):
+                valid = self.client.get("/api/gui/kit-manifest")
+                available = self.client.get("/api/gui/capabilities")
+                self.assertEqual(valid.status_code, 200)
+                self.assertEqual(available.status_code, 200)
+                self.assertTrue(valid.json()["installed_dist"]["verified"])
+                self.assertTrue(available.json()["kit"]["verified"])
+
+                kit["files"] = {"index.html": "0" * 64}
+                invalid = self.client.get("/api/gui/kit-manifest")
+                unavailable = self.client.get("/api/gui/capabilities")
+                self.assertEqual(invalid.status_code, 200)
+                self.assertEqual(unavailable.status_code, 200)
+                self.assertFalse(invalid.json()["installed_dist"]["verified"])
+                self.assertEqual(
+                    invalid.json()["installed_dist"]["reason_code"], "pinned_file_map_mismatch",
+                )
+                self.assertFalse(unavailable.json()["kit"]["verified"])
+                self.assertFalse(unavailable.json()["kit"]["installed_files_verified"])
+
     def test_route_gui_architecture_concepts(self):
         resp = self.client.get("/api/gui/architecture/concepts")
         self.assertEqual(resp.status_code, 200)
