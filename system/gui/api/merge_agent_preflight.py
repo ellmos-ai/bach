@@ -82,7 +82,9 @@ def _identity_from_body(payload: Any) -> MergeAgentIdentity:
         raise HTTPException(status_code=400, detail="Feld 'identity' muss ein JSON-Objekt sein.")
     base = _default_identity()
     principal = str(payload.get("principal") or base.principal).strip()
-    reference_payload = payload.get("secret_provider_reference") or {}
+    reference_payload = payload.get("secret_provider_reference")
+    if reference_payload is None:
+        reference_payload = {}
     if not isinstance(reference_payload, dict):
         raise HTTPException(
             status_code=400,

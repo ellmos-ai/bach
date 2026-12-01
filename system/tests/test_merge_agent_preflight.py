@@ -493,12 +493,19 @@ def test_api_rejects_non_finite_ttl(api_client):
     assert response.status_code == 400
 
 
-def test_api_rejects_non_object_secret_provider_reference(api_client):
+@pytest.mark.parametrize("reference", ["system", [], "", False, 0])
+def test_api_rejects_non_object_secret_provider_reference(api_client, reference):
     response = api_client.post(
         API_ROUTE,
-        json={"identity": {"secret_provider_reference": "system"}, "pr": _api_pr()},
+        json={"identity": {"secret_provider_reference": reference}, "pr": _api_pr()},
     )
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize("identity", [{}, {"secret_provider_reference": None}, {"secret_provider_reference": {}}])
+def test_api_accepts_default_secret_provider_reference(api_client, identity):
+    response = api_client.post(API_ROUTE, json={"identity": identity, "pr": _api_pr()})
+    assert response.status_code == 200
 
 
 @pytest.mark.parametrize("key", ["github_token", "secret"])
