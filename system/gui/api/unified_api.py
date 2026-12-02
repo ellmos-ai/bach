@@ -5167,6 +5167,10 @@ async def update_local_model_tuning(request: Request, payload: Dict[str, Any] = 
     if not model or not _LOCAL_TUNING_MODEL_RE.fullmatch(model) or model.lower().endswith(":cloud"):
         raise HTTPException(status_code=400, detail="Ungültiger lokaler Modellname")
 
+    reset_to_default = payload.get("reset_to_default", False)
+    if not isinstance(reset_to_default, bool):
+        raise HTTPException(status_code=400, detail="reset_to_default muss true oder false sein")
+
     from hub._services.llm.model_tuning_resolver import (
         apply_model_num_ctx_change,
         resolve_effective_num_ctx,
@@ -5184,7 +5188,6 @@ async def update_local_model_tuning(request: Request, payload: Dict[str, Any] = 
     except Exception:
         reserve_path = None
 
-    reset_to_default = bool(payload.get("reset_to_default", False))
     reserve_synced = False
 
     if reset_to_default:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from gui.api import unified_api
@@ -58,6 +59,25 @@ def _make_client(monkeypatch, tmp_path: Path):
     app = FastAPI()
     app.include_router(unified_api.router)
     return TestClient(app), cfg_path, reserve_path
+
+
+@pytest.mark.parametrize("value", ["false", "true", 1, None])
+def test_model_tuning_rejects_non_boolean_reset_without_writing(monkeypatch, tmp_path: Path, value):
+    client, cfg_path, reserve_path = _make_client(monkeypatch, tmp_path)
+    model = "inkling-2-mini:latest"
+    cfg_path.write_text(json.dumps({"models": {model: {"num_ctx": 10240}}}), encoding="utf-8")
+    config_before = cfg_path.read_bytes()
+    reserve_before = reserve_path.read_bytes()
+
+    response = client.put(
+        "/api/system/models/tuning",
+        json={"model": model, "num_ctx": 8192, "reset_to_default": value},
+    )
+
+    assert cfg_path.read_bytes() == config_before
+    assert reserve_path.read_bytes() == reserve_before
+    assert response.status_code == 400
+    assert "reset_to_default" in response.json()["detail"]
 
 
 def test_get_and_put_local_model_tuning_roundtrip_and_reset(monkeypatch, tmp_path: Path):
