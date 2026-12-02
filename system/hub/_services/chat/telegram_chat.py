@@ -1634,6 +1634,7 @@ def _prepare_bound_task_scope(binding, slot):
         )
         if has_registry:
             start_kwargs["expected_repository"] = pinned_repository
+        worker_git.maybe_gc_task_worktrees()
         task_root = worker_git.start_task_worktree(binding.task_id, **start_kwargs)
         scope = snapshot_task_start_scope(
             binding, task_root=task_root, source_pin_required=code_capability)

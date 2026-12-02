@@ -15,6 +15,7 @@ Implementiert:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -32,6 +33,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
+
+from filelock import FileLock, Timeout
 
 log = logging.getLogger(__name__)
 
@@ -795,6 +798,15 @@ def is_live_path_blocked(path: str | Path) -> Optional[str]:
     return None
 
 
+def _task_worktree_lifecycle_lock(worktrees_dir: Path, task_id: int | str) -> FileLock:
+    """Serialize provisioning and removal for the same worktree across processes."""
+    key = hashlib.sha256(str(task_id).strip().encode("utf-8")).hexdigest()
+    lock_path = worktrees_dir / f".task-lifecycle-{key}.lock"
+    if lock_path.is_symlink():
+        raise RuntimeError("Worktree-Sperrdatei ist ein Link")
+    return FileLock(str(lock_path))
+
+
 def start_task_worktree(
     task_id: int | str,
     *,
@@ -813,8 +825,33 @@ def start_task_worktree(
     if task_code_capability:
         # Reject aliases before authorization, mkdir, or any Git side effect.
         _public_source_config_key(task_id)
-    task_id_str = str(task_id).strip()
     worktrees_dir = get_worktrees_dir()
+    try:
+        with _task_worktree_lifecycle_lock(worktrees_dir, task_id).acquire(timeout=30):
+            return _start_task_worktree(
+                task_id,
+                worktrees_dir=worktrees_dir,
+                base_branch=base_branch,
+                repo_root=repo_root,
+                worker_task_binding=worker_task_binding,
+                task_code_capability=task_code_capability,
+                expected_repository=expected_repository,
+            )
+    except Timeout as exc:
+        raise RuntimeError("Task-Worktree wird gerade bereitgestellt oder bereinigt") from exc
+
+
+def _start_task_worktree(
+    task_id: int | str,
+    *,
+    worktrees_dir: Path,
+    base_branch: str,
+    repo_root: Path | None,
+    worker_task_binding,
+    task_code_capability: bool,
+    expected_repository: str | None,
+) -> Path:
+    task_id_str = str(task_id).strip()
     target_dir = worktrees_dir / f"task-{task_id_str}"
     branch_name = f"bach-task/{task_id_str}"
     repo = Path(repo_root or get_live_repo_root()).resolve()
@@ -1640,7 +1677,6 @@ def _finish_task(
 
 
 from contextlib import contextmanager
-import hashlib
 
 
 @contextmanager
@@ -2352,6 +2388,84 @@ def _has_unpushed_commits(
         return True, "git_push_check_failed"
 
 
+def _reachable_from_origin_main(repo: Path, head_oid: str) -> bool:
+    """True nur, wenn origin/main existiert und head_oid darin enthalten ist (fail-closed)."""
+    try:
+        main = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}"],
+            cwd=str(repo), capture_output=True, text=True, check=False, timeout=10,
+        )
+        main_oid = (main.stdout or "").strip()
+        if main.returncode != 0 or not _PUBLIC_SHA.fullmatch(main_oid):
+            return False
+        anc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", head_oid, main_oid],
+            cwd=str(repo), capture_output=True, text=True, check=False, timeout=10,
+        )
+        return anc.returncode == 0
+    except Exception:
+        return False
+
+
+# Zurückgegebene/blockierte Tasks behalten sonst ewig ihren Worktree (nur "done" wurde je aufgeräumt).
+_CLEANUP_ABANDONED_STATUSES = frozenset({"blocked", "pending", "open", "cancelled"})
+_CLEANUP_ABANDONED_MIN_IDLE_SECONDS = 3600
+_CLEANUP_CACHE_PARTS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache"})
+
+
+def _task_cleanup_repo(target: Path, live_repo: Path) -> Path:
+    """Repo, in dem der Worktree registriert ist: der gepinnte Task-Quellklon, sonst das Live-Repo.
+
+    Gebundene Worker-Worktrees hängen an ~/.bach/task-repo-sources/<repo>/<sha>, nicht am
+    Live-Repo; die Registrierungsprüfung gegen das Live-Repo lehnte sie bisher alle ab.
+    """
+    try:
+        from hub._services.chat.worker_repo_registry import source_root
+        res = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=str(target), capture_output=True, text=True, check=False, timeout=10,
+        )
+        common = Path((res.stdout or "").strip()).resolve(strict=True)
+        root = source_root().resolve(strict=True)
+        if res.returncode == 0 and common.name == ".git" and root in common.parent.parents:
+            return common.parent
+    except Exception:
+        pass
+    return live_repo
+
+
+def _unexpected_ignored_content(target: Path) -> list[str]:
+    """Ignorierte Dateien außer Caches; `git worktree remove` würde sie still mitlöschen."""
+    res = subprocess.run(
+        ["git", "status", "--porcelain", "--ignored=matching", "--untracked-files=all"],
+        cwd=str(target), capture_output=True, text=True, check=False, timeout=30,
+    )
+    if res.returncode != 0:
+        return ["<git_status_failed>"]
+    found = []
+    for line in (res.stdout or "").splitlines():
+        if line.startswith("!! ") and not (set(Path(line[3:].rstrip("/")).parts) & _CLEANUP_CACHE_PARTS):
+            found.append(line[3:])
+    return found
+
+
+def _worktree_idle_seconds(target: Path) -> float:
+    """Sekunden seit der letzten erkennbaren Aktivität (Arbeitsbaum, HEAD, Index)."""
+    import time
+    stamps = [target.stat().st_mtime]
+    res = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-dir"],
+        cwd=str(target), capture_output=True, text=True, check=False, timeout=10,
+    )
+    gitdir = Path((res.stdout or "").strip())
+    for name in ("HEAD", "index"):
+        try:
+            stamps.append((gitdir / name).stat().st_mtime)
+        except OSError:
+            pass
+    return time.time() - max(stamps)
+
+
 def inspect_task_worktree_cleanup(
     task_id: int | str,
     *,
@@ -2445,7 +2559,8 @@ def inspect_task_worktree_cleanup(
                     "task_status": task_status,
                     "head_oid": None,
                 }
-            if task_status != "done":
+            abandoned = task_status in _CLEANUP_ABANDONED_STATUSES
+            if task_status != "done" and not abandoned:
                 return {
                     "task_id": tid,
                     "worktree_path": str(target_guess),
@@ -2457,9 +2572,13 @@ def inspect_task_worktree_cleanup(
                     "head_oid": None,
                 }
 
-            contract_ok, contract_reason, contract_detail, scope_snapshot = (
-                _verify_accepted_result_and_scope(conn, tid, row_dict)
-            )
+            if abandoned:
+                # Kein Ergebnisvertrag nötig; geschützt durch Git-Gates (sauber, gepusht) und Leerlaufzeit.
+                contract_ok, contract_reason, contract_detail, scope_snapshot = True, "eligible", "abandoned", {}
+            else:
+                contract_ok, contract_reason, contract_detail, scope_snapshot = (
+                    _verify_accepted_result_and_scope(conn, tid, row_dict)
+                )
     except Exception as exc:
         return {
             "task_id": tid,
@@ -2486,6 +2605,7 @@ def inspect_task_worktree_cleanup(
 
     try:
         from hub._services.chat import worker_write_guard as guard
+        repo = _task_cleanup_repo(target_guess, repo)
         _, resolved_wt_root = guard._paths(repo, wt_root)
         target = guard._registered_tree(repo, resolved_wt_root, tid)
         guard._fresh_locks(repo, resolved_wt_root, target)
@@ -2540,6 +2660,29 @@ def inspect_task_worktree_cleanup(
             "task_status": task_status,
             "head_oid": None,
         }
+    ignored = _unexpected_ignored_content(target)
+    if ignored:
+        return {
+            "task_id": tid,
+            "worktree_path": str(target),
+            "branch": branch_name,
+            "eligible": False,
+            "reason": "ignored_content",
+            "detail": f"Ignorierte Nicht-Cache-Dateien würden mitgelöscht: {', '.join(ignored[:3])}",
+            "task_status": task_status,
+            "head_oid": None,
+        }
+    if abandoned and _worktree_idle_seconds(target) < _CLEANUP_ABANDONED_MIN_IDLE_SECONDS:
+        return {
+            "task_id": tid,
+            "worktree_path": str(target),
+            "branch": branch_name,
+            "eligible": False,
+            "reason": "recently_active",
+            "detail": "Arbeitsbaum wurde in der letzten Stunde verändert",
+            "task_status": task_status,
+            "head_oid": None,
+        }
 
     head_res = subprocess.run(
         ["git", "rev-parse", "--verify", "HEAD^{commit}"],
@@ -2583,6 +2726,19 @@ def inspect_task_worktree_cleanup(
             "task_status": task_status,
             "head_oid": head_oid,
         }
+    if abandoned and not _reachable_from_origin_main(repo, head_oid):
+        # Eine erneute Bereitstellung startet immer bei main, nie bei origin/bach-task/<id>:
+        # nur auf dem Task-Branch gepushte Arbeit würde verwaisen. Fail-closed (auch ohne origin/main).
+        return {
+            "task_id": tid,
+            "worktree_path": str(target),
+            "branch": branch_name,
+            "eligible": False,
+            "reason": "pushed_unmerged_work",
+            "detail": "HEAD liegt nicht in origin/main (Arbeit nur auf origin/bach-task gesichert oder origin/main fehlt)",
+            "task_status": task_status,
+            "head_oid": head_oid,
+        }
 
     return {
         "task_id": tid,
@@ -2620,51 +2776,53 @@ def cleanup_task_worktree(
         tid = int(task_id_str)
         if isinstance(task_id, bool) or tid <= 0 or str(tid) != task_id_str:
             return False
-        if enforce_completion_contract or db_path is not None:
-            diag = inspect_task_worktree_cleanup(
-                tid, db_path=db_path, repo_root=repo, worktrees_dir=wt_root,
+        with _task_worktree_lifecycle_lock(wt_root, tid).acquire(timeout=0):
+            repo = _task_cleanup_repo(wt_root / f"task-{tid}", repo)
+            if enforce_completion_contract or db_path is not None:
+                diag = inspect_task_worktree_cleanup(
+                    tid, db_path=db_path, repo_root=repo, worktrees_dir=wt_root,
+                )
+                if not diag.get("eligible"):
+                    return False
+            from hub._services.chat import worker_write_guard as guard
+            _, resolved_wt_root = guard._paths(repo, wt_root)
+            target = guard._registered_tree(repo, resolved_wt_root, tid)
+            guard._fresh_locks(repo, resolved_wt_root, target)
+            status = subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=all"],
+                cwd=str(target), capture_output=True, text=True, check=False, timeout=15,
             )
-            if not diag.get("eligible"):
+            if status.returncode != 0 or status.stdout.strip():
                 return False
-        from hub._services.chat import worker_write_guard as guard
-        _, resolved_wt_root = guard._paths(repo, wt_root)
-        target = guard._registered_tree(repo, resolved_wt_root, tid)
-        guard._fresh_locks(repo, resolved_wt_root, target)
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"],
-            cwd=str(target), capture_output=True, text=True, check=False, timeout=15,
-        )
-        if status.returncode != 0 or status.stdout.strip():
-            return False
-        head_res = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD^{commit}"],
-            cwd=str(target), capture_output=True, text=True, check=False, timeout=10,
-        )
-        head_oid = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
-        unpushed, _ = _has_unpushed_commits(repo, target, tid, head_oid)
-        if unpushed:
-            return False
-        guard._fresh_locks(repo, resolved_wt_root, target)
-        removed = subprocess.run(
-            ["git", "worktree", "remove", str(target)],
-            cwd=str(repo), capture_output=True, text=True, check=False, timeout=30,
-        )
-        if removed.returncode != 0:
-            return False
-        if delete_branch:
-            guard._fresh_locks(repo, resolved_wt_root, None)
-            deleted = subprocess.run(
-                ["git", "branch", "-d", f"bach-task/{task_id_str}"],
-                cwd=str(repo), capture_output=True, text=True, check=False, timeout=15,
+            head_res = subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+                cwd=str(target), capture_output=True, text=True, check=False, timeout=10,
             )
-            if deleted.returncode != 0:
-                cas_del = subprocess.run(
-                    ["git", "update-ref", "-d", f"refs/heads/bach-task/{task_id_str}", head_oid],
+            head_oid = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
+            unpushed, _ = _has_unpushed_commits(repo, target, tid, head_oid)
+            if unpushed:
+                return False
+            guard._fresh_locks(repo, resolved_wt_root, target)
+            removed = subprocess.run(
+                ["git", "worktree", "remove", str(target)],
+                cwd=str(repo), capture_output=True, text=True, check=False, timeout=30,
+            )
+            if removed.returncode != 0:
+                return False
+            if delete_branch:
+                guard._fresh_locks(repo, resolved_wt_root, None)
+                deleted = subprocess.run(
+                    ["git", "branch", "-d", f"bach-task/{task_id_str}"],
                     cwd=str(repo), capture_output=True, text=True, check=False, timeout=15,
                 )
-                if cas_del.returncode != 0:
-                    return False
-        return True
+                if deleted.returncode != 0:
+                    cas_del = subprocess.run(
+                        ["git", "update-ref", "-d", f"refs/heads/bach-task/{task_id_str}", head_oid],
+                        cwd=str(repo), capture_output=True, text=True, check=False, timeout=15,
+                    )
+                    if cas_del.returncode != 0:
+                        return False
+            return True
     except Exception:
         return False
 
@@ -2693,6 +2851,10 @@ def cleanup_completed_task_worktree(
 
     repo = (repo_root or get_live_repo_root()).resolve()
     wt_root = _resolve(worktrees_dir) if worktrees_dir is not None else get_worktrees_dir()
+    repo = _task_cleanup_repo(wt_root / f"task-{diag['task_id']}", repo)
+    if diag.get("task_status") != "done":
+        # Ein bestehender Task-Branch ohne Worktree blockiert die erneute Provisionierung des Tasks.
+        delete_branch = True
     cleaned = cleanup_task_worktree(
         diag["task_id"],
         delete_branch=delete_branch,
@@ -2775,6 +2937,36 @@ def gc_completed_task_worktrees(
         "skipped_task_ids": [d["task_id"] for d in diagnostics if not d.get("eligible")],
         "diagnostics": diagnostics,
     }
+
+
+_GC_INTERVAL_SECONDS = 1800
+_gc_last_start: float | None = None
+_gc_guard = threading.Lock()
+
+
+def maybe_gc_task_worktrees(*, interval: float = _GC_INTERVAL_SECONDS) -> bool:
+    """Startet höchstens alle `interval` Sekunden einen echten GC-Lauf im Hintergrund.
+
+    Wird beim Worker-Start aufgerufen: bisher rief nichts im Produktivbetrieb
+    `gc_completed_task_worktrees` auf, die Worktrees wuchsen ohne Obergrenze.
+    Fail-closed über die Gates von `inspect_task_worktree_cleanup`; Fehler bleiben folgenlos.
+    """
+    import time
+    global _gc_last_start
+    with _gc_guard:
+        now = time.monotonic()
+        if _gc_last_start is not None and now - _gc_last_start < interval:
+            return False
+        _gc_last_start = now
+
+    def _run() -> None:
+        try:
+            gc_completed_task_worktrees(dry_run=False)
+        except Exception:
+            logging.getLogger(__name__).warning("Task-Worktree-GC fehlgeschlagen", exc_info=True)
+
+    threading.Thread(target=_run, name="task-worktree-gc", daemon=True).start()
+    return True
 
 
 def reconcile_github_pr_task_state(
