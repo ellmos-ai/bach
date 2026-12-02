@@ -48,6 +48,9 @@ CLI-BEFEHLE (bach task)
   unblock <ID>      Entblockt Task(s) (Multi-ID)
   reopen <ID>       Öffnet erledigte Task(s) erneut (Multi-ID)
   delete <ID>       Löscht Task(s) permanent (Multi-ID)
+  archive <ID>      Task(s) archivieren (Multi-ID, --reason TEXT)
+  purge-cancelled   Abgebrochene Worker-Mülltasks löschen und echte
+                    Alt-Tasks archivieren (oder --all für Komplettlöschung)
   priority <ID> <P> Ändert Priorität (P1-P4)
   result-service-history <ID> --service-id SERVICE-ID [--limit N] [--before EVENT-ID]
                     Ergebnisverlauf mit enger Service-Anmeldung lesen
