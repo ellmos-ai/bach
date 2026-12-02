@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -1034,22 +1035,230 @@ def changed_worktree_files(worktree_path: Path) -> list[str]:
     return sorted(set(tracked + _untracked_names(root)))
 
 
-def stage_task_changes(worktree_path: Path, run=subprocess.run) -> Optional[str]:
+PROVENANCE_SCHEMA = "ellmos.github-provenance.v1"
+PROVENANCE_TRAILER_KEYS = ("Agent-Actor", "Agent-Model", "Agent-Session", "Agent-Task")
+_FORBIDDEN_WORKER_PUSH_REF_RE = re.compile(
+    r"(?:^|/)(?:refs/(?:tags|heads)/)?(?:archive|rescue)/|^refs/rescue/",
+    re.IGNORECASE,
+)
+
+
+def is_public_or_unknown_visibility(
+    repo_visibility: str | None = None,
+    *,
+    origin_url: str | None = None,
+) -> bool:
+    """Return True if repo visibility is public or unknown (fail-closed)."""
+    vis = str(repo_visibility or "").strip().lower()
+    if vis in {"private", "internal"}:
+        return False
+    return True
+
+
+def _normalize_ref_targets(ref_spec: str) -> tuple[str, ...]:
+    raw = str(ref_spec or "").strip()
+    if not raw:
+        return ()
+    parts = [p.strip().lstrip("+") for p in raw.split(":") if p.strip()]
+    return tuple(parts)
+
+
+def validate_worker_push_target(
+    ref_name: str,
+    *,
+    is_wip: bool = False,
+    repo_visibility: str | None = None,
+    origin_url: str | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed push policy for worker Git operations (SEC-bach-rescue-tag-2026-11-22).
+
+    Blocks:
+      1. Any push targeting ``archive/*``, ``rescue/*`` or ``refs/rescue/*`` refs/tags.
+      2. Any WIP push (``is_wip=True``) when the target repository is public or has
+         unknown visibility (fail-closed).
+    """
+    targets = _normalize_ref_targets(ref_name)
+    if not targets:
+        return False, "Leerer Push-Ref im Worker-Pfad verweigert (fail-closed)"
+    for target in targets:
+        if _FORBIDDEN_WORKER_PUSH_REF_RE.search(target):
+            return (
+                False,
+                f"Verbotener Worker-Push auf archive/*- oder rescue/*-Ref/Tag: {target}",
+            )
+    if is_wip and is_public_or_unknown_visibility(repo_visibility, origin_url=origin_url):
+        return (
+            False,
+            f"Öffentlicher/unbekannter WIP-Push nach origin gesperrt (fail-closed): {ref_name}",
+        )
+    return True, "ok"
+
+
+class PathSafetyFilter:
+    """Deterministic pre-staging filter blocking runtime/data files in public repos."""
+
+    def __init__(self, *, allow_private_data: bool = False) -> None:
+        self.allow_private_data = bool(allow_private_data)
+
+    def evaluate(
+        self,
+        paths: list[str] | tuple[str, ...],
+        *,
+        repo_visibility: str | None = None,
+    ) -> dict[str, Any]:
+        from hub.data_path_guard import is_data_path
+
+        fail_closed_public = is_public_or_unknown_visibility(repo_visibility)
+        enforce = fail_closed_public or not self.allow_private_data
+        safe_paths: list[str] = []
+        blocked_paths: list[str] = []
+        reasons: dict[str, str] = {}
+        for raw_path in paths:
+            p = str(raw_path)
+            if not p:
+                continue
+            if enforce and is_data_path(p):
+                blocked_paths.append(p)
+                reasons[p] = "forbidden_runtime_or_data_path"
+            else:
+                safe_paths.append(p)
+        return {
+            "schema": "ellmos.path-safety-audit.v1",
+            "allowed": len(blocked_paths) == 0,
+            "fail_closed_public": fail_closed_public,
+            "repo_visibility": repo_visibility or "unknown",
+            "safe_paths": safe_paths,
+            "blocked_paths": sorted(set(blocked_paths)),
+            "reasons": reasons,
+        }
+
+
+def resolve_worker_provenance(
+    task_id: int | str | None = None,
+    *,
+    actor: str | None = None,
+    model: str | None = None,
+    session: str | None = None,
+    task: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Resolve canonical ``ellmos.github-provenance.v1`` fields for worker commits."""
+    src = os.environ if env is None else env
+    short_host = socket.gethostname().split(".", 1)[0] or "unknown-host"
+    resolved_actor = (
+        (actor or "").strip()
+        or (src.get("ELLMOS_AGENT_ACTOR") or "").strip()
+        or (src.get("BACH_AGENT_ACTOR") or "").strip()
+        or f"bach-worker@{short_host}"
+    )
+    resolved_model = (
+        (model or "").strip()
+        or (src.get("ELLMOS_AGENT_MODEL") or "").strip()
+        or (src.get("BACH_AGENT_MODEL") or "").strip()
+        or "unknown-model"
+    )
+    resolved_session = (
+        (session or "").strip()
+        or (src.get("ELLMOS_AGENT_SESSION") or "").strip()
+        or (src.get("BACH_AGENT_SESSION") or "").strip()
+        or "unknown-session"
+    )
+    default_task = f"BACH-#{str(task_id).strip()}" if task_id is not None and str(task_id).strip() else "none"
+    resolved_task = (
+        (task or "").strip()
+        or (src.get("ELLMOS_AGENT_TASK") or "").strip()
+        or (src.get("BACH_AGENT_TASK") or "").strip()
+        or default_task
+    )
+    return {
+        "Agent-Actor": resolved_actor,
+        "Agent-Model": resolved_model,
+        "Agent-Session": resolved_session,
+        "Agent-Task": resolved_task,
+    }
+
+
+def _parse_provenance_trailers(commit_message: str) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for line in (commit_message or "").splitlines():
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        k = key.strip()
+        if k in PROVENANCE_TRAILER_KEYS:
+            found[k] = value.strip()
+    return found
+
+
+def validate_commit_provenance(commit_message: str) -> tuple[bool, list[str]]:
+    """Validate that a worker commit carries all four ``ellmos.github-provenance.v1`` trailers."""
+    parsed = _parse_provenance_trailers(commit_message)
+    errors: list[str] = []
+    for key in PROVENANCE_TRAILER_KEYS:
+        val = parsed.get(key, "")
+        if not val:
+            errors.append(f"Pflicht-Trailer fehlt oder leer: {key}")
+    actor = parsed.get("Agent-Actor", "")
+    if actor and ("@" not in actor or actor.startswith("@") or actor.endswith("@")):
+        errors.append(f"Agent-Actor muss das Format '<actor>@<HOST>' haben: {actor!r}")
+    return len(errors) == 0, errors
+
+
+def append_provenance_trailers(
+    message: str,
+    *,
+    task_id: int | str | None = None,
+    actor: str | None = None,
+    model: str | None = None,
+    session: str | None = None,
+    task: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Append missing ``ellmos.github-provenance.v1`` trailers idempotently to a commit message."""
+    base = (message or "").rstrip()
+    existing = _parse_provenance_trailers(base)
+    resolved = resolve_worker_provenance(
+        task_id=task_id,
+        actor=actor,
+        model=model,
+        session=session,
+        task=task,
+        env=env,
+    )
+    missing_lines = [
+        f"{key}: {resolved[key]}"
+        for key in PROVENANCE_TRAILER_KEYS
+        if not existing.get(key)
+    ]
+    if not missing_lines:
+        return base
+    sep = "\n" if existing else "\n\n"
+    return f"{base}{sep}" + "\n".join(missing_lines)
+
+
+def stage_task_changes(
+    worktree_path: Path,
+    run=subprocess.run,
+    *,
+    repo_visibility: str | None = None,
+) -> Optional[str]:
     """Stage exactly the task's changed paths, never the whole tree (no ``git add -A``).
 
-    Refuses runtime data (``hub.data_path_guard``) before and after staging, so a
-    missing ``.gitignore`` entry cannot leak data into a commit or push
+    Runs ``PathSafetyFilter`` (backed by ``hub.data_path_guard``) before and after
+    staging, so a missing ``.gitignore`` entry cannot leak data into a commit or push
     (SEC-bach-rescue-tag-2026-11-22). Returns an error text, or ``None`` on success.
     """
-    from hub.data_path_guard import data_paths, staged_data_paths
+    from hub.data_path_guard import staged_data_paths
     try:
         root = Path(worktree_path).resolve(strict=True)
         changed = changed_worktree_files(root)
     except Exception:
         return "Geänderte Dateien konnten nicht vollständig gelesen werden"
     present = [p for p in changed if os.path.lexists(root / p)]  # deleting a leaked file stays allowed
-    blocked = data_paths(present)
-    if blocked:
+    audit = PathSafetyFilter().evaluate(present, repo_visibility=repo_visibility)
+    if not audit["allowed"]:
+        blocked = audit["blocked_paths"]
+        log.warning("path_safety_filter_blocked count=%d paths=%s", len(blocked), blocked)
         return f"Datenpfade dürfen nicht committet werden: {blocked}"
     if changed:
         res = run(["git", "--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"],
@@ -1235,7 +1444,10 @@ def auto_commit_task_worktree(
     if diff_errs:
         return {"committed": False, "error": f"git diff --check fehlgeschlagen: {diff_errs}"}
 
-    commit_msg = f"[task {task_id_str}] Auto-Commit ungecommitteter Änderungen vor submit_result"
+    commit_msg = append_provenance_trailers(
+        f"[task {task_id_str}] Auto-Commit ungecommitteter Änderungen vor submit_result",
+        task_id=task_id_str,
+    )
     stage_error = stage_task_changes(target_dir, run_checked)
     if stage_error:
         return {"committed": False, "error": stage_error}
@@ -1474,9 +1686,17 @@ def _finish_task(
         }
 
     if is_wip:
-        # WIP-Commit
-        commit_msg = message
-        stage_error = stage_task_changes(target_dir, run_checked)
+        # WIP-Commit (never pushed on public/unknown repos; fail-closed)
+        if push and is_public_or_unknown_visibility(
+            getattr(repo_binding, "visibility", None),
+            origin_url=repo_binding.origin,
+        ):
+            log.warning("wip_push_forced_local_in_finish task_id=%s", task_id_str)
+            push = False
+        commit_msg = append_provenance_trailers(message, task_id=task_id_str)
+        stage_error = stage_task_changes(
+            target_dir, run_checked, repo_visibility=getattr(repo_binding, "visibility", None)
+        )
         if stage_error:
             return {"success": False, "error": stage_error}
         res_commit = run_checked(
@@ -1556,10 +1776,12 @@ def _finish_task(
             test_evidence = f"Gebundener pytest-Lauf: Exitcode 0; {len(test_files)} Testdateien"
 
     # Stage & Commit: only the task's paths, data paths refused (SEC-bach-rescue-tag-2026-11-22)
-    stage_error = stage_task_changes(target_dir, run_checked)
+    repo_visibility = getattr(repo_binding, "visibility", None)
+    stage_error = stage_task_changes(target_dir, run_checked, repo_visibility=repo_visibility)
     if stage_error:
         return {"success": False, "error": stage_error}
-    commit_msg = f"[task {task_id_str}] {message}"
+    pr_title = f"[task {task_id_str}] {message}"
+    commit_msg = append_provenance_trailers(pr_title, task_id=task_id_str)
     res_commit = run_checked(
         ["git", "commit", "-m", commit_msg],
         cwd=str(target_dir),
@@ -1574,7 +1796,15 @@ def _finish_task(
             "error": f"git commit fehlgeschlagen: {res_commit.stderr or res_commit.stdout}",
         }
 
-    # Push
+    # Push (hard-blocks archive/*, rescue/* and public/unknown WIP pushes)
+    push_allowed, push_reason = validate_worker_push_target(
+        branch_name,
+        is_wip=is_wip,
+        repo_visibility=repo_visibility,
+        origin_url=repo_binding.origin,
+    )
+    if not push_allowed:
+        return {"success": False, "error": push_reason}
     res_push = run_checked(
         ["git", "push", "-u", "origin", branch_name],
         cwd=str(target_dir),
@@ -1594,7 +1824,7 @@ def _finish_task(
         "gh", "pr", "create",
         "--head", branch_name,
         "--base", repo_binding.default_branch,
-        "--title", commit_msg,
+        "--title", pr_title,
         "--body", f"Automatisierter PR für Task #{task_id_str}: {message}",
     ]
     res_pr = run_checked(
@@ -1674,9 +1904,6 @@ def _finish_task(
     if confirmed is None:
         raise RuntimeError("Kanonische Ergebnisabgabe nicht bestätigt")
     return confirmed
-
-
-from contextlib import contextmanager
 
 
 @contextmanager
