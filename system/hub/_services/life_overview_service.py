@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
-from datetime import date
+from contextlib import closing
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -551,13 +553,221 @@ def get_routines_summary(db_path: Path | None = None) -> dict[str, Any]:
     }
 
 
-def get_health_energy_summary(db_path: Path | None = None) -> dict[str, Any]:
-    """Report local health availability until a verified health adapter exists."""
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_CLOUD_SYNC_MARKERS = ("onedrive", "dropbox", "iclouddrive", "google drive", "googledrive")
+
+
+def _is_cloud_synced_health_path(path: Path | str) -> bool:
+    """Return True if path resides inside a cloud-synced directory (fail-closed U4A)."""
+    candidates = [Path(path)]
+    try:
+        candidates.append(Path(path).expanduser().resolve(strict=False))
+    except Exception:
+        pass
+    for candidate in candidates:
+        for part in candidate.parts:
+            low = part.strip().lower()
+            if any(marker in low for marker in _CLOUD_SYNC_MARKERS):
+                return True
+        low_full = str(candidate).lower()
+        if any(f"\\{marker}\\" in low_full or f"/{marker}/" in low_full for marker in _CLOUD_SYNC_MARKERS):
+            return True
+    return False
+
+
+def _resolve_health_store_path(health_store_path: Path | str | None = None) -> Path:
+    """Resolve local Zero-PII health store path: param -> MEDIZIN_STORE -> ~/.ellmos/health/store.db -> ~/.bach/health_metrics.db."""
+    if health_store_path is not None and str(health_store_path).strip():
+        return Path(str(health_store_path).strip()).expanduser()
+    env_store = os.environ.get("MEDIZIN_STORE", "").strip()
+    if env_store:
+        return Path(env_store).expanduser()
+    home = Path.home()
+    ellmos_store = home / ".ellmos" / "health" / "store.db"
+    if ellmos_store.exists():
+        return ellmos_store
+    bach_store = home / ".bach" / "health_metrics.db"
+    if bach_store.exists():
+        return bach_store
+    return ellmos_store
+
+
+def _valid_iso_date(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    prefix = value.strip()[:10]
+    return prefix if _ISO_DATE_RE.fullmatch(prefix) else None
+
+
+def get_health_energy_summary(
+    db_path: Path | None = None,
+    *,
+    health_store_path: Path | str | None = None,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Read Zero-PII numeric aggregates and ISO dates from a strictly local health store (U4A)."""
+    del db_path  # Health data is strictly decoupled from bach.db.
+    resolved_path = _resolve_health_store_path(health_store_path)
+
+    if _is_cloud_synced_health_path(resolved_path):
+        logger.warning("Rejected cloud-synced health store path")
+        return {
+            "status": "unavailable",
+            "data_source": "unavailable",
+            "data-source": "unavailable",
+            "local_only": True,
+            "zero_pii": True,
+            "reason_code": "cloud_path_forbidden",
+            "upcoming_exams_30d": 0,
+            "active_entries_count": 0,
+            "spoon_budget": None,
+            "last_recorded_at": None,
+        }
+
+    if not resolved_path.is_file():
+        return {
+            "status": "ok",
+            "data_source": "empty_configured",
+            "data-source": "empty_configured",
+            "local_only": True,
+            "zero_pii": True,
+            "reason_code": "health_store_not_created_yet",
+            "upcoming_exams_30d": 0,
+            "active_entries_count": 0,
+            "spoon_budget": None,
+            "last_recorded_at": None,
+        }
+
+    today_date = today or date.today()
+    today_iso = today_date.isoformat()
+    end_30d_iso = (today_date + timedelta(days=30)).isoformat()
+
+    upcoming_exams_30d = 0
+    active_entries_count = 0
+    spoon_budget: int | None = None
+    recorded_dates: list[str] = []
+
+    try:
+        uri = resolved_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+
+            if "examination_plans" in tables:
+                cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(examination_plans)").fetchall()
+                }
+                if "planned_date" in cols:
+                    if "done_date" in cols:
+                        row = conn.execute(
+                            """
+                            SELECT COUNT(*) FROM examination_plans
+                            WHERE (done_date IS NULL OR done_date = '')
+                              AND substr(planned_date, 1, 10) >= ?
+                              AND substr(planned_date, 1, 10) <= ?
+                            """,
+                            (today_iso, end_30d_iso),
+                        ).fetchone()
+                    else:
+                        row = conn.execute(
+                            """
+                            SELECT COUNT(*) FROM examination_plans
+                            WHERE substr(planned_date, 1, 10) >= ?
+                              AND substr(planned_date, 1, 10) <= ?
+                            """,
+                            (today_iso, end_30d_iso),
+                        ).fetchone()
+                    if row and row[0] is not None:
+                        upcoming_exams_30d = int(row[0])
+                for date_col in ("done_date", "created_at"):
+                    if date_col in cols:
+                        row = conn.execute(
+                            f"SELECT MAX(substr({date_col}, 1, 10)) FROM examination_plans"
+                        ).fetchone()
+                        iso_val = _valid_iso_date(row[0]) if row else None
+                        if iso_val:
+                            recorded_dates.append(iso_val)
+
+            if "diagnoses" in tables:
+                cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(diagnoses)").fetchall()
+                }
+                if "status" in cols:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM diagnoses WHERE status = 'aktiv'"
+                    ).fetchone()
+                    if row and row[0] is not None:
+                        active_entries_count = int(row[0])
+
+            if "symptoms" in tables:
+                cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(symptoms)").fetchall()
+                }
+                if "recorded_at" in cols:
+                    row = conn.execute(
+                        "SELECT MAX(substr(recorded_at, 1, 10)) FROM symptoms"
+                    ).fetchone()
+                    iso_val = _valid_iso_date(row[0]) if row else None
+                    if iso_val:
+                        recorded_dates.append(iso_val)
+
+            if "energy_logs" in tables:
+                cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(energy_logs)").fetchall()
+                }
+                if "spoon_budget" in cols and "recorded_at" in cols:
+                    row = conn.execute(
+                        """
+                        SELECT spoon_budget FROM energy_logs
+                        WHERE spoon_budget BETWEEN 1 AND 10
+                        ORDER BY substr(recorded_at, 1, 19) DESC, rowid DESC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                    if row and row[0] is not None:
+                        val = int(row[0])
+                        if 1 <= val <= 10:
+                            spoon_budget = val
+                    row_date = conn.execute(
+                        "SELECT MAX(substr(recorded_at, 1, 10)) FROM energy_logs"
+                    ).fetchone()
+                    iso_val = _valid_iso_date(row_date[0]) if row_date else None
+                    if iso_val:
+                        recorded_dates.append(iso_val)
+    except Exception as exc:
+        logger.info("Health store unavailable: %s", type(exc).__name__)
+        return {
+            "status": "unavailable",
+            "data_source": "unavailable",
+            "data-source": "unavailable",
+            "local_only": True,
+            "zero_pii": True,
+            "reason_code": "health_source_unavailable",
+            "upcoming_exams_30d": 0,
+            "active_entries_count": 0,
+            "spoon_budget": None,
+            "last_recorded_at": None,
+        }
+
+    last_recorded_at = max(recorded_dates) if recorded_dates else None
     return {
-        "data_source": "unavailable",
+        "status": "ok",
+        "data_source": "measured",
+        "data-source": "measured",
         "local_only": True,
-        "reason_code": "health_adapter_unavailable",
-        "spoon_budget": None,
+        "zero_pii": True,
+        "upcoming_exams_30d": upcoming_exams_30d,
+        "active_entries_count": active_entries_count,
+        "spoon_budget": spoon_budget,
+        "last_recorded_at": last_recorded_at,
     }
 
 
@@ -643,3 +853,17 @@ def get_life_overview(db_path: Path | None = None) -> dict[str, Any]:
         "health_energy": health_block,
         "tasks_sequences": tasks_block,
     }
+
+
+def get_financial_wishlist(
+    db_path: Path | None = None,
+    *,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Return measured, PII-scrubbed financial wishlist snapshot (U3A)."""
+    if db_path is None:
+        from hub.bach_paths import BACH_DB
+        db_path = BACH_DB
+    from hub._services.financial.wishlist_service import get_wishlist_snapshot
+
+    return get_wishlist_snapshot(Path(db_path), today=today, sanitizer=sanitize_pii)

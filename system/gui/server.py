@@ -1781,6 +1781,7 @@ class DeviceAuthMiddleware(BaseHTTPMiddleware):
         "/api/modules/list",
         "/api/modules/surfaces",
         "/api/financial/summary",
+        "/api/financial/wishlist",
         "/api/life/overview",
         "/api/automations",
     }
@@ -6352,6 +6353,27 @@ async def get_life_providers():
     # Fail-closed: nur wenn ein tatsächlicher Startvertrag oder verifizierter Prozess existiert
     routinika_installed = False
     uptoday_installed = False
+    from hub._services.life_overview_service import get_health_energy_summary
+    health_summary = get_health_energy_summary()
+    health_source = health_summary.get("data_source", "unavailable")
+    if health_source == "measured":
+        health_block = {
+            "available": True,
+            "status": "measured",
+            "message": "Lokaler Zero-PII-Gesundheits-Adapter aktiv (nur numerische Aggregate und ISO-Daten; Klartext-Befunde bleiben lokal).",
+        }
+    elif health_source == "empty_configured":
+        health_block = {
+            "available": False,
+            "status": "empty_configured",
+            "message": "Zero-PII-Gesundheits-Adapter bereit; noch keine lokale Datenbank unter ~/.ellmos/health/store.db (MEDIZIN_STORE) angelegt. Klartext-Befunde werden nur lokal über /medizin-daten (CLI) verwaltet.",
+        }
+    else:
+        health_block = {
+            "available": False,
+            "status": "unavailable",
+            "message": "Lokaler Gesundheits-Store nicht verfügbar oder durch Cloud-Sync-Schutz blockiert.",
+        }
     return {
         "routinika": {
             "available": routinika_installed,
@@ -6365,11 +6387,7 @@ async def get_life_providers():
             "status": "available" if uptoday_installed else "in_progress",
             "message": "UpToday Web verfügbar" if uptoday_installed else "Für UpToday ist keine installierte Web-Oberfläche mit verifiziertem Startvertrag belegt."
         },
-        "health": {
-            "available": False,
-            "status": "in_progress",
-            "message": "Die bisherige Gesundheitsansicht enthält nur geplante Funktionen. Für Vitalwerte, Arzttermine und Medikamente fehlen ein geprüfter Fachadapter, ein Datenvertrag und ein Gerätezugriffsvertrag. Hier werden keine Gesundheitsdaten gelesen oder angezeigt."
-        },
+        "health": health_block,
         "balance": {
             "available": False,
             "status": "in_progress",
@@ -6395,6 +6413,16 @@ async def get_financial_summary_endpoint():
         from hub._services.life_overview_service import get_financial_summary
         return get_financial_summary(BACH_DB)
     except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": public_error_message()})
+
+
+@app.get("/api/financial/wishlist")
+async def get_financial_wishlist_endpoint():
+    """Return measured, PII-scrubbed consumer wishlist & savings snapshot (U3A)."""
+    try:
+        from hub._services.life_overview_service import get_financial_wishlist
+        return get_financial_wishlist(BACH_DB)
+    except Exception:
         return JSONResponse(status_code=500, content={"error": public_error_message()})
 
 
