@@ -78,8 +78,9 @@ def get_pinned_kit_manifest(manifest_path: Path = KIT_MANIFEST_PATH) -> dict[str
 
 
 def verify_installed_dist(dist_dir: Path, expected_commit: str | None = None, *,
-                          requested_page: str | None = None) -> dict[str, Any]:
-    """Verify that an installed or referenced dist/ directory matches its dist-manifest."""
+                          requested_page: str | None = None,
+                          expected_files: dict[str, str] | None = None) -> dict[str, Any]:
+    """Verify the distribution and, when provided, its pinned file inventory."""
     if not dist_dir.exists() or not dist_dir.is_dir():
         return {
             "installed": False,
@@ -126,6 +127,14 @@ def verify_installed_dist(dist_dir: Path, expected_commit: str | None = None, *,
                 "expected_commit": expected_commit,
                 "actual_commit": dist_meta.get("source_commit"),
                 "page_count": len(files_map),
+            }
+
+        if expected_files is not None and files_map != expected_files:
+            return {
+                "installed": True,
+                "verified": False,
+                "reason_code": "pinned_file_map_mismatch",
+                "page_count": 0,
             }
 
         root = dist_dir.resolve()
@@ -195,6 +204,23 @@ def verify_installed_dist(dist_dir: Path, expected_commit: str | None = None, *,
             "reason_code": "dist_inspection_error",
             "page_count": 0,
         }
+
+
+def verify_pinned_dist(dist_dir: Path, kit: dict[str, Any]) -> dict[str, Any]:
+    """Compare installed bytes with the release inventory committed by BACH."""
+    pinned_files = kit.get("files")
+    if kit.get("verified") is not True or not isinstance(pinned_files, dict) or not pinned_files:
+        return {
+            "installed": dist_dir.is_dir(),
+            "verified": False,
+            "reason_code": "pinned_file_map_unavailable",
+            "page_count": 0,
+        }
+    return verify_installed_dist(
+        dist_dir,
+        expected_commit=kit["pinned_source_commit"],
+        expected_files=pinned_files,
+    )
 
 
 def get_architectural_concepts() -> dict[str, Any]:

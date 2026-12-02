@@ -113,6 +113,7 @@ def check_git_state(repo_root: Path) -> dict[str, Any]:
         head_proc = subprocess.run(
             ["git", "rev-parse", "HEAD"],
             cwd=str(repo_root),
+            check=True,
             capture_output=True,
             text=True,
             timeout=10,
@@ -120,16 +121,17 @@ def check_git_state(repo_root: Path) -> dict[str, Any]:
         status_proc = subprocess.run(
             ["git", "status", "--porcelain"],
             cwd=str(repo_root),
+            check=True,
             capture_output=True,
             text=True,
             timeout=10,
         )
-        head_commit = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+        head_commit = head_proc.stdout.strip() or None
         dirty_lines = [ln for ln in status_proc.stdout.splitlines() if ln.strip()]
         return {
-            "git_available": head_proc.returncode == 0,
+            "git_available": head_commit is not None,
             "head_commit": head_commit,
-            "clean_worktree": len(dirty_lines) == 0,
+            "clean_worktree": head_commit is not None and not dirty_lines,
             "dirty_count": len(dirty_lines),
             "dirty_files": dirty_lines[:25],
         }
@@ -189,6 +191,7 @@ def run_deploy_preflight(
     require_clean_git: bool = False,
     artifact_output: Path | None = None,
     gui_dist: Path | None = None,
+    require_gui_dist: bool = False,
 ) -> dict[str, Any]:
     """Execute deployment preflight and rollback boundary verification (#3717)."""
     root = repo_root or _bach_root()
@@ -197,9 +200,13 @@ def run_deploy_preflight(
     configured_dist = gui_dist if gui_dist is not None else os.environ.get("ELLMOS_SYSTEM_GUI_DIST")
     installed_dist = {"checked": False, "verified": False, "reason_code": "source_only"}
     if configured_dist is not None:
-        from hub._services.gui_contract_service import verify_installed_dist
-        installed_dist = {"checked": True, **verify_installed_dist(
-            Path(configured_dist), expected_commit=pin_parity.get("source_commit"))}
+        from hub._services.gui_contract_service import (
+            get_pinned_kit_manifest,
+            verify_pinned_dist,
+        )
+
+        kit = get_pinned_kit_manifest(root / "system" / "gui" / "kit_manifest.json")
+        installed_dist = {"checked": True, **verify_pinned_dist(Path(configured_dist), kit)}
 
     file_hashes: dict[str, str | None] = {}
     for rel in CRITICAL_HASH_FILES:
@@ -223,10 +230,13 @@ def run_deploy_preflight(
     }
 
     git_ok = git_state["clean_worktree"] if require_clean_git else bool(git_state["git_available"])
+    gui_dist_ok = installed_dist["verified"] is True or (
+        not require_gui_dist and not installed_dist["checked"]
+    )
     preflight_ok = (
         git_ok
         and pin_parity.get("pins_identical") is True
-        and (not installed_dist["checked"] or installed_dist.get("verified") is True)
+        and gui_dist_ok
         and all(v is not None for v in file_hashes.values())
         and rollback_boundary_self_test["ok"] is True
         and forbidden_probe["ok"] is False
@@ -240,6 +250,7 @@ def run_deploy_preflight(
         "git_state": git_state,
         "pin_parity": pin_parity,
         "installed_dist": installed_dist,
+        "gui_dist_required": require_gui_dist,
         "file_hashes": file_hashes,
         "service_snapshot": service_snapshot,
         "rollback_boundary": {
@@ -271,7 +282,9 @@ def run_deploy_preflight(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="BACH Deployment Preflight & Rollback Boundary Tool (#3717).")
     parser.add_argument("--require-clean-git", action="store_true", help="Fail if git worktree has uncommitted files")
-    parser.add_argument("--gui-dist", type=Path, help="Verify installed GUI bytes against the pinned source commit")
+    parser.add_argument("--gui-dist", type=Path, help="Verify installed GUI bytes against the pinned file inventory")
+    parser.add_argument("--require-gui-dist", action="store_true",
+                        help="Fail unless the configured GUI distribution passes byte verification")
     parser.add_argument("--output", type=Path, help="Write JSON preflight receipt to file")
     parser.add_argument("--check-rollback-path", action="append", default=[], help="Validate candidate rollback path")
     parser.add_argument("--json", action="store_true", help="Print full JSON receipt")
@@ -285,6 +298,7 @@ def main(argv: list[str] | None = None) -> int:
     receipt = run_deploy_preflight(
         require_clean_git=args.require_clean_git,
         gui_dist=args.gui_dist,
+        require_gui_dist=args.require_gui_dist,
         artifact_output=args.output,
     )
     if args.json:
@@ -292,6 +306,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(
             f"Deploy Preflight: ok={receipt['preflight_ok']} | "
+            f"gui_dist={receipt['installed_dist']['reason_code']} | "
             f"head={receipt['git_state'].get('head_commit')} | "
             f"pins_identical={receipt['pin_parity'].get('pins_identical')} | "
             f"taskdb_excluded={receipt['rollback_boundary']['taskdb_and_userdata_excluded']}"
@@ -300,4 +315,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     raise SystemExit(main())

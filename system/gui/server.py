@@ -2142,7 +2142,7 @@ async def get_gui_capabilities():
     """Describe registered GUI adapters without inventing runtime availability."""
     from datetime import datetime, timezone
     from gui.branding import read_gui_brand
-    from hub._services.gui_contract_service import get_pinned_kit_manifest, verify_installed_dist
+    from hub._services.gui_contract_service import get_pinned_kit_manifest, verify_pinned_dist
 
     observed = datetime.now(timezone.utc).isoformat()
     registered_paths = {getattr(route, "path", None) for route in app.routes}
@@ -2168,7 +2168,7 @@ async def get_gui_capabilities():
         }
 
     kit_manifest = get_pinned_kit_manifest()
-    dist_info = verify_installed_dist(ASTRO_DIST_DIR, expected_commit=kit_manifest.get("pinned_source_commit"))
+    dist_info = verify_pinned_dist(ASTRO_DIST_DIR, kit_manifest)
     expected_pages = kit_manifest.get("expected_page_count")
     is_kit_verified = bool(
         kit_manifest.get("verified")
@@ -2208,10 +2208,10 @@ async def get_gui_capabilities():
 @app.get("/api/gui/kit-manifest")
 async def get_gui_kit_manifest():
     """Return pinned kit manifest and verification status for ellmos-system-gui (GUX-001)."""
-    from hub._services.gui_contract_service import get_pinned_kit_manifest, verify_installed_dist
+    from hub._services.gui_contract_service import get_pinned_kit_manifest, verify_pinned_dist
 
     manifest = get_pinned_kit_manifest()
-    dist_info = verify_installed_dist(ASTRO_DIST_DIR, expected_commit=manifest.get("pinned_source_commit"))
+    dist_info = verify_pinned_dist(ASTRO_DIST_DIR, manifest)
     return {
         **manifest,
         "installed_dist": dist_info,
