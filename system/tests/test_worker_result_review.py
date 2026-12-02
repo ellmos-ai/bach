@@ -257,7 +257,7 @@ def test_review_read_rechecks_current_target_and_child(review_world, monkeypatch
         assert "public base" not in answer
 
 
-def test_real_git_author_submission_second_model_review_and_child_completion(review_world):
+def test_real_git_author_submission_second_model_review_and_child_completion(review_world, monkeypatch):
     world = review_world
     prepared = _prepare(world)
     grant, stop, current = _grant(world, prepared["review_task_id"])
@@ -267,6 +267,11 @@ def test_real_git_author_submission_second_model_review_and_child_completion(rev
     assert review.guard_review_dispatch(
         world["conn"], child, route=route, requested_model=REVIEW_MODEL,
         **_paths(world)) is True
+    with monkeypatch.context() as patch:
+        patch.setattr(review, "_same_target_db", lambda *_args: False)
+        assert review.guard_review_dispatch(
+            world["conn"], child, route=route, requested_model=REVIEW_MODEL,
+            **_paths(world)) is False
 
     verdict = json.dumps({"status": "approved", "summary": "Prüfung der Zielarbeit bestanden.",
                           "task_contract_met": True}, ensure_ascii=False)
