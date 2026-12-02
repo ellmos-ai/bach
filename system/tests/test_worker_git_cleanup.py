@@ -727,3 +727,17 @@ def test_worktree_start_and_cleanup_share_lifecycle_lock(tmp_path, monkeypatch):
         41, repo_root=tmp_path, worktrees_dir=root, enforce_completion_contract=True,
     )
     assert inspections == [41]
+
+
+def test_worker_git_has_no_duplicate_top_level_function_definitions():
+    import ast
+    from hub import worker_git
+
+    src = Path(worker_git.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    seen: dict[str, list[int]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            seen.setdefault(node.name, []).append(node.lineno)
+    duplicates = {name: lines for name, lines in seen.items() if len(lines) > 1}
+    assert duplicates == {}
