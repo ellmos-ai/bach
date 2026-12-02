@@ -45,6 +45,12 @@ _TREE_DIFF_LIMIT = 40000
 _SOURCE = "worker-result-review:v1:"
 _HASHBOUND_INTENT_SCHEMA = "bach.worker-result-review-intent.hash-bound.v1"
 _HASHBOUND_REVIEW_SCHEMA = "bach.worker-result-model-review.hash-bound.v1"
+REVIEW_INTENT_SCHEMAS = frozenset({
+    _INTENT_SCHEMA,
+    _EXTERNAL_INTENT_SCHEMA,
+    _UNSCOPED_INTENT_SCHEMA,
+    _HASHBOUND_INTENT_SCHEMA,
+})
 
 
 class ReviewGrant:

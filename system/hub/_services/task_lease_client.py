@@ -733,7 +733,7 @@ class TaskLeaseClient:
             raise LeaseProtocolError("Ungültige Review-Taskseite")
         if self.mode != "local":
             return {"tasks": [], "has_more": False, "offset": offset}
-        from .worker_result_review import list_review_candidates
+        from .worker_result_review import REVIEW_INTENT_SCHEMAS, list_review_candidates
         conn = (self._get_local_observation_connection() if _read_only
                 else self._get_local_connection())
         try:
@@ -758,9 +758,7 @@ class TaskLeaseClient:
                 continue
             snapshot = self._public_snapshot(item)
             intent = item["review_intent"]
-            if (intent.get("schema") not in {
-                        "bach.worker-result-review-intent.v1",
-                        "bach.worker-result-review-intent.external-attested.v1"}
+            if (intent.get("schema") not in REVIEW_INTENT_SCHEMAS
                     or intent.get("review_task_id") != snapshot["id"]
                     or intent.get("task_version") != snapshot["task_version"]
                     or intent.get("status") not in {"pending", "open"}):
