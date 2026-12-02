@@ -56,23 +56,41 @@ class SkillRegistry:
                 if len(parts) >= 3:
                     fm_text = parts[1]
                     body = parts[2].strip()
-                    for line in fm_text.splitlines():
-                        line = line.strip()
-                        if not line or line.startswith("#"):
+                    nested_meta: dict[str, Any] = {}
+                    in_meta = False
+                    meta_indent: int | None = None
+                    for raw_line in fm_text.splitlines():
+                        stripped = raw_line.strip()
+                        if not stripped or stripped.startswith("#"):
                             continue
-                        if ":" in line:
-                            k, v = line.split(":", 1)
-                            k = k.strip().lower()
-                            v = v.strip()
-                            if v.startswith("[") and v.endswith("]"):
-                                items = [x.strip().strip("'\"") for x in v[1:-1].split(",") if x.strip()]
-                                metadata[k] = items
-                            elif v.lower() in ("true", "yes"):
-                                metadata[k] = True
-                            elif v.lower() in ("false", "no"):
-                                metadata[k] = False
-                            else:
-                                metadata[k] = v.strip("'\"")
+                        indent = len(raw_line) - len(raw_line.lstrip(" "))
+                        if indent == 0:
+                            in_meta = False
+                            if ":" in stripped:
+                                k, v = stripped.split(":", 1)
+                                k = k.strip().lower()
+                                v = v.strip()
+                                if k == "metadata" and not v:
+                                    in_meta = True
+                                    meta_indent = None
+                                else:
+                                    metadata[k] = self._parse_fm_scalar(v)
+                        elif in_meta and ":" in stripped:
+                            if meta_indent is None:
+                                meta_indent = indent
+                            if indent == meta_indent:
+                                k, v = stripped.split(":", 1)
+                                k = k.strip().lower()
+                                if v.strip():
+                                    nested_meta[k] = self._parse_fm_scalar(v)
+                    for k, v in nested_meta.items():
+                        if v in (None, ""):
+                            continue
+                        if k in ("name", "description"):
+                            if metadata.get(k) in (None, ""):
+                                metadata[k] = v
+                        else:
+                            metadata[k] = v
 
             name = metadata.get("name") or (Path(file_path).parent.name if file_path else "unnamed_skill")
             return True, {
@@ -88,6 +106,17 @@ class SkillRegistry:
             }
         except Exception as exc:
             return False, {"error": str(exc)}
+
+    @staticmethod
+    def _parse_fm_scalar(v: str) -> Any:
+        v = v.strip()
+        if v.startswith("[") and v.endswith("]"):
+            return [x.strip().strip("'\"") for x in v[1:-1].split(",") if x.strip()]
+        if v.lower() in ("true", "yes"):
+            return True
+        if v.lower() in ("false", "no"):
+            return False
+        return v.strip("'\"")
 
     def register_skill(self, skill: SkillMetadata | dict[str, Any]) -> bool:
         """Registriert einen Skill."""

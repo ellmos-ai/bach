@@ -700,6 +700,26 @@ class SkillsHandler(BaseHandler):
         
         return files
     
+    @staticmethod
+    def _resolve_metadata_fields(header: dict) -> dict:
+        """Overlay `metadata:` fields onto header with top-level fallback."""
+        if not isinstance(header, dict):
+            return {}
+        resolved = dict(header)
+        meta = header.get('metadata')
+        if not isinstance(meta, dict):
+            return resolved
+        top_only = {'name', 'description', 'license', 'compatibility', 'allowed-tools'}
+        for key, val in meta.items():
+            if val in (None, ''):
+                continue
+            if key in top_only:
+                if resolved.get(key) in (None, ''):
+                    resolved[key] = val
+            else:
+                resolved[key] = val
+        return resolved
+
     def _extract_yaml_header(self, file_path: Path) -> dict:
         """
         YAML-Frontmatter aus einer Datei extrahieren.
@@ -709,13 +729,16 @@ class SkillsHandler(BaseHandler):
         key: value
         ---
 
+        Liest `metadata:`-Felder (z.B. `metadata.version`, `metadata.author`)
+        vorrangig mit Rueckfall auf Top-Level-Felder.
+
         Returns:
             dict mit Header-Feldern oder leeres dict
         """
         try:
             content = file_path.read_text(encoding='utf-8', errors='ignore')
 
-            # YAML-Frontmatter Pattern (nur wenn yaml verfügbar)
+            # YAML-Frontmatter Pattern (nur wenn yaml verfuegbar)
             if yaml:
                 yaml_pattern = r'^---\s*\n(.*?)\n---'
                 match = re.search(yaml_pattern, content, re.DOTALL)
@@ -723,9 +746,39 @@ class SkillsHandler(BaseHandler):
                 if match:
                     yaml_content = match.group(1)
                     try:
-                        return yaml.safe_load(yaml_content) or {}
+                        parsed = yaml.safe_load(yaml_content) or {}
+                        return self._resolve_metadata_fields(parsed)
                     except yaml.YAMLError:
                         pass
+
+            # Stdlib-Fallback fuer Frontmatter inkl. `metadata:`-Block
+            fm_match = re.search(r'^---\s*\n(.*?)\n---', content, re.DOTALL)
+            if fm_match:
+                top: dict = {}
+                meta: dict = {}
+                in_meta = False
+                for raw in fm_match.group(1).splitlines():
+                    if not raw.strip() or raw.lstrip().startswith('#'):
+                        continue
+                    indent = len(raw) - len(raw.lstrip(' '))
+                    if indent == 0:
+                        in_meta = False
+                        if ':' in raw:
+                            k, _, v = raw.partition(':')
+                            key, val = k.strip(), v.strip()
+                            if key == 'metadata' and not val:
+                                in_meta = True
+                            elif val:
+                                top[key] = val.strip('"\'')
+                    elif in_meta and ':' in raw:
+                        k, _, v = raw.lstrip().partition(':')
+                        val = v.strip()
+                        if val:
+                            meta[k.strip()] = val.strip('"\'')
+                if top or meta:
+                    if meta:
+                        top['metadata'] = meta
+                    return self._resolve_metadata_fields(top)
 
             # Fallback: Python __version__ suchen
             version_match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', content)

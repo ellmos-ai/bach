@@ -120,6 +120,26 @@ def _source_bytes(path: Path, root: Path) -> bytes:
     return data
 
 
+def _resolve_metadata_fields(meta: dict) -> dict:
+    """Resolve `metadata:` block fields with legacy top-level fallback."""
+    if not isinstance(meta, dict):
+        return {}
+    resolved = dict(meta)
+    nested = meta.get("metadata")
+    if not isinstance(nested, dict):
+        return resolved
+    top_only = {"name", "description", "license", "compatibility", "allowed-tools"}
+    for key, val in nested.items():
+        if val in (None, ""):
+            continue
+        if key in top_only:
+            if resolved.get(key) in (None, ""):
+                resolved[key] = val
+        else:
+            resolved[key] = val
+    return resolved
+
+
 def _metadata(content: str) -> dict:
     if not content.startswith("---\n") and not content.startswith("---\r\n"):
         return {}
@@ -129,9 +149,33 @@ def _metadata(content: str) -> dict:
     try:
         import yaml
         meta = yaml.safe_load(chunks[1])
-        return meta if isinstance(meta, dict) else {}
+        return _resolve_metadata_fields(meta) if isinstance(meta, dict) else {}
     except (ImportError, ValueError):
-        return dict(re.findall(r"^([A-Za-z_]+):\s*[\"']?([^\r\n]+)", chunks[1], re.M))
+        top: dict = {}
+        nested: dict = {}
+        in_meta = False
+        for raw in chunks[1].splitlines():
+            if not raw.strip() or raw.lstrip().startswith("#"):
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            if indent == 0:
+                in_meta = False
+                m = re.match(r"^([A-Za-z_]+):\s*(.*)$", raw)
+                if m:
+                    key, val = m.group(1), m.group(2).strip().strip("\"'")
+                    if key == "metadata" and not val:
+                        in_meta = True
+                    elif val:
+                        top[key] = val
+            elif in_meta:
+                m = re.match(r"^([A-Za-z_]+):\s*(.*)$", raw.lstrip())
+                if m:
+                    val = m.group(2).strip().strip("\"'")
+                    if val:
+                        nested[m.group(1)] = val
+        if nested:
+            top["metadata"] = nested
+        return _resolve_metadata_fields(top)
     except Exception:
         return {}
 
