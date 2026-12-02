@@ -11,7 +11,18 @@ from hub._services.chat.resource_model_port import (
     GuardedModelPort,
     ModelReturnUnconfirmed,
 )
-from ocean_resources.model_executor import ModelSpec
+
+
+class ModelSpec:
+    """Self-contained fixture stub decoupling the test from external ocean_resources."""
+
+    def __init__(self, model: str, digest: str, num_ctx: int) -> None:
+        self.model = model
+        self.digest = digest
+        self.num_ctx = num_ctx
+
+    def fingerprint(self) -> str:
+        return self.digest
 
 
 def test_journal_permission_rechecked_after_last_native_process_sample(tmp_path, monkeypatch):
