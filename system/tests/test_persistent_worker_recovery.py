@@ -974,6 +974,104 @@ def test_started_unknown_old_generation_trace_blocks_after_safe_return(
     assert result == {"state": "blocked", "reason": "old_generation_tool_trace"}
 
 
+TICKET_LEASE_MARKER = "ticket:T-20261129-000000001:ticket-master"
+
+
+def _insert_ticket_lease_marker(database, connect, insert):
+    # _insert_task does not know `source`; mark the row before any lease/trace.
+    task_id = _insert_task(database, connect, insert, title="Ticket lease marker")
+    conn = connect(database)
+    try:
+        conn.execute("UPDATE tasks SET source = ? WHERE id = ?", (TICKET_LEASE_MARKER, task_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return task_id
+
+
+def test_old_generation_lease_on_ticket_lease_marker_blocks_reconciliation(
+        tmp_path, isolated_task_client, monkeypatch):
+    from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
+
+    path, worker_id = _cloud_worker(tmp_path)
+    _opt_in(path, worker_id)
+    client, database, connect, insert = isolated_task_client
+    task_id = _insert_ticket_lease_marker(database, connect, insert)
+    contract = _contract_or_skip()
+    checkpoint = _seed_previous_generation(path, worker_id, contract, status="running")
+    binding = WorkerLeaseBinding.acquire(
+        client, task_id, worker_id=checkpoint["lease_worker_id"], host="HOST",
+        generation=checkpoint["generation"], is_current=lambda: True,
+        stop_event=threading.Event(),
+    )
+    try:
+        result = _reconcile(path, worker_id, contract, client, monkeypatch)
+        assert result == {"state": "blocked", "reason": "active_old_generation_lease"}
+        worker = slots.get_worker_slot(worker_id, path=path)
+        assert worker["status"] == "running"
+        assert worker[CHECKPOINT_FIELD] == checkpoint
+    finally:
+        binding.return_lease()
+
+
+def test_old_generation_trace_on_returned_ticket_lease_marker_blocks_reconciliation(
+        tmp_path, isolated_task_client, monkeypatch):
+    contract = _contract_or_skip()
+    from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
+    from hub._services.chat.worker_tool_trace import digest_json
+
+    path, worker_id = _cloud_worker(tmp_path)
+    _opt_in(path, worker_id)
+    client, database, connect, insert = isolated_task_client
+    task_id = _insert_ticket_lease_marker(database, connect, insert)
+    checkpoint = _seed_previous_generation(path, worker_id, contract, status="running")
+    binding = WorkerLeaseBinding.acquire(
+        client, task_id, worker_id=checkpoint["lease_worker_id"], host="HOST",
+        generation=checkpoint["generation"], is_current=lambda: True,
+        stop_event=threading.Event(),
+    )
+    binding.trace_tool_started(
+        source="normal-loop", request_id="6" * 32, tool_name="search_text",
+        arguments_sha256=digest_json({"query": "safe fixture"}),
+    )
+    assert binding.return_lease() is True
+    assert client.task_snapshot(task_id)["status"] == "pending"
+    result = _reconcile(path, worker_id, contract, client, monkeypatch)
+    assert result == {"state": "blocked", "reason": "old_generation_tool_trace"}
+
+
+def test_ordinary_task_candidates_still_exclude_ticket_lease_markers(isolated_task_client):
+    client, database, connect, insert = isolated_task_client
+    marker_id = _insert_ticket_lease_marker(database, connect, insert)
+    work_id = _insert_task(database, connect, insert, title="Ordinary work")
+
+    ordinary = [item["id"] for item in client.task_candidates()["tasks"]]
+    assert work_id in ordinary
+    assert marker_id not in ordinary
+
+
+def test_reconciliation_inventory_includes_ticket_lease_markers(isolated_task_client):
+    client, database, connect, insert = isolated_task_client
+    marker_id = _insert_ticket_lease_marker(database, connect, insert)
+    work_id = _insert_task(database, connect, insert, title="Ordinary work")
+
+    inventory = [item["id"] for item in
+                 client.task_candidates(include_ticket_lease_markers=True)["tasks"]]
+    assert {work_id, marker_id} <= set(inventory)
+
+
+def test_marker_inventory_flag_fails_closed_for_remote_and_non_bool(isolated_task_client, monkeypatch):
+    from hub._services.task_lease_client import LeaseProtocolError, TaskLeaseClient
+
+    local, _database, _connect, _insert = isolated_task_client
+    with pytest.raises(LeaseProtocolError):
+        local.task_candidates(include_ticket_lease_markers=1)
+    remote = TaskLeaseClient(lead_url="http://127.0.0.1:8000", device_token="t")
+    monkeypatch.setattr(remote, "_http_request", lambda *a, **k: pytest.fail("no remote call"))
+    with pytest.raises(LeaseProtocolError):
+        remote.task_candidates(include_ticket_lease_markers=True)
+
+
 def test_two_scan_difference_blocks_status_version_and_fence_changes(
         tmp_path, isolated_task_client, monkeypatch):
     from hub._services.chat import telegram_chat
@@ -1051,7 +1149,7 @@ def test_missing_native_candidate_page_fails_closed(
     real_reader = client.task_candidates
     changed = False
 
-    def change_between_pages(*, limit=100, offset=0):
+    def change_between_pages(*, limit=100, offset=0, **kwargs):
         nonlocal changed
         if offset == 100 and not changed:
             conn = connect(database)
@@ -1059,7 +1157,7 @@ def test_missing_native_candidate_page_fails_closed(
             conn.commit()
             conn.close()
             changed = True
-        return real_reader(limit=limit, offset=offset)
+        return real_reader(limit=limit, offset=offset, **kwargs)
 
     monkeypatch.setattr(client, "task_candidates", change_between_pages)
     with pytest.raises(LeaseProtocolError):

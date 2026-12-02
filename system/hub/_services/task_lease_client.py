@@ -1384,10 +1384,20 @@ class TaskLeaseClient:
         _version(data.get("next_task_version"), required=True)
         return data
 
-    def task_candidates(self, *, limit=100, offset=0, _read_only=False):
-        """Canonical pending/open/in-progress page; Acquire decides claimability."""
+    def task_candidates(self, *, limit=100, offset=0, include_ticket_lease_markers=False,
+                        _read_only=False):
+        """Canonical pending/open/in-progress page; Acquire decides claimability.
+
+        ``include_ticket_lease_markers=True`` keeps ticket-master lease markers
+        in a *local* inventory page (restart reconciliation must see an old
+        generation's lease/trace on them). Ordinary pickup never sets it.
+        """
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
             raise LeaseProtocolError("Ungültige Task-Seite")
+        if type(include_ticket_lease_markers) is not bool:
+            raise LeaseProtocolError("Ungültige Task-Seite")
+        if include_ticket_lease_markers and self.mode == "remote":
+            raise LeaseProtocolError("Marker-Inventar ist nur lokal verfügbar")
         if self.mode == "remote":
             from urllib.parse import urlencode
             query = urlencode({"status": "pending,in_progress", "limit": limit, "offset": offset})
@@ -1410,8 +1420,10 @@ class TaskLeaseClient:
                     # ticket-master lease markers (`ticket:<ID>:ticket-master`) are a
                     # cross-host claim lock, not work: never ordinary pickup. Only the
                     # exact marker: other `ticket:<ID>:<producer>` sources stay work
-                    # (TASKDB-SALT-LEASE-VERTRAG-v1 §1/§7).
-                    where += " AND COALESCE(source, '') NOT LIKE 'ticket:%:ticket-master'"
+                    # (TASKDB-SALT-LEASE-VERTRAG-v1 §1/§7). Only the reconciliation
+                    # inventory lifts this one clause; review exclusions stay.
+                    if not include_ticket_lease_markers:
+                        where += " AND COALESCE(source, '') NOT LIKE 'ticket:%:ticket-master'"
                 intent_table = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' "
                     "AND name='worker_result_review_intents'"
