@@ -1,34 +1,76 @@
-BACH Tool: Maintenance
-======================
+# Portabilität: SYSTEM
+# Version: 2.0.0
+# Zuletzt validiert: 2026-12-02
+# Quellen: system/tools/maintenance/scheduler_maintenance.py, system/hub/_services/docs/maintenance_cli.py, system/hub/_services/docs/maintenance_runtime.py
 
-Wartungs- und Pflegewerkzeuge für das BACH-System.
+BACH Tool: Maintenance (docs-maintenance & Wartungs-Skripte)
+==============================================================
 
-VERFÜGBARE TOOLS
------------------
+Dokumentiert den produktiven Doku-Wartungsdienst (`bach scheduler maintenance`),
+den Status-/Fehlervertrag in `maintenance_runtime.py` sowie alle Werkzeuge unter
+`system/tools/maintenance/` (Details siehe `system/tools/maintenance/README.md`).
 
-  archive_done_tasks     Erledigte Tasks archivieren
-  create_boot_checks     Boot-Checks generieren
-  doc_path_updater       Dokumentations-Pfade aktualisieren
-  generate_skills_report Skills-Report erstellen
-  header_migrate         Datei-Header migrieren
+CLI-AKTIONEN (bach scheduler maintenance)
+-----------------------------------------
+  bach scheduler maintenance status [--json] [--runtime-dir PFAD] [--config PFAD]
+  bach scheduler maintenance plan [--lock-tools-root PFAD] [--protected-root PFAD ...]
+                                  [--interval-seconds N] [--poll-seconds N]
+                                  [--assigned-slot SLOT] [--required-model MODELL] [--enable]
+  bach scheduler maintenance launch-plan
+  bach scheduler maintenance configure --lock-tools-root PFAD --protected-root PFAD ... [--enable]
+  bach scheduler maintenance tick
+  bach scheduler maintenance serve
+  bach scheduler maintenance provider-neutral [--wait-seconds N]
 
-VERWENDUNG
-----------
+  Optionen (maintenance_cli.py): --json, --config, --runtime-dir, --lock-tools-root,
+  --protected-root, --interval-seconds (Default 300), --poll-seconds (Default 60),
+  --assigned-slot, --required-model, --wait-seconds, --enable.
+  Hinweis: add_help=False (kein --help). Kanonische Runtime: ~/.bach/maintenance/config.json.
+  configure ueberschreibt keine bestehende config.json.
 
-  bach --tools maintenance archive     Erledigte Tasks in Archiv verschieben
-  bach --tools maintenance skills      Skills-Report generieren
-  bach --tools maintenance headers     Header-Migration durchführen
+STATUS- & FEHLERVERTRAG (maintenance_runtime.py / maintenance_failure.py)
+-------------------------------------------------------------------------
+  STATUS_SCHEMA:           bach.maintenance-status.v1
+  CONFIG_SCHEMA:           bach.maintenance-config.v1
+  FAILURE_SCHEMA:          bach.maintenance-failure.v1
+  BINDING_REQUEST_SCHEMA:  bach.maintenance-worker-binding-request.v1
+  BINDING_ACK_SCHEMA:      bach.maintenance-worker-binding-ack.v1
+  service:                 bach-docs-maintenance
+  provider:                ellmos-scheduler
+  JOB_ID:                  bach.docs.delta
+  HEARTBEAT_INTERVAL:      15 s | poll_seconds: 5..300 | age_limit: 2 * poll_seconds + 30
+  LOCK_SCAN_BUDGET:        20 s | LOCK_WAIT_BUDGET: 1800 s
+  config Defaults:         min_available_mib=512, max_state_db_bytes=67108864
+  Receipt-Grenzen:         status.json <= 65536 B, runs <= 10, jobs <= 5,
+                           documentation.packages <= 6, documentation.routines <= 6,
+                           semantic_review_completed=false (hart in Public-Projektion)
+  STATES (7):              running, busy, backoff, storage_budget, storage_reserve,
+                           stopped, waiting_for_lock
+  TASK_STATES (9):         pending, open, in_progress, review, done, completed,
+                           cancelled, blocked, archived
+  PACKAGES (5):            workers, scheduler, memory, governance, gui (+ optional root)
+  ROUTINES (4):            help_forensic, roadmap_review, doc_freshness, docs_changelog_review
+  Receipt-Pflichtfelder:   schema, service, pid, root_id, poll_seconds, create_time,
+                           state, provider, generation ([a-f0-9]{32}), config_hash, observed_at
+  Public-Projektion:       + running, identity (verified|unverified), age_seconds, reason,
+                           runs[], documentation{packages,routines}, jobs[], last_failure
 
-ZUSAMMENSPIEL MIT MAINTAIN-HANDLER
------------------------------------
+WERKZEUGE IN system/tools/maintenance/ (23 Python-Skripte)
+-----------------------------------------------------------
+  Service & Ressourcen:    scheduler_maintenance.py (Serve-Einstiegspunkt), resource_host.py,
+                           memory_pressure_unload_guard.py, watchdog_unload_patch.py
+  Doku & Pfade:            doc_path_updater.py, header_migrate.py, path_healer.py,
+                           translate_tools_en.py
+  Skills, Registry, Tools: generate_skills_report.py, register_skills.py, registry_watcher.py,
+                           skill_health_monitor.py, sync_registry.py, sync_skills.py,
+                           sync_utils.py, tool_discovery.py, tool_registry_boot.py, tool_scanner.py
+  Tasks, Boot & Hygiene:   archive_done_tasks.py, create_boot_checks.py, migrate_restructure.py,
+                           standard_fixer.py, task_statistics.py (+ ordner_flattening_komplett.sh)
 
-Der maintain-Handler (bach maintain) nutzt diese Tools intern:
-  bach maintain health     System-Gesundheitscheck
-  bach maintain services   Service-Status prüfen
-  bach maintain registry   Tool-Registry aktualisieren
-  bach maintain tasks      Task-Bereinigung
-
-MODUL
------
-
-  tools/maintenance/ (5 Scripts)
+LEGACY-HINWEIS (MaintainHandler)
+--------------------------------
+  hub/maintain.py (MaintainHandler) ist @deprecated_legacy_bach("system-gap-master").
+  Gueltige Legacy-Operationen in MaintainHandler.get_operations():
+  docs, duplicates, generate, export, health, pattern, scan, clean, json, heal,
+  docs-paths, registry, skills, sync, headers, skill-help, workflows, nul, list.
+  Ungueltig/nicht existent: Subcommands `--tools maintenance`, `maintain services`, `maintain tasks`.
