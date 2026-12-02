@@ -216,6 +216,58 @@ class TestVersionLookup:
 
         assert h._find_skill("alpha") == exact
 
+    def test_bach_version_reads_metadata_block_with_top_level_fallback(self, skills_env):
+        (skills_env / "SKILL.md").write_text(
+            "---\n"
+            "name: bach\n"
+            "version: 1.0.0\n"
+            "metadata:\n"
+            "  version: 4.1.0\n"
+            "  author: Lukas Geiger\n"
+            "  updated: 2026-11-15\n"
+            "  anthropic_compatible: true\n"
+            "---\n# BACH\n",
+            encoding="utf-8",
+        )
+        canonical_copy = skills_env / "mirrors" / "library" / "bach" / "SKILL.md"
+        canonical_copy.parent.mkdir(parents=True)
+        canonical_copy.write_text(
+            "---\n"
+            "name: bach\n"
+            "metadata:\n"
+            "  version: 4.2.0\n"
+            "---\n# BACH Canonical\n",
+            encoding="utf-8",
+        )
+        data_dir = skills_env / "data"
+        (data_dir / "skill_sources.json").write_text(
+            json.dumps(
+                {
+                    "version_sources": {
+                        "bach": {
+                            "canonical": [
+                                {"source": "library", "path": "../mirrors/library/bach/SKILL.md"}
+                            ],
+                            "copies": [],
+                        }
+                    }
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        h = SkillsHandler(skills_env)
+        ok, output = h.handle("version", ["bach"])
+
+        assert ok is True
+        assert "LOKAL:   v4.1.0" in output
+        assert "ZENTRAL: v4.2.0 (library)" in output
+        assert "Author: Lukas Geiger" in output
+        assert "Updated: 2026-11-15" in output
+        assert "Anthropic-Compatible: True" in output
+
 
 # ═══════════════════════════════════════════════════════════════
 # SEARCH

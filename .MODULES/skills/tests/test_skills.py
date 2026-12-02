@@ -73,3 +73,29 @@ def test_skill_discovery_and_search(tmp_path):
 
     assert reg.disable_skill("alpha-skill") is True
     assert len(reg.list_skills(enabled_only=True)) == 1
+
+
+def test_skill_markdown_parsing_prefers_metadata_over_top_level(tmp_path):
+    skill_file = tmp_path / "SKILL.md"
+    skill_file.write_text(
+        "---\n"
+        "name: meta-modular-skill\n"
+        "version: 1.0.0\n"
+        "author: Old Author\n"
+        "category: old-cat\n"
+        "metadata:\n"
+        "  version: 3.1.0\n"
+        "  author: Lukas Geiger\n"
+        "  category: dev\n"
+        "  tags: [python, metadata]\n"
+        "description: Standard metadata skill\n"
+        "---\n# Guide\n",
+        encoding="utf-8",
+    )
+    reg = SkillRegistry()
+    ok, meta = reg.parse_skill_markdown(skill_file)
+    assert ok is True
+    assert meta["version"] == "3.1.0"
+    assert meta["author"] == "Lukas Geiger"
+    assert meta["category"] == "dev"
+    assert meta["tags"] == ["python", "metadata"]

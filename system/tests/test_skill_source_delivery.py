@@ -38,6 +38,27 @@ def test_catalog_excludes_synced_cache_and_sanitizes_uuid_folder_category(tmp_pa
     assert catalog["uuid-skill"]["category"] == "general"
 
 
+def test_catalog_reads_version_category_and_language_from_metadata_block(tmp_path):
+    target = tmp_path / "dev" / "meta-skill" / "SKILL.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "---\n"
+        "name: meta-skill\n"
+        "version: 0.9.0\n"
+        'description: "Metadaten-Skill"\n'
+        "metadata:\n"
+        "  version: 2.5.0\n"
+        "  category: custom-cat\n"
+        "  language: de\n"
+        "---\n# Meta Skill\n",
+        encoding="utf-8",
+    )
+    catalog = source.source_catalog([tmp_path], requested_locale="de")
+    assert catalog["meta-skill"]["version"] == "2.5.0"
+    assert catalog["meta-skill"]["category"] == "custom-cat"
+    assert catalog["meta-skill"]["resolved_locale"] == "de"
+
+
 def test_locale_resolver_prefers_requested_base_then_english_without_other_locale(tmp_path):
     root = tmp_path / "skills"
     variants = {
