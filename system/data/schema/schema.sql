@@ -1183,6 +1183,25 @@ CREATE TABLE IF NOT EXISTS irregular_costs (
     updated_at TEXT DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS wish_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    category TEXT DEFAULT '',
+    rationale TEXT DEFAULT '',
+    price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+    saved_cents INTEGER NOT NULL DEFAULT 0 CHECK (saved_cents >= 0),
+    created_at TEXT NOT NULL,
+    cooling_off_days INTEGER NOT NULL,
+    review_at TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 3 CHECK (priority BETWEEN 1 AND 5),
+    status TEXT NOT NULL DEFAULT 'cooling_off',
+    monthly_rate_cents INTEGER NOT NULL DEFAULT 0 CHECK (monthly_rate_cents >= 0),
+    target_date TEXT,
+    credit_alt_apr_bps INTEGER NOT NULL DEFAULT 1190 CHECK (credit_alt_apr_bps >= 0),
+    dist_type INTEGER DEFAULT 0,
+    updated_at TEXT DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS household_finances (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     entry_date DATE NOT NULL,

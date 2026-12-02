@@ -328,11 +328,12 @@ def test_pb12_life_overview_measured(test_db: Path) -> None:
     assert routines.get("active") == 2
     assert routines.get("due_today") == 2
 
-    # 3. Health & Energy (SpoonCheck local-only)
+    # 3. Health & Energy (Zero-PII local-only adapter U4A)
     health = overview["health_energy"]
-    assert health["data_source"] == "unavailable"
+    assert health["data_source"] == "empty_configured"
     assert health["local_only"] is True
-    assert health["reason_code"] == "health_adapter_unavailable"
+    assert health["zero_pii"] is True
+    assert health["reason_code"] == "health_store_not_created_yet"
     assert health["spoon_budget"] is None
 
     # 4. Tasks & Sequences (MarbleRun)
@@ -347,7 +348,10 @@ def test_pb12_life_overview_measured(test_db: Path) -> None:
 
 def test_pb12_missing_health_adapter_does_not_open_task_database(tmp_path):
     database = tmp_path / "not-created.db"
-    assert get_health_energy_summary(database)["data_source"] == "unavailable"
+    res = get_health_energy_summary(database)
+    assert res["data_source"] == "empty_configured"
+    assert res["zero_pii"] is True
+    assert res["reason_code"] == "health_store_not_created_yet"
     assert not database.exists()
 
 
