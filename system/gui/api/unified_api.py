@@ -5193,8 +5193,12 @@ async def update_local_model_tuning(request: Request, payload: Dict[str, Any] = 
                 raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 raw_cfg = {}
-            if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("models"), dict):
-                raw_cfg["models"].pop(model, None)
+            models = raw_cfg.get("models") if isinstance(raw_cfg, dict) else None
+            model_settings = models.get(model) if isinstance(models, dict) else None
+            if isinstance(model_settings, dict) and "num_ctx" in model_settings:
+                del model_settings["num_ctx"]
+                if not model_settings:
+                    del models[model]
                 cfg_path.write_text(
                     json.dumps(raw_cfg, indent=2, ensure_ascii=False) + "\n",
                     encoding="utf-8",
