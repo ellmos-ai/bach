@@ -3296,6 +3296,71 @@ async def reopen_legacy_review_task(
         }) from None
 
 
+
+@app.get("/api/tasks/{task_id}/review-requeue/eligibility")
+async def review_task_requeue_eligibility_read(task_id: int, request: Request):
+    """Personal correction-owner observation; the writer rechecks every preimage."""
+    from hub._services.review_task_requeue import review_requeue_eligibility
+    from hub._services.task_result_service import ResultConflict, ResultPermissionDenied
+
+    operator_token = request.headers.get("X-BACH-Result-Operator", "")
+
+    def run():
+        conn = get_bach_db()
+        try:
+            return review_requeue_eligibility(conn, task_id, operator_token=operator_token)
+        finally:
+            conn.close()
+
+    try:
+        import asyncio
+        return await asyncio.to_thread(run)
+    except ResultPermissionDenied as exc:
+        raise HTTPException(status_code=403, detail={
+            "code": "result_operator_correction_scope_required", "message": str(exc),
+        }) from None
+    except ResultConflict as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": "review_requeue_eligibility_unavailable", "message": str(exc),
+        }) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={
+            "code": "review_requeue_request_invalid", "message": str(exc),
+        }) from None
+
+
+@app.post("/api/tasks/{task_id}/review-requeue")
+async def review_task_requeue_write(task_id: int, body: dict, request: Request):
+    """Single-task atomic CAS; preserve the prior result and its history."""
+    from hub._services.review_task_requeue import requeue_review_task
+    from hub._services.task_result_service import ResultConflict, ResultPermissionDenied
+
+    operator_token = request.headers.get("X-BACH-Result-Operator", "")
+
+    def run():
+        conn = get_bach_db()
+        try:
+            return requeue_review_task(conn, task_id, body, operator_token=operator_token)
+        finally:
+            conn.close()
+
+    try:
+        import asyncio
+        return await asyncio.to_thread(run)
+    except ResultPermissionDenied as exc:
+        raise HTTPException(status_code=403, detail={
+            "code": "result_operator_correction_scope_required", "message": str(exc),
+        }) from None
+    except ResultConflict as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": "review_requeue_changed_reload", "message": str(exc),
+        }) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={
+            "code": "review_requeue_request_invalid", "message": str(exc),
+        }) from None
+
+
 def _run_lease_op(op, *args, **kwargs):
     from hub._services.task_lease import LeaseSelfCheckRequired, LeaseValidationError, TaskNotFound
     conn = get_bach_db()
