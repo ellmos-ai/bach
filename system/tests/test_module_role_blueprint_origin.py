@@ -60,6 +60,31 @@ def test_normal_later_edit_preserves_module_origin_without_reselection(db, monke
     assert json.loads(row["derived_from_json"]) is None
 
 
+def test_existing_draft_cannot_be_retagged_with_another_current_module_role(db, monkeypatch):
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates",
+                        lambda: catalog([module_template(), module_template("other-module", "writer")]))
+    saved = blueprint_service.save_blueprint(db, payload(module_role_origin=origin()))
+    with pytest.raises(ValueError, match="module_role_origin_create_only"):
+        blueprint_service.save_blueprint(db, payload(expected_version=1,
+            module_role_origin=origin("other-module", "writer")))
+    row = blueprint_revisions.read_blueprint(db, saved["id"])
+    assert row["version"] == 1
+    assert json.loads(row["module_role_origin_json"]) == origin()
+
+
+def test_restore_preserves_historical_origin_after_catalog_entry_disappears(db, monkeypatch):
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates",
+                        lambda: catalog([module_template()]))
+    saved = blueprint_service.save_blueprint(db, payload(module_role_origin=origin()))
+    blueprint_service.save_blueprint(db, payload(expected_version=1,
+        title="Edited title", persona_prompt="Further edited prompt."))
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates", lambda: {"templates":[]})
+    restored = blueprint_revisions.restore_revision(db, saved["id"], 1, expected_version=2)
+    row = blueprint_revisions.read_blueprint(db, saved["id"])
+    assert restored["version"] == 3 and row["title"] == "Synthetic Reviewer"
+    assert json.loads(row["module_role_origin_json"]) == origin()
+
+
 @pytest.mark.parametrize("items", [[], [module_template(), module_template()]])
 def test_missing_or_ambiguous_role_is_rejected_without_draft(db, monkeypatch, items):
     monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates",

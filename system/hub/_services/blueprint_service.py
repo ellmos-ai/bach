@@ -957,10 +957,14 @@ def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
         from .governance_binding import resolve
         own = conn.execute("SELECT id FROM agent_blueprints WHERE name = ?", (name,)).fetchone()
         resolve(conn, governance, blueprint_id=own[0] if own else None)
-    selected_module_origin = (
-        _resolve_module_role_origin(payload["module_role_origin"])
-        if "module_role_origin" in payload else ...
-    )
+    selected_module_origin = ...
+    if "module_role_origin" in payload:
+        if kind != "role":
+            raise ValueError("module_role_origin_requires_role_draft")
+        prior = conn.execute("SELECT id FROM agent_blueprints WHERE name = ?", (name,)).fetchone()
+        if prior is not None:
+            raise ValueError("module_role_origin_create_only")
+        selected_module_origin = _resolve_module_role_origin(payload["module_role_origin"])
 
     # Serialize the revision check with its write across SQLite writers.
     try:
@@ -976,6 +980,9 @@ def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
             if is_tmpl == 1:
                 conn.rollback()
                 raise PermissionError(f"Vorlage '{name}' ist schreibgeschützt (GUX-026). Bitte wähle einen eigenen Namen.")
+            if selected_module_origin is not ...:
+                conn.rollback()
+                raise ValueError("module_role_origin_create_only")
 
         if is_template:
             conn.rollback()

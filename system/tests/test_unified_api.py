@@ -109,6 +109,20 @@ def test_module_role_origin_is_catalog_validated_authenticated_and_preserved_aft
     })
     assert saved.status_code == 200 and saved.json()["module_role_origin"] == origin
 
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates", lambda: {
+        "templates":[
+            {"source":"module_manifest_role", "module_id":"synthetic-module", "role_id":"reviewer"},
+            {"source":"module_manifest_role", "module_id":"other-module", "role_id":"writer"},
+        ]
+    })
+    relabelled = client.post("/api/agent-studio/blueprints", json={
+        "name":"synthetic-role-origin", "title":"Synthetic reviewer", "kind":"role",
+        "persona_role":"task_worker", "persona_prompt":"Edited synthetic prompt.",
+        "expected_version":1, "is_template":0,
+        "module_role_origin":{**origin, "module_id":"other-module", "role_id":"writer"},
+    })
+    assert relabelled.status_code == 400
+
     # Ordinary editing does not resolve or overwrite origin, even after its source disappears.
     monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates", lambda: {"templates":[]})
     edited = client.post("/api/agent-studio/blueprints", json={
