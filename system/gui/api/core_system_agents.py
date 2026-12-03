@@ -21,6 +21,14 @@ from hub._services.chat.slots_config import (
 router = APIRouter(prefix="/api/system/core-agents", tags=["core-system-agents"])
 prompt_router = APIRouter(prefix="/api/system/core-prompts", tags=["core-prompts"])
 
+_TIMELINE_PUBLIC_ERROR_CODES = frozenset({
+    "backend_error", "local_reserve_invalid_policy", "local_reserve_unknown_model",
+    "local_reserve_unsupported_provider", "local_reserve_missing_model_budget",
+    "local_reserve_model_budget_conflict", "local_reserve_budget_exceeds_host",
+    "local_reserve_resource_policy_changed", "local_reserve_reserve_wait_expired",
+    "local_reserve_reserve_wait_lease_return_required", "task_operation_unconfirmed",
+})
+
 
 def _snapshot() -> dict[str, Any]:
     try:
@@ -114,8 +122,18 @@ async def system_agent_timeline():
             raise ValueError("Aktivitätsquelle nicht bestätigt")
         fields = ("id", "timestamp", "source", "activity", "status", "event", "task_id",
                   "slot_id", "session_id", "assignment_id", "backend_id", "model_id", "task_title")
-        events = [{key: item[key] for key in fields if key in item}
-                  for item in upstream["history"] if isinstance(item, dict)]
+        events = []
+        for item in upstream["history"]:
+            if not isinstance(item, dict):
+                continue
+            event = {key: item[key] for key in fields if key in item}
+            task_id = event.get("task_id")
+            if type(task_id) is not int or task_id <= 0:
+                event.pop("task_id", None)
+            reason = item.get("reason")
+            if event.get("status") == "error" and isinstance(reason, str) and reason in _TIMELINE_PUBLIC_ERROR_CODES:
+                event["reason"] = reason
+            events.append(event)
         return {"schema": "bach.agent-timeline.v1", "source": "control_activity", "events": events}
     except (WorkerStatusUnavailable, WorkerActionRejected, ValueError):
         raise HTTPException(503, "Timeline-Quelle derzeit nicht verfügbar")

@@ -6,6 +6,7 @@ import sqlite3
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -1324,6 +1325,20 @@ def test_worker_activity_does_not_copy_cached_resolved_model(monkeypatch):
     details = recorded[0][0][3]
     assert details == {"reason_code": "safe_code", "model": "qwen3.8:27b-mlx"}
     assert "resolved_model" not in details
+
+
+def test_worker_error_activity_binds_only_canonical_task_id_and_public_reason():
+    control = importlib.import_module("hub._services.chat.telegram_chat")
+    details = control._worker_error_activity_details(
+        SimpleNamespace(task_id=17), "local_reserve_unknown_model",
+    )
+    assert details == {"reason": "local_reserve_unknown_model", "task_id": 17}
+    assert control._worker_error_activity_details(SimpleNamespace(task_id="17"), "secret body") == {
+        "reason": "backend_error",
+    }
+    assert control._worker_error_activity_details(None, {"unexpected": "value"}) == {
+        "reason": "backend_error",
+    }
 
 
 @pytest.mark.parametrize(("result", "expected_model"), [

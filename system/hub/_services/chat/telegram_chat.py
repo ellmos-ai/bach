@@ -2432,6 +2432,27 @@ def _worker_return_note(detail, reason_code, transient_failure=None, task_id=Non
     return "model_failure:unclassified"
 
 
+_TIMELINE_PUBLIC_WORKER_ERROR_CODES = frozenset({
+    "local_reserve_invalid_policy", "local_reserve_unknown_model",
+    "local_reserve_unsupported_provider", "local_reserve_missing_model_budget",
+    "local_reserve_model_budget_conflict", "local_reserve_budget_exceeds_host",
+    "local_reserve_resource_policy_changed", "local_reserve_reserve_wait_expired",
+    "local_reserve_reserve_wait_lease_return_required", "task_operation_unconfirmed",
+})
+
+
+def _worker_error_activity_details(task_binding, reason_code):
+    """Return only a canonical task ID and a fixed-vocabulary failure code."""
+    details = {
+        "reason": (reason_code if isinstance(reason_code, str)
+                   and reason_code in _TIMELINE_PUBLIC_WORKER_ERROR_CODES else "backend_error"),
+    }
+    task_id = getattr(task_binding, "task_id", None)
+    if type(task_id) is int and task_id > 0:
+        details["task_id"] = task_id
+    return details
+
+
 _WORKER_BACKEND_RETRY_LIMIT = 3
 _WORKER_BACKEND_RETRY_BASE_SECONDS = 60
 _WORKER_BACKEND_RETRY_BUDGET_SECONDS = 900
@@ -7168,6 +7189,9 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                         "backend_error": detail,
                     })
                     activity_details = {"backend_error": detail} if detail else {}
+                    activity_details.update(_worker_error_activity_details(
+                        control.task_binding, failure_reason,
+                    ))
                     if failure_reason in {
                             "local_reserve_invalid_policy", "local_reserve_unknown_model",
                             "local_reserve_unsupported_provider", "local_reserve_missing_model_budget",

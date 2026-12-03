@@ -271,6 +271,16 @@ def test_configuration_projection_rejects_nested_secrets():
                                         "configuration": {"model": {"api_key": "secret"}}}, "worker-1")
 
 
+def test_configuration_projection_exposes_only_confirmed_persistent_opt_in_boolean():
+    base = {"ok": True, "id": "worker-1", "configuration_version": "a" * 64,
+            "configuration": {"model": "synthetic-local"}}
+    assert adapter._project_configuration(base | {"persistent_opt_in": True}, "worker-1")["persistent_opt_in"] is True
+    assert adapter._project_configuration(base | {"persistent_opt_in": False}, "worker-1")["persistent_opt_in"] is False
+    assert "persistent_opt_in" not in adapter._project_configuration(base, "worker-1")
+    with pytest.raises(adapter.WorkerStatusUnavailable):
+        adapter._project_configuration(base | {"persistent_opt_in": "false"}, "worker-1")
+
+
 class FakeResponse:
     def __init__(self, payload, status_code=200):
         self.payload = payload

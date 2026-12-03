@@ -283,13 +283,24 @@ def test_timeline_uses_actual_events_and_never_task_creation_dates(monkeypatch):
     calls = []
     def request(method, endpoint, **kwargs):
         calls.append((method, endpoint))
-        return {"ok": True, "history": [{"timestamp": "2026-10-07T22:00:00Z", "source": "worker-a",
-            "task_id": 12, "event": "finished", "status": "review", "details": {"private": "omitted"}}]}
+        return {"ok": True, "history": [
+            {"timestamp": "2026-10-07T22:00:00Z", "source": "worker-a",
+             "task_id": 12, "event": "failed", "status": "error", "reason": "backend_error",
+             "details": {"private": "omitted"}},
+            {"timestamp": "2026-10-07T21:00:00Z", "source": "legacy-worker",
+             "event": "failed", "status": "error", "reason": "private provider message",
+             "details": {"private": "omitted"}},
+            {"timestamp": "2026-10-07T20:00:00Z", "source": "bad-id-worker",
+             "task_id": "12", "event": "failed", "status": "error", "reason": "backend_error"},
+        ]}
     monkeypatch.setattr(adapter, "_request_control_api", request)
     result = asyncio.run(api.system_agent_timeline())
     assert calls == [("GET", "activity")]
     assert result["events"][0]["task_id"] == 12
+    assert result["events"][0]["reason"] == "backend_error"
     assert "details" not in result["events"][0]
+    assert "task_id" not in result["events"][1] and "reason" not in result["events"][1]
+    assert "task_id" not in result["events"][2]
 
 
 def test_new_profile_chat_reads_its_slot_backend_without_creating_unbound_ram(config_file, monkeypatch):

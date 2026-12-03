@@ -430,6 +430,11 @@ def _project_configuration(result: dict[str, Any], worker_id: str) -> dict[str, 
     projected.setdefault("memory_hook_opt_in", False)
     result_projection = {"ok": True, "id": worker_id, "configuration_version": version, "configuration": projected,
                          "skill_bindings": skill_binding_status(projected.get("skill_refs", []))}
+    persistent_opt_in = result.get("persistent_opt_in")
+    if isinstance(persistent_opt_in, bool):
+        result_projection["persistent_opt_in"] = persistent_opt_in
+    elif "persistent_opt_in" in result:
+        raise WorkerStatusUnavailable("Worker-Freigabezustand ist ungültig")
     if "selection_policy" in result:
         from hub._services.chat.worker_queue_status import project_selection_policy
         policy = project_selection_policy(result["selection_policy"])
