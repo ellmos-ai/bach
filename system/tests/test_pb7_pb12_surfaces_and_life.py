@@ -228,6 +228,27 @@ def test_pb7_projects_only_unambiguous_manifest_metadata(tmp_path, monkeypatch):
     assert fallback["integration_status"] == rows["task-master"]["integration_status"]
 
 
+def test_pb7_fallback_matrix_includes_open_ocean_connectors_and_lock_master(monkeypatch, tmp_path):
+    """Verify BACH fallback surface matrix stays aligned with open-ocean module-surfaces.v1.json."""
+    import hub._services.life_overview_service as svc
+
+    original_is_file = svc.Path.is_file
+
+    def _hide_ocean_matrix(self: Path) -> bool:
+        if self.name == "module-surfaces.v1.json":
+            return False
+        return original_is_file(self)
+
+    monkeypatch.setattr(svc.Path, "is_file", _hide_ocean_matrix)
+    monkeypatch.setenv("BACH_OCEAN_ROOTS", json.dumps([str(tmp_path / "empty")]))
+
+    modules = svc.get_module_surfaces_matrix()["modules"]
+    assert modules["open-ocean"]["ui"]["surfaces"] == ["/system/ocean", "/modules"]
+    assert modules["open-ocean"]["agent_only"] is False
+    assert modules["connectors"]["ui"]["surfaces"] == ["/connectors"]
+    assert modules["lock-master"]["ui"]["surfaces"] == ["/governance/sperren"]
+
+
 # ── PB-12 CONTRACT TESTS (DATA-SOURCE=MEASURED) ──
 
 def test_pb12_financial_summary_measured(test_db: Path) -> None:

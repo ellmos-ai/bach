@@ -361,6 +361,33 @@ _CANONICAL_MODULE_SURFACES = {
         "demo_mode": False,
         "ui": {"surfaces": ["/chat"]},
     },
+    "connectors": {
+        "id": "connectors",
+        "name": "Connectors (Messaging & Webhook Adapters)",
+        "category": "extension",
+        "agent_only": False,
+        "integration_status": "adapter",
+        "demo_mode": False,
+        "ui": {"surfaces": ["/connectors"]},
+    },
+    "lock-master": {
+        "id": "lock-master",
+        "name": "Lock Master (Lock & Permission Registry)",
+        "category": "core",
+        "agent_only": False,
+        "integration_status": "adapter",
+        "demo_mode": False,
+        "ui": {"surfaces": ["/governance/sperren"]},
+    },
+    "open-ocean": {
+        "id": "open-ocean",
+        "name": "Open Ocean (Composition & Stack Core)",
+        "category": "runtime",
+        "agent_only": False,
+        "integration_status": "live",
+        "demo_mode": False,
+        "ui": {"surfaces": ["/system/ocean", "/modules"]},
+    },
 }
 
 
