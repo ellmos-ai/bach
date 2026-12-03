@@ -384,6 +384,10 @@ async def list_agent_blueprints(
                 item["derived_from"] = json.loads(item.get("derived_from_json") or "null")
             except (ValueError, TypeError):
                 item["derived_from"] = None
+            try:
+                item["module_role_origin"] = json.loads(item.get("module_role_origin_json") or "null")
+            except (ValueError, TypeError):
+                item["module_role_origin"] = None
             item["kind"] = item.get("kind") or "agent"
             item["version"] = item.get("version") or "1.0.0"
             item["start_prompt"] = item.get("start_prompt") or ""

@@ -335,6 +335,8 @@ def ensure_blueprint_schema(conn: sqlite3.Connection) -> None:
         ("stable_id", "TEXT"),
         ("origin", "TEXT"),
         ("revision", "TEXT"),
+        # Separate provenance for a draft explicitly created from a current Ocean module role.
+        ("module_role_origin_json", "TEXT"),
     ]:
         try:
             conn.execute(f"ALTER TABLE agent_blueprints ADD COLUMN {col} {col_type}")
@@ -955,6 +957,10 @@ def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
         from .governance_binding import resolve
         own = conn.execute("SELECT id FROM agent_blueprints WHERE name = ?", (name,)).fetchone()
         resolve(conn, governance, blueprint_id=own[0] if own else None)
+    selected_module_origin = (
+        _resolve_module_role_origin(payload["module_role_origin"])
+        if "module_role_origin" in payload else ...
+    )
 
     # Serialize the revision check with its write across SQLite writers.
     try:
@@ -990,6 +996,9 @@ def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
                 raise ValueError("blueprint_lineage_immutable")
             if not existing and payload["derived_from"] is not None:
                 derived = resolve_lineage(conn, payload["derived_from"])
+        module_origin = json.loads(existing.get("module_role_origin_json") or "null") if existing else None
+        if selected_module_origin is not ...:
+            module_origin = selected_module_origin
         if existing:
             record_revision(conn, existing)
         color = supplied_color if "color" in payload else (existing.get("color") if existing else None)
@@ -1026,8 +1035,9 @@ def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
             INSERT INTO agent_blueprints (
                 name, title, description, persona_role, persona_prompt,
                 skills_json, animus_type, contractus_json, modus, is_template,
-                governance_json, kind, start_prompt, version, updated_at, color
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                governance_json, kind, start_prompt, version, updated_at, color,
+                module_role_origin_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(name) DO UPDATE SET
                 title = excluded.title,
                 description = excluded.description,
@@ -1042,11 +1052,13 @@ def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
                 start_prompt = excluded.start_prompt,
                 version = excluded.version,
                 updated_at = excluded.updated_at,
-                color = excluded.color
+                color = excluded.color,
+                module_role_origin_json = excluded.module_role_origin_json
         """, (
             name, title, desc, persona_role, persona_prompt,
             json.dumps(skills), animus, json.dumps(contractus), modus, is_template,
-            json.dumps(governance), kind, start_prompt, version, now, color
+            json.dumps(governance), kind, start_prompt, version, now, color,
+            json.dumps(module_origin, ensure_ascii=False, sort_keys=True)
         ))
         blueprint_id = conn.execute("SELECT id FROM agent_blueprints WHERE name = ?", (name,)).fetchone()[0]
         conn.execute("UPDATE agent_blueprints SET derived_from_json=? WHERE id=?",
@@ -1059,6 +1071,7 @@ def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
             "success": True,
             "id": blueprint_id,
             "derived_from": derived,
+            "module_role_origin": module_origin,
             "snapshot_sha256": revision_sha,
             "restored_from_version": _restored_from_version,
             "name": name,
@@ -1073,6 +1086,35 @@ def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
     except Exception:
         conn.rollback()
         raise
+
+
+def _resolve_module_role_origin(value: Any) -> dict[str, Any]:
+    """Accept only an unambiguous role currently projected by the Ocean catalog."""
+    if (not isinstance(value, dict)
+            or set(value) != {"schema", "source", "module_id", "role_id", "source_revision"}
+            or value.get("schema") != "bach.module-role-origin.v1"
+            or value.get("source") != "module_manifest_role"
+            or not isinstance(value.get("module_id"), str) or not value["module_id"].strip()
+            or not isinstance(value.get("role_id"), str) or not value["role_id"].strip()
+            or value.get("source_revision") is not None):
+        raise ValueError("module_role_origin_invalid")
+    try:
+        from .ocean_stack_bridge import discover_ocean_agent_library_templates
+        catalog = discover_ocean_agent_library_templates()
+    except Exception:
+        raise ValueError("module_role_catalog_unavailable") from None
+    templates = catalog.get("templates") if isinstance(catalog, dict) else None
+    matches = [item for item in templates or []
+               if isinstance(item, dict)
+               and item.get("source") == "module_manifest_role"
+               and item.get("module_id") == value["module_id"]
+               and item.get("role_id") == value["role_id"]]
+    if len(matches) != 1:
+        raise ValueError("module_role_origin_not_unique_or_current")
+    # The catalog has no source revision pin. Record that absence explicitly.
+    return {"schema": "bach.module-role-origin.v1", "source": "module_manifest_role",
+            "module_id": value["module_id"], "role_id": value["role_id"],
+            "source_revision": None}
 
 
 def _execution_blueprint(conn, blueprint_id, expected_version):

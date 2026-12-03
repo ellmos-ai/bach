@@ -14,7 +14,7 @@ FIELDS = ("id", "name", "title", "description", "persona_role", "persona_prompt"
           "skills_json", "animus_type", "contractus_json", "modus", "is_template",
           "governance_json", "kind", "start_prompt", "version", "provider",
           "provider_template_id", "provider_version", "template_sha256",
-          "derived_from_json")
+          "derived_from_json", "module_role_origin_json")
 SHA = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -87,6 +87,7 @@ def record_revision(conn, row, *, restored_from_version=None):
         raise RuntimeError("blueprint_revision_transaction_required")
     snapshot = {key: row.get(key) for key in FIELDS}
     snapshot["derived_from_json"] = row.get("derived_from_json") or "null"
+    snapshot["module_role_origin_json"] = row.get("module_role_origin_json") or "null"
     positive(snapshot["id"])
     positive(snapshot["version"])
     encoded = _encode(snapshot)
@@ -203,6 +204,9 @@ def restore_revision(conn, blueprint_id, version, *, expected_version):
     payload.update({"name":current["name"],"expected_version":expected_version,"is_template":0})
     for field in ("skills","contractus","governance"):
         payload[field] = json.loads(old[field+"_json"])
+    module_origin = json.loads(old.get("module_role_origin_json") or "null")
+    if module_origin is not None:
+        payload["module_role_origin"] = module_origin
     # Ordinary writer revalidates current governance pins. No instance refresh.
     from .blueprint_service import save_blueprint
     return save_blueprint(conn,payload,_restored_from_version=version,_expected_id=blueprint_id)
