@@ -1436,6 +1436,13 @@ def initialize_system_slots(path: str | None = None) -> bool:
     target = _resolve_path(path)
     if not target.exists():
         config = _fresh_slots_config()
+        # Open Ocean's managed Control process has an explicit, host-bound install
+        # receipt and an isolated slots path. Provision the model-socket registry
+        # only for this first-created file. Existing BACH files retain their normal
+        # migration and legacy-projection behavior.
+        if (os.environ.get("BACH_CONTROL_ONLY") == "1"
+                and os.environ.get("BACH_OCEAN_INSTALL_WORKSPACE", "").strip()):
+            config = _ocean_fresh_slots_config(target, config)
         save_slots_config(config, path)
         return True
     raw = json.loads(target.read_text(encoding="utf-8"))
@@ -1454,6 +1461,44 @@ def initialize_system_slots(path: str | None = None) -> bool:
     if changed:
         save_slots_config(raw, path)
     return changed
+
+
+def _ocean_fresh_slots_config(target: Path, config: dict[str, Any]) -> dict[str, Any]:
+    """Bind a brand-new managed Ocean slots file to this host's local model offers.
+
+    The Ocean receipt and containment check are required before the new schema is
+    written. This deliberately does not migrate an existing v3 file.
+    """
+    from hub._services import catalog_projection
+    from . import model_sockets
+
+    selected_workspace = os.environ.get("BACH_OCEAN_INSTALL_WORKSPACE", "").strip()
+    sources: list[dict[str, Any]] = []
+    receipt = catalog_projection._ocean_receipt_workspace(
+        catalog_projection.CatalogConfig(ocean_install_workspace=Path(selected_workspace)),
+        sources,
+    )
+    if receipt is None:
+        raise RuntimeError("ocean_install_workspace_unverified")
+    workspace, transaction = receipt
+    try:
+        target.relative_to(workspace)
+    except ValueError as exc:
+        raise RuntimeError("ocean_slots_path_outside_workspace") from exc
+    if (target == workspace or target.exists() or target.is_symlink()):
+        raise RuntimeError("ocean_slots_target_not_fresh")
+
+    components = transaction.get("components", [])
+    bach_component = next((item for item in components
+                           if isinstance(item, dict) and item.get("ref") == "module:bach"), None)
+    if (not isinstance(bach_component, dict) or bach_component.get("kind") != "module"
+            or bach_component.get("status") != "resolved"):
+        raise RuntimeError("ocean_bach_component_unverified")
+
+    config["model_sockets"] = model_sockets._legacy_projection(config, model_sockets.platform.node())
+    model_sockets._validate_state(config["model_sockets"])
+    config["version"] = 4
+    return config
 
 
 def _validated_core_edits(
