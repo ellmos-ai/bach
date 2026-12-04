@@ -576,6 +576,7 @@ def _ocean_receipt_workspace(config, sources):
         src.fail("install_state_unsupported")
         return None
     src.record["host"] = actual_host
+    src.record["scope"] = "ocean_workspace"
     return workspace, transaction
 
 
@@ -584,6 +585,8 @@ SAFE_HOST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
 
 def _ocean_module_path(workspace: Path, module_id: str) -> tuple[bool | None, Path | None, str]:
     """Return missing only for a safe absent path; links and unreadable/non-directory paths are unknown."""
+    if not SAFE_SEGMENT.fullmatch(module_id) or module_id in {".", ".."}:
+        return None, None, "ocean_install_receipt+module_path_unsafe"
     modules_root = _safe_child(workspace, "modules")
     if modules_root is None:
         return None, None, "ocean_install_receipt+module_path_unsafe"
@@ -594,8 +597,6 @@ def _ocean_module_path(workspace: Path, module_id: str) -> tuple[bool | None, Pa
     except OSError:
         return None, None, "ocean_install_receipt+module_path_unreadable"
     if _is_link(modules_root) or not stat.S_ISDIR(root_stat.st_mode):
-        return None, None, "ocean_install_receipt+module_path_unsafe"
-    if not SAFE_SEGMENT.fullmatch(module_id) or module_id in {".", ".."}:
         return None, None, "ocean_install_receipt+module_path_unsafe"
     directory = _safe_child(workspace, "modules", module_id)
     if directory is None:
@@ -615,9 +616,10 @@ def _ocean_module_installation(workspace: Path, module_id: str, component: dict,
                                catalog_pin: str | None) -> tuple[bool | None, str]:
     if module_id == "ellmos-system-gui":
         return None, "ocean_install_receipt+gui_release_unverified"
-    present, directory, evidence = _ocean_module_path(workspace, module_id)
-    if present is False or directory is None:
-        return present, evidence
+    try:
+        present, directory, evidence = _ocean_module_path(workspace, module_id)
+    except (OSError, ValueError, RuntimeError):
+        return None, "ocean_install_receipt+module_path_unreadable"
     detail = _dict(component.get("detail"))
     provider_binding = _dict(detail.get("binding"))
     binding_pin = _text(provider_binding.get("commit"), 80)
@@ -633,10 +635,15 @@ def _ocean_module_installation(workspace: Path, module_id: str, component: dict,
     if action not in expected_actions:
         return None, "ocean_install_receipt+fetch_action_unverified"
     destination = fetch_detail.get("dest")
+    expected_destination = directory if directory is not None else (
+        workspace / "modules" / module_id if present is False else None
+    )
+    if expected_destination is None:
+        return present, evidence
     try:
         destination_matches = (isinstance(destination, str) and Path(destination).is_absolute()
                                and os.path.normcase(os.path.abspath(destination))
-                               == os.path.normcase(os.path.abspath(directory)))
+                               == os.path.normcase(os.path.abspath(expected_destination)))
     except (OSError, ValueError, RuntimeError):
         destination_matches = False
     if not destination_matches:
@@ -645,6 +652,8 @@ def _ocean_module_installation(workspace: Path, module_id: str, component: dict,
             or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", expected)
             or not catalog_pin or catalog_pin.casefold() != expected.casefold()):
         return None, "ocean_install_receipt+pin_unverified"
+    if present is False or directory is None:
+        return present, evidence
     git_dir = _safe_child(workspace, "modules", module_id, ".git")
     if git_dir is None or not (git_dir.is_dir() or git_dir.is_file()):
         return None, "ocean_install_receipt+module_identity_missing"
@@ -677,12 +686,15 @@ def _apply_ocean_install_receipt(config, items, sources):
     workspace, transaction = loaded
     measured_host = sources[-1].get("host")
     components_by_ref: dict[str, list[dict]] = {}
+    component_rows_by_ref: dict[str, list[dict]] = {}
     for component in transaction.get("components", []):
-        if not isinstance(component, dict) or component.get("kind") != "module":
+        if not isinstance(component, dict):
             continue
         ref = _text(component.get("ref"), 300)
         if ref and ref.startswith("module:"):
-            components_by_ref.setdefault(ref, []).append(component)
+            component_rows_by_ref.setdefault(ref, []).append(component)
+            if component.get("kind") == "module":
+                components_by_ref.setdefault(ref, []).append(component)
     fetched_by_ref: dict[str, list[dict]] = {}
     for entry in _list(transaction.get("fetch")):
         if isinstance(entry, dict) and isinstance(entry.get("ref"), str):
@@ -691,14 +703,35 @@ def _apply_ocean_install_receipt(config, items, sources):
         if item.get("type") != "module":
             continue
         module_id = item.get("id")
+        if not isinstance(module_id, str):
+            continue
         ref = f"module:{module_id}"
         candidates = components_by_ref.get(ref, [])
-        if len(candidates) != 1:
+        fetch_candidates = fetched_by_ref.get(ref, [])
+        if not component_rows_by_ref.get(ref) and not fetch_candidates:
+            if module_id == "ellmos-system-gui":
+                continue
+            pin = _text(_dict(item.get("pin")).get("commit"), 80)
+            if (item.get("visibility") != "public" or not _text(item.get("repository"), 300)
+                    or not pin or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", pin)):
+                continue
+            try:
+                installed, _directory, evidence = _ocean_module_path(workspace, module_id)
+            except (OSError, ValueError, RuntimeError):
+                installed, evidence = None, "ocean_install_receipt+module_path_unreadable"
+            if installed is False and evidence == "ocean_install_receipt+directory_absent":
+                evidence = "ocean_install_receipt+workspace_directory_absent"
+            elif installed is None and evidence == "ocean_install_receipt+pin_unverified":
+                evidence = "ocean_install_receipt+workspace_module_unverified"
+            item["measured"].update(installed=installed, observed_at=sources[-1].get("generated_at"),
+                                     host=measured_host, evidence=evidence)
+            if "ocean_install_state" not in item["source_ids"]:
+                item["source_ids"].append("ocean_install_state")
+            continue
+        if (len(component_rows_by_ref.get(ref, [])) != 1
+                or len(candidates) != 1 or len(fetch_candidates) != 1):
             continue
         component = candidates[0]
-        fetch_candidates = fetched_by_ref.get(ref, [])
-        if len(fetch_candidates) != 1:
-            continue
         detail = _dict(component.get("detail"))
         provider_binding = _dict(detail.get("binding"))
         placement_id = provider_binding.get("placement_id")
