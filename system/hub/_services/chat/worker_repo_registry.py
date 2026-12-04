@@ -225,6 +225,23 @@ def resolve_task_repository(task_id, *, path: Path | None = None) -> RepositoryB
                              task_record["source_sha"], version)
 
 
+def _require_unleased_enrollment_task(conn, task_id, task_version, *, allow_open=False):
+    """Validate the task under its native writer lock before enrollment."""
+    from hub._services import task_lease as native
+
+    row = native._row(conn, task_id)
+    if row is None:
+        raise RepositoryBindingError("Task ist nicht mehr vorhanden")
+    if native.task_content_version(row) != task_version:
+        raise RepositoryBindingError("Taskversion änderte sich; frisch zuordnen")
+    allowed_statuses = native.CLAIMABLE_STATUSES if allow_open else {"pending"}
+    if row.get("status") not in allowed_statuses:
+        raise RepositoryBindingError("Task ist nicht mehr ausstehend und frei")
+    state = native._lease_state(row, datetime.now(timezone.utc), native.LeaseConfig.from_env())
+    if (state.get("live") or row.get("claim_id") or row.get("claimed_by")):
+        raise RepositoryBindingError("Task hat einen aktiven oder nicht eindeutig gelösten Claim")
+
+
 def enroll_task_repository(client, task_id, *, repository, task_version, source_sha,
                            expected_registry_sha256, operator, rebind_existing=False):
     """Explicit trusted operator repair, never a provider/selector fallback.
@@ -277,6 +294,7 @@ def enroll_task_repository(client, task_id, *, repository, task_version, source_
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     descriptor = None
     temporary = None
+    enrollment_conn = None
     try:
         initial = _read_registry_bytes(path)
         if hashlib.sha256(initial).hexdigest() != expected_registry_sha256:
@@ -355,11 +373,35 @@ def enroll_task_repository(client, task_id, *, repository, task_version, source_
             output.write(raw)
             output.flush()
             os.fsync(output.fileno())
-        latest_version = current_task_version(tid)
-        latest_lease = client.read(tid) if rebind_existing else None
-        if (_read_registry_bytes(path) != initial or latest_version != task_version
+        # Keep the established lock order: registry operator fence, then TaskDB
+        # writer fence. Lease/acquire operations take only TaskDB, so a concurrent
+        # claim either wins first and is rejected below, or waits until this
+        # binding has been published and the read-only transaction released.
+        _assert_database_identity(database, identity)
+        try:
+            enrollment_conn = sqlite3.connect(
+                database.as_uri() + "?mode=rw", uri=True, timeout=30.0, isolation_level=None)
+        except sqlite3.Error:
+            raise RepositoryBindingError("Kanonische Taskdatei ist nicht schreibgesperrt lesbar") from None
+        enrollment_conn.row_factory = sqlite3.Row
+        _assert_database_identity(database, identity)
+        main_files = [row[2] for row in enrollment_conn.execute("PRAGMA database_list") if row[1] == "main"]
+        if main_files != [str(database)]:
+            raise RepositoryBindingError("Taskverbindung ist nicht an die kanonische Lead-Datei gebunden")
+        try:
+            enrollment_conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", None)
+            if isinstance(code, int) and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise RepositoryBindingError("TaskDB-Schreibfence ist belegt; Enrollment erneut prüfen",
+                                             reason_code="taskdb_busy") from None
+            raise RepositoryBindingError("TaskDB-Schreibfence konnte nicht bestätigt werden",
+                                         reason_code="taskdb_unavailable") from None
+        _require_unleased_enrollment_task(enrollment_conn, tid, task_version,
+                                          allow_open=existing is None)
+        _assert_database_identity(database, identity)
+        if (_read_registry_bytes(path) != initial
                 or marker.lstat().st_ino != marker_identity.st_ino
-                or latest_lease is not None and (latest_lease.leased or latest_lease.status != "pending")
                 or rebind_existing and (target.exists() or target.is_symlink())):
             raise RepositoryBindingError("Enrollmentfence, Task-Status oder Preimage änderte sich")
         os.replace(temporary, path)
@@ -373,6 +415,9 @@ def enroll_task_repository(client, task_id, *, repository, task_version, source_
         observed = resolve_task_repository(tid)
         if observed != binding:
             raise RepositoryBindingError("Enrollmentreadback stimmt nicht")
+        enrollment_conn.rollback()  # No TaskDB fields change; release the lease fence.
+        enrollment_conn.close()
+        enrollment_conn = None
         return {"task_id": tid, "repository": repository, "source_sha": source_sha,
                 "task_version": task_version, "operator": operator,
                 "registry_sha256": hashlib.sha256(_read_registry_bytes(path)).hexdigest(),
@@ -380,6 +425,12 @@ def enroll_task_repository(client, task_id, *, repository, task_version, source_
     except FileExistsError:
         raise RepositoryBindingError("Kanonische Source-Operatorfence ist belegt") from None
     finally:
+        if enrollment_conn is not None:
+            try:
+                if enrollment_conn.in_transaction:
+                    enrollment_conn.rollback()
+            finally:
+                enrollment_conn.close()
         if temporary is not None:
             temporary.unlink(missing_ok=True)
         if descriptor is not None:
