@@ -40,6 +40,7 @@ Source locations (environment first, defaults only when the path exists):
   BACH_CATALOG_SKILLS_REGISTRY  skills/registry/components.json
   BACH_CATALOG_GITHUBBOT_CONFIG directory with master_satellite_catalog.json, repo_registry.json
   BACH_CATALOG_SYNC_ROOT        .SYNC directory containing <slot>/repos.json host manifests
+  BACH_OCEAN_INSTALL_WORKSPACE  explicitly selected local OCEAN workspace with ocean.install.json
 """
 from __future__ import annotations
 
@@ -49,7 +50,9 @@ import os
 import platform
 import re
 import stat
+import subprocess
 import sys
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,6 +71,7 @@ class CatalogConfig:
     skills_registry: Path | None = None
     githubbot_config: Path | None = None
     sync_root: Path | None = None
+    ocean_install_workspace: Path | None = None
 
 
 def _is_macos_cloudstorage(p: Path) -> bool:
@@ -99,7 +103,8 @@ def config_from_environment() -> CatalogConfig:
         ai_root=_env_or_existing("BACH_CATALOG_AI_ROOT", [onedrive / ".TOPICS" / ".AI"]),
         skills_registry=_env_or_existing("BACH_CATALOG_SKILLS_REGISTRY", skill_candidates),
         githubbot_config=_env_or_existing("BACH_CATALOG_GITHUBBOT_CONFIG", [onedrive / ".GITHUBBOT" / "config"]),
-        sync_root=_env_or_existing("BACH_CATALOG_SYNC_ROOT", [onedrive / ".SYNC"]))
+        sync_root=_env_or_existing("BACH_CATALOG_SYNC_ROOT", [onedrive / ".SYNC"]),
+        ocean_install_workspace=_env_or_existing("BACH_OCEAN_INSTALL_WORKSPACE", []))
 
 
 # ---------------------------------------------------------------- helpers
@@ -512,6 +517,180 @@ def _modules(config, sources, repo_git, local_host):
     return items
 
 
+def _ocean_receipt_workspace(config, sources):
+    """Load only the explicitly selected OCEAN lifecycle receipt, through BACH's safe reader.
+
+    The versioned receipt schema is shared with Open Ocean's install-binding contract. This is
+    local provenance (workspace + OS hostname + generation UUID), not a cryptographic signature.
+    """
+    configured = config.ocean_install_workspace
+    if configured is None:
+        return None
+    src = _Source("ocean_install_state", "module", "OCEAN-Workspace/ocean.install.json", None)
+    sources.append(src.record)
+    try:
+        requested = Path(configured).expanduser()
+        if not requested.is_absolute() or _is_link(requested):
+            src.fail("unsafe_workspace")
+            return None
+        workspace = requested.resolve(strict=True)
+        if not workspace.is_dir():
+            src.fail("workspace_not_directory")
+            return None
+    except (OSError, ValueError, RuntimeError) as exc:
+        src.fail(type(exc).__name__)
+        return None
+    src.root = workspace
+    src.path = _safe_child(workspace, "ocean.install.json")
+    if src.path is None:
+        src.fail("unsafe_receipt_path")
+        return None
+    install = src.load()
+    if install is None:
+        return None
+    binding = _dict(install.get("binding"))
+    generation = binding.get("generation_id")
+    receipt_workspace = install.get("workspace")
+    host_id = binding.get("host_id")
+    actual_host = platform.node().strip()
+    try:
+        generation_ok = isinstance(generation, str) and str(uuid.UUID(generation)) == generation
+    except (ValueError, AttributeError):
+        generation_ok = False
+    try:
+        workspace_ok = (isinstance(receipt_workspace, str)
+                        and Path(receipt_workspace).resolve(strict=False) == workspace)
+    except (OSError, ValueError, RuntimeError):
+        workspace_ok = False
+    if (
+        install.get("schema") != "ellmos.open-ocean-install-state.v1"
+        or binding.get("schema") != "ellmos.open-ocean-install-binding.v1"
+        or binding.get("host_id_source") != "os_hostname"
+        or not actual_host or not SAFE_HOST_ID.fullmatch(actual_host)
+        or host_id != actual_host or not generation_ok or not workspace_ok
+    ):
+        src.fail("install_binding_unverified")
+        return None
+    transaction = _dict(_dict(install.get("plan")).get("transaction"))
+    if not isinstance(transaction.get("components"), list):
+        src.fail("install_state_unsupported")
+        return None
+    src.record["host"] = actual_host
+    return workspace, transaction
+
+
+SAFE_HOST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+
+
+def _ocean_module_path(workspace: Path, module_id: str) -> tuple[bool | None, Path | None, str]:
+    """Return missing only for a safe absent path; links and unreadable/non-directory paths are unknown."""
+    modules_root = _safe_child(workspace, "modules")
+    if modules_root is None:
+        return None, None, "ocean_install_receipt+module_path_unsafe"
+    try:
+        root_stat = modules_root.lstat()
+    except FileNotFoundError:
+        return False, None, "ocean_install_receipt+directory_absent"
+    except OSError:
+        return None, None, "ocean_install_receipt+module_path_unreadable"
+    if _is_link(modules_root) or not stat.S_ISDIR(root_stat.st_mode):
+        return None, None, "ocean_install_receipt+module_path_unsafe"
+    if not SAFE_SEGMENT.fullmatch(module_id) or module_id in {".", ".."}:
+        return None, None, "ocean_install_receipt+module_path_unsafe"
+    directory = _safe_child(workspace, "modules", module_id)
+    if directory is None:
+        return None, None, "ocean_install_receipt+module_path_unsafe"
+    try:
+        directory_stat = directory.lstat()
+    except FileNotFoundError:
+        return False, None, "ocean_install_receipt+directory_absent"
+    except OSError:
+        return None, None, "ocean_install_receipt+module_path_unreadable"
+    if _is_link(directory) or not stat.S_ISDIR(directory_stat.st_mode):
+        return None, None, "ocean_install_receipt+module_path_unsafe"
+    return None, directory, "ocean_install_receipt+pin_unverified"
+
+
+def _ocean_module_installation(workspace: Path, module_id: str, component: dict, fetched: dict,
+                               catalog_pin: str | None) -> tuple[bool | None, str]:
+    present, directory, evidence = _ocean_module_path(workspace, module_id)
+    if present is False or directory is None:
+        return present, evidence
+    detail = _dict(component.get("detail"))
+    provider_binding = _dict(detail.get("binding"))
+    binding_pin = _text(provider_binding.get("commit"), 80)
+    fetch_pin = _text(_dict(fetched.get("detail")).get("sha"), 80)
+    if binding_pin and fetch_pin and binding_pin.casefold() != fetch_pin.casefold():
+        return None, "ocean_install_receipt+pin_conflict"
+    expected = fetch_pin or binding_pin
+    if (component.get("status") != "resolved" or not expected
+            or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", expected)
+            or not catalog_pin or catalog_pin.casefold() != expected.casefold()):
+        return None, "ocean_install_receipt+pin_unverified"
+    git_dir = _safe_child(workspace, "modules", module_id, ".git")
+    if git_dir is None or not (git_dir.is_dir() or git_dir.is_file()):
+        return None, "ocean_install_receipt+module_identity_missing"
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull})
+    try:
+        root_result = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=5, env=env, check=False,
+        )
+        if root_result.returncode != 0 or Path(root_result.stdout.strip()).resolve() != directory.resolve():
+            return None, "ocean_install_receipt+module_identity_unreadable"
+        result = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, timeout=5, env=env, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, "ocean_install_receipt+module_identity_unreadable"
+    actual = result.stdout.strip()
+    if result.returncode != 0 or actual.casefold() != expected.casefold():
+        return None, "ocean_install_receipt+module_pin_mismatch"
+    return True, "ocean_install_receipt+host_generation+pinned_commit"
+
+
+def _apply_ocean_install_receipt(config, items, sources):
+    loaded = _ocean_receipt_workspace(config, sources)
+    if loaded is None:
+        return
+    workspace, transaction = loaded
+    measured_host = sources[-1].get("host")
+    components_by_ref: dict[str, list[dict]] = {}
+    for component in transaction.get("components", []):
+        if not isinstance(component, dict) or component.get("kind") != "module":
+            continue
+        ref = _text(component.get("ref"), 300)
+        if ref and ref.startswith("module:"):
+            components_by_ref.setdefault(ref, []).append(component)
+    fetched_by_ref = {
+        entry.get("ref"): _dict(entry) for entry in _list(transaction.get("fetch"))
+        if isinstance(entry, dict) and isinstance(entry.get("ref"), str)
+    }
+    for item in items:
+        if item.get("type") != "module":
+            continue
+        module_id = item.get("id")
+        ref = f"module:{module_id}"
+        candidates = components_by_ref.get(ref, [])
+        if len(candidates) != 1:
+            continue
+        component = candidates[0]
+        detail = _dict(component.get("detail"))
+        provider_binding = _dict(detail.get("binding"))
+        if (detail.get("catalog_id") != module_id or provider_binding.get("placement_id") != module_id):
+            continue
+        installed, evidence = _ocean_module_installation(
+            workspace, module_id, component, fetched_by_ref.get(ref, {}), _text(item["pin"].get("commit"), 80),
+        )
+        item["measured"].update(installed=installed, observed_at=sources[-1].get("generated_at"),
+                                 host=measured_host, evidence=evidence)
+        if "ocean_install_state" not in item["source_ids"]:
+            item["source_ids"].append("ocean_install_state")
+
+
 def _requirement(value):
     return value if value in ("required", "recommended", "optional") else None
 
@@ -794,6 +973,7 @@ def observe(*, kind: str | None = None, host: str | None = None, config: Catalog
     items: list[dict] = []
     if kind in (None, "module"):
         items += _guard(sources, "modules_catalog", lambda: _modules(config, sources, repo_git, local_host), [])
+        _guard(sources, "ocean_install_state", lambda: _apply_ocean_install_receipt(config, items, sources), None)
     if kind in (None, "bundle"):
         bundles, problems = _guard(sources, "bundles_catalog", lambda: _bundles(config, sources), ([], []))
         items += bundles
