@@ -27,6 +27,7 @@ from hub._services.llm.model_backend import (  # noqa: E402
     HermesBackend,
     ModelBackend,
     OpenRouterBackend,
+    OllamaEmptyResponseError,
     OllamaBackend,
     OpenAIBackend,
     backend_identifier,
@@ -320,6 +321,27 @@ def test_ollama_load_reason_with_messages_stays_empty_answer(monkeypatch):
         _run_chat(monkeypatch, {"message": {"content": ""}, "done_reason": "load"})
 
 
+def test_ollama_completed_empty_reply_carries_typed_safe_diagnostic(monkeypatch, caplog):
+    payload = {"message": {"content": ""}, "done_reason": "stop",
+               "eval_count": 317, "prompt_eval_count": 82}
+
+    with caplog.at_level("WARNING", logger="hub._services.llm.model_backend"):
+        with pytest.raises(OllamaEmptyResponseError) as caught:
+            _run_chat(monkeypatch, payload)
+
+    assert str(caught.value) == "Ollama lieferte eine leere Antwort"
+    assert caught.value.provider_failure == {
+        "provider": "ollama", "kind": "empty_completed_reply",
+        "done_reason": "stop", "eval_count": 317, "prompt_eval_count": 82,
+        "thinking_present": False, "thinking_chars": 0, "chunk_count": 1,
+        "num_ctx": 4096, "think_flag": True,
+    }
+    assert not hasattr(caught.value, "backend_error")
+    assert not hasattr(caught.value, "reason_code")
+    assert not hasattr(caught.value, "transient_failure")
+    assert _empty_ollama_diagnostic(caplog)["done_reason"] == "stop"
+
+
 def _empty_ollama_diagnostic(caplog):
     records = [record.getMessage() for record in caplog.records
                if record.getMessage().startswith("ollama_empty_response ")]
@@ -366,14 +388,20 @@ def test_ollama_empty_diagnostic_never_echoes_untrusted_metadata(monkeypatch, ca
                "eval_count": "PRIVATE_COUNT_DO_NOT_LOG", "prompt_eval_count": True}
 
     with caplog.at_level("WARNING", logger="hub._services.llm.model_backend"):
-        with pytest.raises(RuntimeError, match="leere Antwort"):
+        with pytest.raises(OllamaEmptyResponseError, match="leere Antwort") as caught:
             _run_chat(monkeypatch, payload)
 
     diagnostic = _empty_ollama_diagnostic(caplog)
     assert diagnostic["done_reason"] == "unknown"
     assert diagnostic["eval_count"] is None
     assert diagnostic["prompt_eval_count"] is None
+    assert caught.value.provider_failure["done_reason"] == "unknown"
+    assert caught.value.provider_failure["eval_count"] is None
+    assert caught.value.provider_failure["prompt_eval_count"] is None
     assert all(secret not in caplog.text for secret in (
+        "PRIVATE_THOUGHT_DO_NOT_LOG", "PRIVATE_REASON_DO_NOT_LOG",
+        "PRIVATE_COUNT_DO_NOT_LOG"))
+    assert all(secret not in repr(caught.value.provider_failure) for secret in (
         "PRIVATE_THOUGHT_DO_NOT_LOG", "PRIVATE_REASON_DO_NOT_LOG",
         "PRIVATE_COUNT_DO_NOT_LOG"))
 

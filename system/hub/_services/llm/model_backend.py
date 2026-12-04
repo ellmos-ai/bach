@@ -217,6 +217,34 @@ class _StructuredRequestRejected(RuntimeError):
         super().__init__("structured_request_rejected")
 
 
+class OllamaEmptyResponseError(RuntimeError):
+    """A completed Ollama reply with no user-facing answer or tool call."""
+
+    _DONE_REASONS = frozenset({"stop", "length", "load", "unload"})
+
+    def __init__(self, diagnostic: dict[str, Any]):
+        def bounded_count(value):
+            return value if type(value) is int and 0 <= value <= 1_000_000 else None
+
+        done_reason = diagnostic.get("done_reason")
+        num_ctx = diagnostic.get("num_ctx")
+        think_flag = diagnostic.get("think_flag")
+        self.provider_failure = {
+            "provider": "ollama",
+            "kind": "empty_completed_reply",
+            "done_reason": (done_reason if type(done_reason) is str
+                            and done_reason in self._DONE_REASONS else "unknown"),
+            "eval_count": bounded_count(diagnostic.get("eval_count")),
+            "prompt_eval_count": bounded_count(diagnostic.get("prompt_eval_count")),
+            "thinking_present": diagnostic.get("thinking_present") is True,
+            "thinking_chars": bounded_count(diagnostic.get("thinking_chars")),
+            "chunk_count": bounded_count(diagnostic.get("chunk_count")),
+            "num_ctx": num_ctx if type(num_ctx) is int and 512 <= num_ctx <= 262_144 else None,
+            "think_flag": think_flag if type(think_flag) is bool else None,
+        }
+        super().__init__("Ollama lieferte eine leere Antwort")
+
+
 class OllamaBackend(ModelBackend):
     """Ollama API Backend für lokale Modelle (Qwen, Llama, Mistral, etc.)."""
 
@@ -640,7 +668,7 @@ class OllamaBackend(ModelBackend):
                 "think_flag": think if type(think) is bool else None,
             }
             log.warning("ollama_empty_response %s", json.dumps(diagnostic, sort_keys=True))
-            raise RuntimeError("Ollama lieferte eine leere Antwort")
+            raise OllamaEmptyResponseError(diagnostic)
         raw_message = dict(last_message or {"role": "assistant"})
         raw_message["content"] = content
         if thinking_parts:
