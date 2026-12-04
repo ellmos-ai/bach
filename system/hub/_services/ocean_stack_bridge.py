@@ -83,6 +83,17 @@ def deprecated_legacy_bach(replacement: str) -> Callable[[F], F]:
 
 def _candidate_repo_roots() -> list[Path]:
     """Return candidate parent directories where `open-ocean`, `task-master`, `ocean-resources` live."""
+    if "BACH_OCEAN_CODE_ROOT" in os.environ:
+        # A composed desktop runtime must not see the developer checkout or
+        # host-wide repository roots. Other repositories may come from the
+        # installed workspace modules or ordinary pinned Python imports.
+        workspace = os.environ.get("BACH_OCEAN_INSTALL_WORKSPACE")
+        if workspace:
+            modules = Path(workspace) / "modules"
+            if modules.is_dir():
+                return [modules.resolve()]
+        return []
+
     bach_root = Path(__file__).resolve().parents[3]
     candidates = [
         bach_root.parent,
@@ -97,19 +108,52 @@ def _candidate_repo_roots() -> list[Path]:
     return seen
 
 
+def _managed_ocean_code_root() -> Path | None:
+    """Resolve the verified Ocean source root supplied by a composed runtime."""
+    if "BACH_OCEAN_CODE_ROOT" not in os.environ:
+        return None
+    raw = os.environ.get("BACH_OCEAN_CODE_ROOT", "")
+    configured = Path(raw)
+    if not raw or not configured.is_absolute():
+        raise ImportError("managed_ocean_code_root_invalid")
+    try:
+        root = configured.resolve(strict=True)
+    except OSError:
+        raise ImportError("managed_ocean_code_root_unavailable") from None
+    if not root.is_dir():
+        raise ImportError("managed_ocean_code_root_unavailable")
+    return root
+
+
 def _load_module_from_repo(cache_key: str, import_name: str, repo_name: str, rel_file: str) -> Any:
     """Import `import_name` from environment or load `rel_file` from sibling `repo_name`."""
+    managed_ocean_root = _managed_ocean_code_root()
     if cache_key in _MODULE_CACHE:
-        return _MODULE_CACHE[cache_key]
+        cached = _MODULE_CACHE[cache_key]
+        if managed_ocean_root is not None and repo_name == "open-ocean":
+            cached_path = Path(getattr(cached, "__file__", "")).resolve()
+            if not cached_path.is_relative_to(managed_ocean_root):
+                raise ImportError("managed_ocean_module_cache_mismatch")
+        return cached
 
-    for root in _candidate_repo_roots():
+    roots = [managed_ocean_root] if managed_ocean_root is not None and repo_name == "open-ocean" else _candidate_repo_roots()
+    for root in roots:
         repo_dir = root / repo_name
+        if managed_ocean_root is not None and repo_name == "open-ocean":
+            repo_dir = managed_ocean_root
         target = repo_dir / rel_file
         if target.is_file():
+            try:
+                resolved_target = target.resolve(strict=True)
+                resolved_target.relative_to(repo_dir.resolve(strict=True))
+            except (OSError, ValueError):
+                if managed_ocean_root is not None and repo_name == "open-ocean":
+                    raise ImportError("managed_ocean_module_path_invalid") from None
+                continue
             for p_str in (str(target.parent), str(repo_dir / "src"), str(repo_dir)):
                 if p_str not in sys.path:
                     sys.path.insert(0, p_str)
-            spec = importlib.util.spec_from_file_location(cache_key, target)
+            spec = importlib.util.spec_from_file_location(cache_key, resolved_target)
             if spec and spec.loader:
                 mod = importlib.util.module_from_spec(spec)
                 sys.modules[cache_key] = mod
@@ -119,9 +163,14 @@ def _load_module_from_repo(cache_key: str, import_name: str, repo_name: str, rel
                     _MODULE_CACHE[cache_key] = mod
                     return mod
                 except ImportError:
+                    if managed_ocean_root is not None and repo_name == "open-ocean":
+                        raise
                     mod = importlib.import_module(import_name)
                     _MODULE_CACHE[cache_key] = mod
                     return mod
+
+    if managed_ocean_root is not None and repo_name == "open-ocean":
+        raise ImportError("managed_ocean_module_unavailable")
 
     mod = importlib.import_module(import_name)
     _MODULE_CACHE[cache_key] = mod
@@ -391,6 +440,15 @@ def get_ocean_role_routing_catalog() -> dict[str, Any]:
 def discover_ocean_agent_library_templates(repos_root: str | Path | None = None) -> dict[str, Any]:
     """Build the full 3-tab Agent-Library catalog combining BACH Coordinator/Expert roles and module `roles[]`."""
     mod = load_agent_library_module()
+    if repos_root is None:
+        # A managed Ocean runtime pins installed modules to this workspace.
+        # Use that same root for both the public catalog GET and the
+        # server-side module-role provenance validator. Without it, packaged
+        # BACH can discover sibling/resource modules or installed Python
+        # distributions instead of the user's installed workspace modules.
+        workspace = os.environ.get("BACH_OCEAN_INSTALL_WORKSPACE")
+        if workspace:
+            repos_root = Path(workspace) / "modules"
     return mod.build_full_agent_library_catalog(repos_root=repos_root)
 
 
