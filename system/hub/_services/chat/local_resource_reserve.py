@@ -190,8 +190,8 @@ def _unique_object(pairs):
     return result
 
 
-def read_policy():
-    path = policy_path()
+def read_policy_document(path: Path):
+    """Return the validated policy and its exact bytes when it exists."""
     check_private_path(path)
     try:
         with path.open("rb") as handle:
@@ -200,7 +200,12 @@ def read_policy():
         return None, None
     if len(data) > _MAX_POLICY:
         raise ValueError("oversized reserve policy")
-    return validate_policy(json.loads(data, object_pairs_hook=_unique_object)), hashlib.sha256(data).hexdigest()
+    return validate_policy(json.loads(data, object_pairs_hook=_unique_object)), data
+
+
+def read_policy():
+    policy, data = read_policy_document(policy_path())
+    return policy, hashlib.sha256(data).hexdigest() if data is not None else None
 
 
 def encode_policy(raw):

@@ -136,15 +136,18 @@ def test_get_and_put_local_model_tuning_roundtrip_and_reset(monkeypatch, tmp_pat
 
 def _reserve_client(monkeypatch, tmp_path):
     from hub._services.chat import local_resource_reserve
+    from hub._services.llm import resource_reserve_settings
 
     runtime = tmp_path / "runtime"
     monkeypatch.setenv("BACH_RUNTIME_DIR", str(runtime))
     monkeypatch.setattr(unified_api, "_ollama_config_path", lambda: tmp_path / "ollama_config.json")
+    provider = {"type": "ollama", "base_url": "http://127.0.0.1:11435", "num_ctx": 4608}
+    monkeypatch.setattr(resource_reserve_settings, "local_backend_configs", lambda config: {"ollama": provider})
     observation = {"external": False, "digest": "a" * 64, "weight_floor_bytes": 100 * 1024**2}
     calls = []
 
     async def observe(backend, model):
-        assert backend.base_url == "http://127.0.0.1:11434"
+        assert backend.base_url == "http://127.0.0.1:11435"
         calls.append(model)
         return observation.copy()
 
@@ -193,6 +196,8 @@ def test_resource_reserve_create_and_tuning_invalidate_stale_preview(monkeypatch
     preview = client.get(RESERVE_ROUTE, params={"model": LOCAL_MODEL}).json()
     assert preview["revision"] is None
     assert preview["weight_budget_bytes"] is None
+    assert preview["num_ctx"] == 4608
+    assert preview["budget_num_ctx"] is None
     assert not runtime.exists()
 
     payload = _reserve_payload(preview)
@@ -203,6 +208,7 @@ def test_resource_reserve_create_and_tuning_invalidate_stale_preview(monkeypatch
     assert revision == first["revision"]
     assert policy["models"][LOCAL_MODEL]["digest"] == first["digest"]
     assert policy["models"][LOCAL_MODEL]["num_ctx"] == first["num_ctx"]
+    assert first["budget_num_ctx"] == first["num_ctx"]
     assert client.put(RESERVE_ROUTE, json=payload).status_code == 409
 
     response = client.put("/api/system/models/tuning", json={"model": LOCAL_MODEL, "num_ctx": 6144})
@@ -211,7 +217,8 @@ def test_resource_reserve_create_and_tuning_invalidate_stale_preview(monkeypatch
     assert client.put(RESERVE_ROUTE, json=_reserve_payload(first)).status_code == 409
     second = client.get(RESERVE_ROUTE, params={"model": LOCAL_MODEL}).json()
     assert second["revision"] != first["revision"]
-    assert second["num_ctx"] == 6144
+    assert second["num_ctx"] == 4608
+    assert second["budget_num_ctx"] == 6144
     assert second["overhead_bytes"] == first["overhead_bytes"]
 
 
@@ -274,3 +281,15 @@ def test_tuning_rolls_back_policy_on_config_write_failure(monkeypatch, tmp_path)
     response = client.put("/api/system/models/tuning", json={"model": "inkling-2-mini:latest", "num_ctx": 6144})
     assert response.status_code == 503
     assert local_resource_reserve.policy_path().read_bytes() == original_reserve
+
+
+def test_tuning_leaves_ambiguous_reserve_policy_unchanged(monkeypatch, tmp_path):
+    client, config, reserve_path = _make_client(monkeypatch, tmp_path)
+    ambiguous = reserve_path.read_bytes().replace(b'"enabled": true', b'"enabled": true, "enabled": false')
+    reserve_path.write_bytes(ambiguous)
+
+    response = client.put("/api/system/models/tuning", json={"model": "inkling-2-mini:latest", "num_ctx": 6144})
+
+    assert response.status_code == 503
+    assert not config.exists()
+    assert reserve_path.read_bytes() == ambiguous

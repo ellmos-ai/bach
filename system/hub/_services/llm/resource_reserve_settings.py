@@ -7,12 +7,12 @@ import copy
 import hashlib
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 
 from hub._services.chat import local_resource_reserve as reserve
-from hub._services.llm.model_tuning_resolver import resolve_effective_num_ctx
+from hub._services.chat.local_provider_config import local_backend_configs
+from hub._services.llm.model_backend import create_backend
 
 HOST_FIELDS = ("memory_reserve_bytes", "disk_reserve_bytes", "wait_seconds", "poll_seconds")
 MODEL_FIELDS = ("weight_budget_bytes", "kv_headroom_bytes", "overhead_bytes")
@@ -28,7 +28,7 @@ class ReserveSettingsUnavailable(RuntimeError):
     """The current policy is invalid or independently saved data cannot be verified."""
 
 
-def _settings_view(model, policy, revision, observation, tuning_path):
+def _settings_view(model, policy, revision, observation, num_ctx):
     model_budget = policy["models"].get(model, {}) if policy else {}
     return {
         "ok": True,
@@ -36,9 +36,8 @@ def _settings_view(model, policy, revision, observation, tuning_path):
         "revision": revision,
         "digest": observation["digest"],
         "weight_floor_bytes": observation["weight_floor_bytes"],
-        "num_ctx": resolve_effective_num_ctx(
-            model, ollama_config_path=tuning_path, reserve_policy=policy,
-        )["num_ctx"],
+        "num_ctx": num_ctx,
+        "budget_num_ctx": model_budget.get("num_ctx"),
         "enabled": policy["enabled"] if policy else False,
         **{field: policy.get(field) if policy else None for field in HOST_FIELDS},
         **{field: model_budget.get(field) for field in MODEL_FIELDS},
@@ -79,15 +78,15 @@ def _settings_path() -> Path:
     return path
 
 
-def _settings(model, observation, tuning_path, payload):
+def _settings(model, observation, num_ctx, payload):
     path = _settings_path()
     if payload is None:
         policy, revision = _read_settings()
-        return _settings_view(model, policy, revision, observation, tuning_path)
+        return _settings_view(model, policy, revision, observation, num_ctx)
 
     with reserve.reserve_settings_lock(path):
         policy, revision = _read_settings()
-        before = _settings_view(model, policy, revision, observation, tuning_path)
+        before = _settings_view(model, policy, revision, observation, num_ctx)
         if (
             payload["expected_revision"] != revision
             or payload["expected_digest"] != before["digest"]
@@ -115,10 +114,10 @@ def _settings(model, observation, tuning_path, payload):
         observed, current_revision = _read_settings()
         if observed != updated or current_revision != hashlib.sha256(data).hexdigest():
             raise ReserveSettingsUnavailable("Die gespeicherte Ressourcenreserve konnte nicht bestätigt werden.")
-        return _settings_view(model, observed, current_revision, observation, tuning_path)
+        return _settings_view(model, observed, current_revision, observation, num_ctx)
 
 
-async def model_resource_settings(model, *, tuning_path: Path, payload: dict | None = None):
+async def model_resource_settings(model, *, payload: dict | None = None):
     if (not isinstance(model, str) or not reserve._MODEL.fullmatch(model)
             or model.lower().endswith(":cloud")):
         raise ValueError("Ungültiger lokaler Modellname.")
@@ -134,12 +133,16 @@ async def model_resource_settings(model, *, tuning_path: Path, payload: dict | N
     ):
         raise ValueError("Ungültige Einstellungen oder Versionsangaben.")
 
-    # This is the same local Ollama endpoint used by the tuning overview.
-    # The request cannot select a server, and observation never runs inference.
+    # Construct only the Ollama preset the native controller uses. The provider
+    # URL is host configuration, and observe_ollama rejects non-loopback URLs.
+    # An OllamaBackend constructor does not connect or start inference.
     try:
-        observation = await reserve.observe_ollama(SimpleNamespace(base_url="http://127.0.0.1:11434"), model)
+        control_only = os.environ.get("BACH_CONTROL_ONLY", "").strip().lower() in {"1", "true", "yes", "on"}
+        preset = local_backend_configs({} if control_only else None)["ollama"]
+        backend = create_backend({**preset, "default_model": model})
+        observation = await reserve.observe_ollama(backend, model)
     except (httpx.HTTPError, TimeoutError, ValueError, OSError, TypeError) as exc:
         raise ReserveSettingsUnavailable("Die lokalen Ollama-Metadaten konnten nicht bestätigt werden.") from exc
     if observation["external"]:
         raise ValueError("Für dieses Modell ist keine lokale Ressourcenreserve verfügbar.")
-    return await asyncio.to_thread(_settings, model, observation, tuning_path, payload)
+    return await asyncio.to_thread(_settings, model, observation, backend.num_ctx, payload)

@@ -5167,7 +5167,7 @@ async def _local_model_resource_settings(model, payload=None):
     )
 
     try:
-        return await model_resource_settings(model, tuning_path=_ollama_config_path(), payload=payload)
+        return await model_resource_settings(model, payload=payload)
     except ReserveSettingsConflict as exc:
         raise HTTPException(409, str(exc)) from exc
     except ReserveSettingsUnavailable as exc:

@@ -336,7 +336,12 @@ def _save_model_context(
     *,
     reset: bool = False,
 ) -> tuple[bool, dict | None]:
-    from hub._services.chat.local_resource_reserve import reserve_settings_lock, write_atomic
+    from hub._services.chat.local_resource_reserve import (
+        encode_policy,
+        read_policy_document,
+        reserve_settings_lock,
+        write_atomic,
+    )
 
     guard = reserve_settings_lock(reserve_path) if reserve_path is not None else contextlib.nullcontext()
     with guard:
@@ -346,9 +351,7 @@ def _save_model_context(
         updated_policy = None
         prior_reserve = None
         if reserve_path is not None:
-            policy, prior_reserve = _settings_object(reserve_path)
-            if prior_reserve is not None:
-                updated_policy = policy
+            updated_policy, prior_reserve = read_policy_document(reserve_path)
 
         reserve_changed = False
         if updated_policy is not None and (reset or validated_ctx is not None):
@@ -358,7 +361,7 @@ def _save_model_context(
                 next_ctx = resolve_effective_num_ctx(model)["num_ctx_safe"] if reset else validated_ctx
                 if budget.get("num_ctx") != next_ctx:
                     budget["num_ctx"] = next_ctx
-                    write_atomic(reserve_path, _settings_bytes(updated_policy))
+                    write_atomic(reserve_path, encode_policy(updated_policy))
                     reserve_changed = True
 
         if cfg_changed:
