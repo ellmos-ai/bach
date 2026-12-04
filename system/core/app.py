@@ -90,6 +90,14 @@ class App:
                     # Daten-Seeds (z. B. context_triggers) traegt schema.sql
                     # nicht; baseline bucht sie nur (T-20260926-244294919).
                     self._db.apply_seed_migrations()
+                    # The baseline intentionally records historical Python
+                    # migrations without running them. Agent-blueprint reads
+                    # are read-only, so provision their canonical schema and
+                    # built-in targets as part of this fresh-DB bootstrap.
+                    from hub._services.blueprint_service import seed_default_blueprints
+
+                    with self._db.connect() as conn:
+                        seed_default_blueprints(conn)
                 else:
                     # Bestands-DB: NIE automatisch einen Alt-Rueckstand scharf
                     # schalten (Review PR #10 Befund 1; Produktiv-Vorfall
