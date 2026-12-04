@@ -8066,6 +8066,13 @@ class ControlHandler(BaseHTTPRequestHandler):
         parsed_url = urlparse(self.path)
         path = parsed_url.path
 
+        # GUI-owned listeners have no standalone dashboard surface. Require
+        # the established device/process credential before every GET so legacy
+        # routes cannot bypass the GUI's authenticated projection boundary.
+        if getattr(self.server, "require_control_auth", False):
+            if not self._allow_control_request():
+                return
+
         if path == '/api/reports' or path.startswith('/api/reports/'):
             if not self._allow_control_request():
                 return
@@ -10200,29 +10207,51 @@ def _start_always_on_startup_monitor(server):
     return thread
 
 
-def start_control_api(*, report_host_dependencies=None):
+def start_control_api(
+    *,
+    report_host_dependencies=None,
+    bind_host=None,
+    port=None,
+    reconcile_startup=True,
+    start_startup_monitor=True,
+    require_auth_all=False,
+    strict_startup=False,
+):
     try:
         from hub._services.chat.slots_config import initialize_system_slots
         initialize_system_slots()
-        # Reconcile any frozen running worker states from previous process runs
-        try:
-            reconcile_workers(active_worker_ids=_active_worker_ids())
-        except Exception as e:
-            log.warning("Konnte Worker beim Start nicht abgleichen: %s", e)
+        if reconcile_startup:
+            # Reconcile any frozen running worker states from previous process runs
+            try:
+                reconcile_workers(active_worker_ids=_active_worker_ids())
+            except Exception as e:
+                log.warning("Konnte Worker beim Start nicht abgleichen: %s", e)
 
-        bind_host = _control_bind_host()
-        server = QuietHTTPServer((bind_host, CONTROL_PORT), ControlHandler)
+        if bind_host is None:
+            bind_host = _control_bind_host()
+        elif not _is_loopback_host(str(bind_host)):
+            raise ValueError("An explicitly selected Control bind host must be loopback")
+        actual_host = str(bind_host)
+        actual_port = CONTROL_PORT if port is None else port
+        if type(actual_port) is not int or not (0 <= actual_port <= 65535):
+            raise ValueError("Control port must be an integer from 0 to 65535")
+        server = QuietHTTPServer((actual_host, actual_port), ControlHandler)
         server.daemon_threads = True
+        server.require_control_auth = bool(require_auth_all)
         server.report_control_owner = _create_control_report_owner(report_host_dependencies)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        _start_always_on_startup_monitor(server)
+        server.control_thread = thread
+        if start_startup_monitor:
+            _start_always_on_startup_monitor(server)
         actual_port = int(server.server_port)
-        log.info("Control API auf %s:%s", bind_host, actual_port)
+        log.info("Control API auf %s:%s", actual_host, actual_port)
         print(f"Web-Dashboard: http://localhost:{actual_port}/")
         return server
     except (OSError, ValueError) as e:
         log.warning(f"Control API konnte nicht starten: {e}")
+        if strict_startup:
+            raise
         return None
 
 

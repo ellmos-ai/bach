@@ -66,3 +66,89 @@ def test_default_file_remains_available_without_explicit_configuration(tmp_path,
     monkeypatch.delenv(control_auth.CONTROL_API_TOKEN_ENV, raising=False)
     monkeypatch.delenv(control_auth.CONTROL_API_TOKEN_FILE_ENV, raising=False)
     assert control_auth.get_control_api_token() == "default-fixture"
+
+
+def test_embedded_control_token_precedes_os_credential_sources(tmp_path, monkeypatch):
+    from gui import control_runtime
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    class QuietHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    listener = HTTPServer(("127.0.0.1", 0), QuietHandler)
+    thread = threading.Thread(target=listener.serve_forever, daemon=True)
+    thread.start()
+    token = "process-local-control-fixture-token-not-secret"
+    try:
+        control_runtime.configure_required(True)
+        control_runtime.start(listener, thread, token)
+        from hub import secrets_handler
+        monkeypatch.setattr(secrets_handler, "get_secret_value",
+                            lambda _name: pytest.fail("OS credential source must not be read"))
+        assert control_auth.get_control_api_token() == token
+        assert control_auth.is_control_api_authorized({"Authorization": f"Bearer {token}"})
+    finally:
+        control_runtime.stop(listener)
+        listener.shutdown()
+        listener.server_close()
+        thread.join(timeout=2)
+        control_runtime.configure_required(False)
+
+
+def test_required_embedded_mode_does_not_fall_back_to_ambient_token(monkeypatch):
+    from gui import control_runtime
+
+    control_runtime.configure_required(True)
+    monkeypatch.setenv(control_auth.CONTROL_API_TOKEN_ENV, "ambient-fixture-token")
+    try:
+        assert control_auth.get_control_api_token() == ""
+        assert not control_auth.is_control_api_authorized({
+            "Authorization": "Bearer ambient-fixture-token",
+        })
+    finally:
+        control_runtime.configure_required(False)
+
+
+def test_control_runtime_health_reports_required_listener_state(monkeypatch):
+    import asyncio
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    from fastapi import HTTPException
+    from gui import control_runtime, server as gui_server
+
+    control_runtime.configure_required(True)
+    try:
+        with pytest.raises(HTTPException) as unavailable:
+            asyncio.run(gui_server.get_api_health())
+        assert unavailable.value.status_code == 503
+        assert unavailable.value.detail == {"status": "unavailable", "control": "required"}
+
+        class QuietHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        listener = HTTPServer(("127.0.0.1", 0), QuietHandler)
+        thread = threading.Thread(target=listener.serve_forever, daemon=True)
+        thread.start()
+        control_runtime.start(listener, thread, "health-fixture-token-not-secret-000000")
+        assert asyncio.run(gui_server.get_api_health()) == {"status": "ok", "control": "ready"}
+        control_runtime.stop(listener)
+        listener.shutdown()
+        listener.server_close()
+        thread.join(timeout=2)
+        with pytest.raises(HTTPException) as stopped:
+            asyncio.run(gui_server.get_api_health())
+        assert stopped.value.status_code == 503
+    finally:
+        control_runtime.configure_required(False)
