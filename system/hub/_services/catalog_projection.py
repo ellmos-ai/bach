@@ -613,16 +613,34 @@ def _ocean_module_path(workspace: Path, module_id: str) -> tuple[bool | None, Pa
 
 def _ocean_module_installation(workspace: Path, module_id: str, component: dict, fetched: dict,
                                catalog_pin: str | None) -> tuple[bool | None, str]:
+    if module_id == "ellmos-system-gui":
+        return None, "ocean_install_receipt+gui_release_unverified"
     present, directory, evidence = _ocean_module_path(workspace, module_id)
     if present is False or directory is None:
         return present, evidence
     detail = _dict(component.get("detail"))
     provider_binding = _dict(detail.get("binding"))
     binding_pin = _text(provider_binding.get("commit"), 80)
-    fetch_pin = _text(_dict(fetched.get("detail")).get("sha"), 80)
+    fetch_detail = _dict(fetched.get("detail"))
+    fetch_pin = _text(fetch_detail.get("sha"), 80)
     if binding_pin and fetch_pin and binding_pin.casefold() != fetch_pin.casefold():
         return None, "ocean_install_receipt+pin_conflict"
     expected = fetch_pin or binding_pin
+    action = fetched.get("action")
+    expected_actions = {"fetched"}
+    if binding_pin and provider_binding.get("placement_id") == module_id:
+        expected_actions.add("present-pinned-provider")
+    if action not in expected_actions:
+        return None, "ocean_install_receipt+fetch_action_unverified"
+    destination = fetch_detail.get("dest")
+    try:
+        destination_matches = (isinstance(destination, str) and Path(destination).is_absolute()
+                               and os.path.normcase(os.path.abspath(destination))
+                               == os.path.normcase(os.path.abspath(directory)))
+    except (OSError, ValueError, RuntimeError):
+        destination_matches = False
+    if not destination_matches:
+        return None, "ocean_install_receipt+fetch_destination_unverified"
     if (component.get("status") != "resolved" or not expected
             or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", expected)
             or not catalog_pin or catalog_pin.casefold() != expected.casefold()):
@@ -665,10 +683,10 @@ def _apply_ocean_install_receipt(config, items, sources):
         ref = _text(component.get("ref"), 300)
         if ref and ref.startswith("module:"):
             components_by_ref.setdefault(ref, []).append(component)
-    fetched_by_ref = {
-        entry.get("ref"): _dict(entry) for entry in _list(transaction.get("fetch"))
-        if isinstance(entry, dict) and isinstance(entry.get("ref"), str)
-    }
+    fetched_by_ref: dict[str, list[dict]] = {}
+    for entry in _list(transaction.get("fetch")):
+        if isinstance(entry, dict) and isinstance(entry.get("ref"), str):
+            fetched_by_ref.setdefault(entry["ref"], []).append(_dict(entry))
     for item in items:
         if item.get("type") != "module":
             continue
@@ -678,12 +696,17 @@ def _apply_ocean_install_receipt(config, items, sources):
         if len(candidates) != 1:
             continue
         component = candidates[0]
+        fetch_candidates = fetched_by_ref.get(ref, [])
+        if len(fetch_candidates) != 1:
+            continue
         detail = _dict(component.get("detail"))
         provider_binding = _dict(detail.get("binding"))
-        if (detail.get("catalog_id") != module_id or provider_binding.get("placement_id") != module_id):
+        placement_id = provider_binding.get("placement_id")
+        if (detail.get("catalog_id") != module_id
+                or placement_id not in (None, module_id)):
             continue
         installed, evidence = _ocean_module_installation(
-            workspace, module_id, component, fetched_by_ref.get(ref, {}), _text(item["pin"].get("commit"), 80),
+            workspace, module_id, component, fetch_candidates[0], _text(item["pin"].get("commit"), 80),
         )
         item["measured"].update(installed=installed, observed_at=sources[-1].get("generated_at"),
                                  host=measured_host, evidence=evidence)

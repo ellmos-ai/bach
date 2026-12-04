@@ -103,12 +103,12 @@ def build_sources(root: Path) -> cp.CatalogConfig:
 
 
 def _write_ocean_install_workspace(root: Path, config: cp.CatalogConfig, *, host="TEST-HOST",
-                                   receipt_pin=None, module_head=True):
+                                   receipt_pin=None, module_head=True, module_id="alpha-core", bound=True):
     workspace = root / "ocean-workspace"
     workspace.mkdir()
     commit = None
     if module_head:
-        module = workspace / "modules" / "alpha-core"
+        module = workspace / "modules" / module_id
         module.mkdir(parents=True)
         subprocess.run(["git", "init", "-q"], cwd=module, check=True)
         (module / "README.md").write_text("pinned module\n", encoding="utf-8")
@@ -120,9 +120,15 @@ def _write_ocean_install_workspace(root: Path, config: cp.CatalogConfig, *, host
     receipt_pin = receipt_pin or commit or "b" * 40
     catalog_path = config.ai_root / ".MODULES" / "modules.catalog.json"
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-    next(module for module in catalog["modules"] if module["id"] == "alpha-core")["commit_sha"] = receipt_pin
+    catalog_modules = catalog["modules"]
+    catalog_module = next(module for module in catalog["modules"] if module["id"] == "alpha-core")
+    catalog_module.update(id=module_id, display_name=module_id, commit_sha=receipt_pin)
+    catalog["modules"] = [catalog_module, *(module for module in catalog_modules if module is not catalog_module)]
     _write(catalog_path, catalog)
-    ref = "module:alpha-core"
+    ref = f"module:{module_id}"
+    component_detail = {"catalog_id": module_id}
+    if bound:
+        component_detail["binding"] = {"placement_id": module_id, "commit": receipt_pin}
     receipt = {
         "schema": "ellmos.open-ocean-install-state.v1",
         "recorded_at": "2026-12-04T00:00:00Z",
@@ -135,9 +141,9 @@ def _write_ocean_install_workspace(root: Path, config: cp.CatalogConfig, *, host
         },
         "plan": {"transaction": {
             "components": [{"ref": ref, "kind": "module", "status": "resolved",
-                            "detail": {"catalog_id": "alpha-core",
-                                       "binding": {"placement_id": "alpha-core", "commit": receipt_pin}}}],
-            "fetch": [{"ref": ref, "action": "fetched", "detail": {"sha": receipt_pin}}],
+                            "detail": component_detail}],
+            "fetch": [{"ref": ref, "action": "fetched",
+                       "detail": {"sha": receipt_pin, "dest": str(workspace / "modules" / module_id)}}],
         }},
     }
     _write(workspace / "ocean.install.json", receipt)
@@ -190,6 +196,56 @@ def test_ocean_receipt_enriches_only_matching_existing_catalog_module(tmp_path, 
     assert "ocean_install_state" in alpha["source_ids"]
     assert source(result, "ocean_install_state")["availability"] == "available"
     assert result["count"] == 11 and str(tmp_path) not in json.dumps(result)
+
+
+def test_ocean_unbound_git_fetch_requires_exact_action_and_destination(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, commit = _write_ocean_install_workspace(tmp_path, config, bound=False)
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+    receipt_path = workspace / "ocean.install.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+
+    matching = by_id(cp.observe(config=config), "alpha-core")
+    assert matching["measured"]["installed"] is True
+    assert matching["measured"]["evidence"] == "ocean_install_receipt+host_generation+pinned_commit"
+
+    fetch_rows = receipt["plan"]["transaction"]["fetch"]
+    fetch_rows.append(dict(fetch_rows[0]))
+    _write(receipt_path, receipt)
+    duplicate_fetch = by_id(cp.observe(config=config), "alpha-core")
+    assert duplicate_fetch["measured"]["installed"] is None
+    fetch_rows.pop()
+
+    receipt["plan"]["transaction"]["fetch"][0]["action"] = "skipped-present-in-workspace"
+    _write(receipt_path, receipt)
+    unknown_action = by_id(cp.observe(config=config), "alpha-core")
+    assert unknown_action["measured"]["installed"] is None
+    assert unknown_action["measured"]["evidence"] == "ocean_install_receipt+fetch_action_unverified"
+
+    receipt["plan"]["transaction"]["fetch"][0]["action"] = "fetched"
+    receipt["plan"]["transaction"]["fetch"][0]["detail"]["dest"] = str(tmp_path / "other")
+    _write(receipt_path, receipt)
+    unknown_destination = by_id(cp.observe(config=config), "alpha-core")
+    assert unknown_destination["measured"]["installed"] is None
+    assert unknown_destination["measured"]["evidence"] == "ocean_install_receipt+fetch_destination_unverified"
+    assert commit == receipt["plan"]["transaction"]["fetch"][0]["detail"]["sha"]
+
+
+def test_ocean_gui_stays_unknown_without_archive_verification(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, _commit = _write_ocean_install_workspace(
+        tmp_path, config, module_id="ellmos-system-gui",
+    )
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+    gui = by_id(cp.observe(config=config), "ellmos-system-gui")
+    assert gui["measured"]["installed"] is None
+    assert gui["measured"]["evidence"] == "ocean_install_receipt+gui_release_unverified"
 
 
 def test_ocean_receipt_missing_module_is_false_but_pin_mismatch_is_unknown(tmp_path, monkeypatch):
