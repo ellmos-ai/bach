@@ -109,6 +109,34 @@ def test_failed_answer_preserves_allowlisted_error_across_store_and_restore():
     assert "backend_error" not in ChatRuntime._messages_for_backend(restored)[0]
 
 
+def test_empty_provider_failure_is_projected_separately_and_without_private_fields(tmp_path):
+    raw = {"provider": "ollama", "kind": "empty_completed_reply", "done_reason": "length",
+           "eval_count": 0, "prompt_eval_count": 14, "thinking_present": True, "thinking_chars": 12,
+           "chunk_count": 3, "num_ctx": 4096, "think_flag": True, "provider_body": "PRIVATE_BODY"}
+    error = RuntimeError("Private wrapper text")
+    error.provider_failure = raw
+    answer = FailedAnswer.from_exception(error)
+    assert str(answer) == f"{FailedAnswer.PREFIX}RuntimeError: Ollama lieferte eine leere Antwort"
+    assert answer.backend_error is None and answer.reason_code is None and answer.transient_failure is None
+    assert answer.provider_failure == {key: value for key, value in raw.items() if key != "provider_body"}
+
+    observation = {**raw, "observed_at": "2026-12-04T11:22:33+00:00",
+                   "num_ctx": True, "chunk_count": 1_000_001}
+    projected = _project_worker({"id": "worker-profile", "provider_failure": observation})
+    assert projected["provider_failure"]["observed_at"] == observation["observed_at"]
+    assert projected["provider_failure"]["chunk_count"] is None
+    assert projected["provider_failure"]["num_ctx"] is None
+    assert "PRIVATE_BODY" not in json.dumps(projected)
+    assert "provider_failure" not in _project_worker({"id": "worker-profile", "provider_failure": raw})
+
+    path = str(tmp_path / "slots.json")
+    slots.initialize_slots_config(path)
+    slots.update_slot("buddha_always_on", {"provider_failure": observation, "status": "error"}, path)
+    snapshot = slots.core_system_agents_snapshot(path)
+    core = next(slot for slot in snapshot["agents"] if slot["id"] == "buddha_always_on")
+    assert core["provider_failure"] == projected["provider_failure"]
+
+
 @pytest.mark.parametrize("core", [True, False])
 def test_assignment_cleanup_preserves_error_and_records_end(tmp_path, core):
     heart = importlib.import_module("hub._services.agents_heart")
@@ -1628,8 +1656,9 @@ def test_worker_return_note_uses_fixed_codes_only():
     assert control._worker_return_note(None, None) == "model_failure:unclassified"
 
 
-def test_task_local_failure_returns_task_with_reason_and_worker_continues(tmp_path, monkeypatch):
-    """A full completion reserve is logged, the task goes back, the next task follows."""
+@pytest.mark.parametrize("failure", ["completion_reserve", "empty_ollama", "empty_ollama_then_success"])
+def test_task_local_failure_returns_task_with_reason_and_worker_continues(tmp_path, monkeypatch, failure):
+    """A task failure is reported and released, with continuation governed by the same counter."""
     from hub._services import task_lease_client as client_module
     from hub._services.task_lease_client import TaskLeaseClient
     from hub._services.chat.chat_runtime import ChatSession
@@ -1663,14 +1692,34 @@ def test_task_local_failure_returns_task_with_reason_and_worker_continues(tmp_pa
     monkeypatch.setattr(runtime, "get_session", lambda _: session)
     monkeypatch.setattr(control, "_snapshot_chat_backend", lambda *a, **kw: (backend, model))
     taken = []
+    cleared_after_success = []
+    diagnostic = {"provider": "ollama", "kind": "empty_completed_reply", "done_reason": "length",
+                  "eval_count": 64, "thinking_present": True, "num_ctx": 4096}
 
     async def process(*a, **kw):
         binding = session.worker_task_binding
         assert binding is not None and not binding.closed
         taken.append(binding.task_id)
-        return FailedAnswer(f"{FailedAnswer.PREFIX}RuntimeError: Kontextfenster in der Abschlussreserve erschöpft",
-                            reason_code="completion_reserve_context_exhausted")
+        if failure == "completion_reserve":
+            return FailedAnswer(f"{FailedAnswer.PREFIX}RuntimeError: Kontextfenster in der Abschlussreserve erschöpft",
+                                reason_code="completion_reserve_context_exhausted")
+        if failure == "empty_ollama_then_success" and len(taken) == 2:
+            return "Eine verwertbare Testantwort"
+        return FailedAnswer(f"{FailedAnswer.PREFIX}RuntimeError: Ollama lieferte eine leere Antwort",
+                            provider_failure=diagnostic)
+
+    record = control._record_worker_activity
+
+    def observe_activity(worker_control, activity, status="ok", details=None):
+        recorded = record(worker_control, activity, status, details)
+        if failure == "empty_ollama_then_success" and status == "ok":
+            restored = slots.get_worker_slot(ident, path)
+            cleared_after_success.append(restored.get("provider_failure") is None)
+            return False
+        return recorded
+
     monkeypatch.setattr(runtime, "process", process)
+    monkeypatch.setattr(control, "_record_worker_activity", observe_activity)
     wip_calls = []
     def secure_wip(control_arg, session_arg, reason):
         wip_calls.append((control_arg.task_binding.task_id, reason))
@@ -1684,19 +1733,37 @@ def test_task_local_failure_returns_task_with_reason_and_worker_continues(tmp_pa
         thread = execution.thread
         thread.join(8)
         assert not thread.is_alive()
-        # Two failures let the worker continue; the third in a row stops it.
-        assert sorted(taken) == [42, 43, 44] and len(taken) == 3
-        assert wip_calls == [(task_id, "completion_reserve_context_exhausted") for task_id in taken]
-        for task_id in taken:
+        recovered = failure == "empty_ollama_then_success"
+        failed_tasks = taken[:1] if recovered else taken
+        assert len(taken) == (2 if recovered else 3) and len(taken) == len(set(taken))
+        expected_reason = ("model_failure:completion_reserve_context_exhausted" if failure == "completion_reserve"
+                           else "model_failure:unclassified")
+        expected_wip = ([(task_id, "completion_reserve_context_exhausted") for task_id in taken]
+                        if failure == "completion_reserve" else [])
+        assert wip_calls == expected_wip
+        for task_id in failed_tasks:
             task = dict(conn.execute("SELECT status, claim_salt_ref FROM tasks WHERE id=?", (task_id,)).fetchone())
             assert task["status"] == "pending" and task["claim_salt_ref"] is None
             notes = [json.loads(row["new_value"])["note"] for row in conn.execute(
                 "SELECT new_value FROM task_history WHERE task_id=? AND action='lease_release'", (task_id,))]
-            assert notes == ["model_failure:completion_reserve_context_exhausted"]
-        activities = [e.get("activity") or "" for e in slots.get_activity_history(path=path)]
-        assert sum("Abschlussreserve" in a for a in activities) == 3
-        assert sum("Worker arbeitet weiter" in a for a in activities) == 2
-        assert "3 Tasks in Folge fehlgeschlagen" in (slots.get_slot(ident, path).get("current_activity") or "")
+            assert notes == [expected_reason]
+        history = slots.get_activity_history(path=path)
+        current = slots.get_worker_slot(ident, path)
+        if recovered:
+            assert cleared_after_success == [True] and current.get("provider_failure") is None
+        else:
+            assert "3 Tasks in Folge fehlgeschlagen" in current["current_activity"]
+        events = [entry["details"]["provider_failure"] for entry in history
+                  if entry.get("source") == ident and "provider_failure" in entry.get("details", {})]
+        if failure == "completion_reserve":
+            assert events == []
+            assert sum("Abschlussreserve" in entry.get("activity", "") for entry in history) == 3
+        else:
+            assert len(events) == len(failed_tasks)
+            assert all(event["kind"] == "empty_completed_reply" and event["eval_count"] == 64 for event in events)
+            assert all(datetime.fromisoformat(event["observed_at"]).tzinfo == timezone.utc for event in events)
+            if not recovered:
+                assert current["provider_failure"] == events[0]
     finally:
         if thread is not None and thread.is_alive():
             control._WORKER_EXECUTIONS[ident].stop_event.set()

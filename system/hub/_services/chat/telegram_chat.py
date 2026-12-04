@@ -6595,6 +6595,7 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                     "auto_paused": False,
                     "current_activity": "Starte Routine...",
                     "backend_error": None,
+                "provider_failure": None,
                     "resolved_model": "",
             }) is None:
                 return
@@ -6662,6 +6663,7 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
             run_count = 0
             task_failures = 0
             host_capacity_waits = 0
+            provider_failure = None
             buddha_warmup_complete = False
             initial_recovery = control.persistent_core_recovery_state
             backend_retries = (
@@ -7136,8 +7138,14 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                 # restored as plain text after persistence. Neither
                 # form may complete a once-worker or be logged as ok.
                 if FailedAnswer.looks_like(ans):
-                    from hub._services.llm.backend_errors import normalize_backend_error
+                    from hub._services.llm.backend_errors import (
+                        normalize_backend_error,
+                        normalize_provider_failure,
+                    )
                     detail = normalize_backend_error(getattr(ans, "backend_error", None))
+                    provider_failure = normalize_provider_failure(getattr(ans, "provider_failure", None))
+                    if provider_failure is not None:
+                        provider_failure["observed_at"] = datetime.now(timezone.utc).isoformat()
                     failure_reason = getattr(ans, "reason_code", None)
                     if (
                         isinstance(target_backend, OpenRouterBackend)
@@ -7187,11 +7195,14 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                         "status": "error",
                         "current_activity": error_activity,
                         "backend_error": detail,
+                        "provider_failure": provider_failure,
                     })
                     activity_details = {"backend_error": detail} if detail else {}
                     activity_details.update(_worker_error_activity_details(
                         control.task_binding, failure_reason,
                     ))
+                    if provider_failure is not None:
+                        activity_details["provider_failure"] = provider_failure
                     if failure_reason in {
                             "local_reserve_invalid_policy", "local_reserve_unknown_model",
                             "local_reserve_unsupported_provider", "local_reserve_missing_model_budget",
@@ -7202,7 +7213,7 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                         activity_details["reason_code"] = failure_reason
                     _record_worker_activity(
                         control,
-                        error_activity if detail or failure_reason else f"Block {run_count}: {ans_str[:55]}",
+                        error_activity if detail or failure_reason or provider_failure else f"Block {run_count}: {ans_str[:55]}",
                         "error",
                         activity_details or None,
                     )
@@ -7477,6 +7488,9 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                     return
                 task_failures = 0
                 host_capacity_waits = 0
+                if provider_failure is not None:
+                    _update_worker_slot(control, {"provider_failure": None})
+                    provider_failure = None
                 _note_worker_model_success()
                 resolved = getattr(worker_session, "resolved_model", None)
                 if isinstance(resolved, str) and resolved.strip():

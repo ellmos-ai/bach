@@ -114,6 +114,7 @@ async def list_core_system_agents():
 @router.get("/timeline")
 async def system_agent_timeline():
     """Real session/task events from the authenticated live Control service."""
+    from hub._services.llm.backend_errors import project_provider_failure
     from .worker_status_adapter import _request_control_api, WorkerStatusUnavailable
     try:
         upstream = await asyncio.to_thread(_request_control_api, "GET", "activity",
@@ -133,6 +134,11 @@ async def system_agent_timeline():
             reason = item.get("reason")
             if event.get("status") == "error" and isinstance(reason, str) and reason in _TIMELINE_PUBLIC_ERROR_CODES:
                 event["reason"] = reason
+            details = item.get("details")
+            if isinstance(details, dict):
+                provider_failure = project_provider_failure(details.get("provider_failure"))
+                if provider_failure is not None:
+                    event["provider_failure"] = provider_failure
             events.append(event)
         return {"schema": "bach.agent-timeline.v1", "source": "control_activity", "events": events}
     except (WorkerStatusUnavailable, WorkerActionRejected, ValueError):

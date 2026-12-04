@@ -657,10 +657,14 @@ class FailedAnswer(str):
     STATUS_SUCCESS = "success"
     STATUS_FAILED = "failed"
 
-    def __new__(cls, value, *, backend_error=None, reason_code=None, transient_failure=None):
-        from hub._services.llm.backend_errors import normalize_backend_error
+    def __new__(cls, value, *, backend_error=None, reason_code=None, transient_failure=None, provider_failure=None):
+        from hub._services.llm.backend_errors import (
+            normalize_backend_error,
+            normalize_provider_failure,
+        )
         answer = super().__new__(cls, value)
         answer.backend_error = normalize_backend_error(backend_error)
+        answer.provider_failure = normalize_provider_failure(provider_failure)
         answer.reason_code = (
             reason_code if isinstance(reason_code, str) and reason_code in _SAFE_FAILURE_REASON_CODES else None
         )
@@ -719,6 +723,7 @@ class FailedAnswer(str):
         from hub._services.llm.backend_errors import (
             BackendRequestFailure,
             normalize_backend_error,
+            normalize_provider_failure,
         )
         if isinstance(exc, BackendRequestFailure):
             detail = normalize_backend_error(getattr(exc, "backend_error", None))
@@ -751,11 +756,17 @@ class FailedAnswer(str):
             rc = getattr(cause, "reason_code", None)
         if not isinstance(rc, str):
             rc = None
+        provider_failure = normalize_provider_failure(getattr(exc, "provider_failure", None))
+        if provider_failure is None:
+            provider_failure = normalize_provider_failure(getattr(cause, "provider_failure", None))
+        message = (f"{cls.PREFIX}RuntimeError: Ollama lieferte eine leere Antwort" if provider_failure
+                   else f"{cls.PREFIX}{type(exc).__name__}: {exc}".rstrip(": "))
         if be is not None or rc is not None:
             return cls(
-                f"{cls.PREFIX}{type(exc).__name__}: {exc}".rstrip(": "),
+                message,
                 backend_error=be,
                 reason_code=rc,
+                provider_failure=provider_failure,
             )
         try:
             import httpx
@@ -773,8 +784,9 @@ class FailedAnswer(str):
                 _httpx_transient(cause) if isinstance(cause, BaseException) else None
             )
         return cls(
-            f"{cls.PREFIX}{type(exc).__name__}: {exc}".rstrip(": "),
+            message,
             transient_failure=transient_failure,
+            provider_failure=provider_failure,
         )
 
 
@@ -3949,6 +3961,7 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                     backend_error=result.get("backend_error"),
                     reason_code=result.get("reason_code"),
                     transient_failure=result.get("transient_failure"),
+                    provider_failure=result.get("provider_failure"),
                 )
 
             resolved_model = result.get("model") if isinstance(result, dict) else None

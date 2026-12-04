@@ -915,6 +915,12 @@ def get_slot(slot_id: str, path: str | None = None) -> dict[str, Any]:
 
 def _project_dynamic_worker_slot(worker: dict[str, Any]) -> dict[str, Any]:
     projected = dict(worker)
+    if "provider_failure" in projected:
+        from hub._services.llm.backend_errors import project_provider_failure
+
+        failure = project_provider_failure(projected.pop("provider_failure"))
+        if failure is not None:
+            projected["provider_failure"] = failure
     if projected.get("allowed_tools") is None and projected.get("rights") is not None:
         projected["allowed_tools"] = background_worker_default_tools(
             projected.get("mode"), projected.get("rights")
@@ -1216,8 +1222,12 @@ def _core_snapshot_from_bytes(raw: bytes) -> dict[str, Any]:
         if type(memory_hook_opt_in) is not bool:
             raise ValueError("memory_hook_opt_in muss wahr oder falsch sein")
         pause_info = get_slot_pause_info(slot)
-        from hub._services.llm.backend_errors import normalize_backend_error
+        from hub._services.llm.backend_errors import (
+            normalize_backend_error,
+            project_provider_failure,
+        )
         error = normalize_backend_error(slot.get("backend_error"))
+        provider_failure = project_provider_failure(slot.get("provider_failure"))
         public_slots.append({
             "id": slot_id,
             "system": True,
@@ -1261,6 +1271,7 @@ def _core_snapshot_from_bytes(raw: bytes) -> dict[str, Any]:
             "status": slot.get("status", defaults.get("status", "idle")),
             "current_activity": slot.get("current_activity", ""),
             **({"backend_error": error} if error is not None else {}),
+            **({"provider_failure": provider_failure} if provider_failure is not None else {}),
             "pause_info": {**pause_info, "auto_paused": slot.get("auto_paused") is True},
             "living": None,
             "running": None,

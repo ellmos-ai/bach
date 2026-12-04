@@ -166,10 +166,16 @@ def _project_worker(raw: Any) -> dict[str, Any]:
         raise WorkerStatusUnavailable("Workerantwort enthält eine ungültige ID")
 
     item: dict[str, Any] = {"id": worker_id}
-    from hub._services.llm.backend_errors import normalize_backend_error
+    from hub._services.llm.backend_errors import (
+        normalize_backend_error,
+        project_provider_failure,
+    )
     error = normalize_backend_error(raw.get("backend_error"))
     if error is not None:
         item["backend_error"] = error
+    provider_failure = project_provider_failure(raw.get("provider_failure"))
+    if provider_failure is not None:
+        item["provider_failure"] = provider_failure
     from hub._services.chat.worker_queue_status import project_queue_status
     queue_status = project_queue_status(raw.get("queue_status"))
     if queue_status is not None:
