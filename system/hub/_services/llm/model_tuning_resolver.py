@@ -312,6 +312,116 @@ def resolve_effective_num_ctx(
     }
 
 
+def _settings_object(path: Path) -> tuple[dict, bytes | None]:
+    try:
+        original = path.read_bytes()
+    except FileNotFoundError:
+        return {}, None
+    data = json.loads(original)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid Ollama settings")
+    return data, original
+
+
+def _settings_bytes(data: dict) -> bytes:
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _save_model_context(
+    model: str,
+    validated_ctx: int | None,
+    validated_rec: int | None,
+    cfg_path: Path,
+    reserve_path: Path | None,
+    *,
+    reset: bool = False,
+) -> tuple[bool, dict | None]:
+    from hub._services.chat.local_resource_reserve import reserve_settings_lock, write_atomic
+
+    guard = reserve_settings_lock(reserve_path) if reserve_path is not None else contextlib.nullcontext()
+    with guard:
+        cfg, _ = _settings_object(cfg_path)
+        cfg_changed = _update_context_entry(cfg, model, validated_ctx, validated_rec, reset)
+
+        updated_policy = None
+        prior_reserve = None
+        if reserve_path is not None:
+            policy, prior_reserve = _settings_object(reserve_path)
+            if prior_reserve is not None:
+                updated_policy = policy
+
+        reserve_changed = False
+        if updated_policy is not None and (reset or validated_ctx is not None):
+            models = updated_policy.get("models")
+            budget = models.get(model) if isinstance(models, dict) else None
+            if isinstance(budget, dict):
+                next_ctx = resolve_effective_num_ctx(model)["num_ctx_safe"] if reset else validated_ctx
+                if budget.get("num_ctx") != next_ctx:
+                    budget["num_ctx"] = next_ctx
+                    write_atomic(reserve_path, _settings_bytes(updated_policy))
+                    reserve_changed = True
+
+        if cfg_changed:
+            try:
+                cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(cfg_path, _settings_bytes(cfg))
+            except OSError:
+                if reserve_changed:
+                    write_atomic(reserve_path, prior_reserve)
+                raise
+        return reserve_changed, updated_policy
+
+
+def _update_context_entry(cfg: dict, model: str, ctx: int | None, recommended: int | None, reset: bool) -> bool:
+    if reset:
+        models = cfg.get("models")
+        entry = models.get(model) if isinstance(models, dict) else None
+        if not isinstance(entry, dict) or "num_ctx" not in entry:
+            return False
+        del entry["num_ctx"]
+        if not entry:
+            del models[model]
+        return True
+
+    if ctx is None and recommended is None:
+        return False
+    models = cfg.setdefault("models", {})
+    if not isinstance(models, dict):
+        raise ValueError("Invalid Ollama model settings")
+    entry = models.setdefault(model, {})
+    if not isinstance(entry, dict):
+        raise ValueError("Invalid Ollama model settings")
+    if ctx is not None:
+        entry["num_ctx"] = ctx
+    if recommended is not None:
+        entry["num_ctx_recommended"] = recommended
+    return True
+
+
+def update_model_num_ctx_settings(
+    model: str,
+    num_ctx: int | None,
+    *,
+    ollama_config_path: Path,
+    reset_to_default: bool = False,
+    num_ctx_recommended: int | None = None,
+) -> dict[str, Any]:
+    """Normal GUI and CLI writer for the host's context and reserve settings."""
+    from hub._services.chat.local_resource_reserve import policy_path
+
+    ctx = validate_num_ctx(num_ctx) if num_ctx is not None else None
+    recommended = validate_num_ctx(num_ctx_recommended) if num_ctx_recommended is not None else None
+    synced, policy = _save_model_context(
+        model, ctx, recommended, ollama_config_path, policy_path(), reset=reset_to_default,
+    )
+    return {
+        "reserve_policy_synced": synced,
+        "resolved": resolve_effective_num_ctx(
+            model, ollama_config_path=ollama_config_path, reserve_policy=policy,
+        ),
+    }
+
+
 def apply_model_num_ctx_change(
     model: str,
     num_ctx: int,
@@ -322,43 +432,12 @@ def apply_model_num_ctx_change(
     backend: Any | None = None,
     unload_running_model: bool = False,
 ) -> dict[str, Any]:
-    """Synchronize a model's `num_ctx` across `ollama_config.json`, optional reserve policy, and Ollama runner."""
+    """Synchronize a model's context and optionally refresh the Ollama runner."""
     validated_ctx = validate_num_ctx(num_ctx)
     validated_rec = validate_num_ctx(num_ctx_recommended) if num_ctx_recommended is not None else None
-
-    # 1. Update ollama_config.json
-    cfg: dict[str, Any] = {}
-    if ollama_config_path.is_file():
-        try:
-            loaded = json.loads(ollama_config_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                cfg = loaded
-        except (OSError, ValueError):
-            cfg = {}
-    models = cfg.setdefault("models", {})
-    entry = models.setdefault(model, {})
-    entry["num_ctx"] = validated_ctx
-    if validated_rec is not None:
-        entry["num_ctx_recommended"] = validated_rec
-    ollama_config_path.parent.mkdir(parents=True, exist_ok=True)
-    ollama_config_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-    # 2. Keep existing resource-reserve.json in lockstep (prevents model_budget_conflict)
-    reserve_synced = False
-    if reserve_policy_path is not None and reserve_policy_path.is_file():
-        try:
-            raw_reserve = json.loads(reserve_policy_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            raw_reserve = None
-        if isinstance(raw_reserve, dict) and isinstance(raw_reserve.get("models"), dict):
-            r_entry = raw_reserve["models"].get(model)
-            if isinstance(r_entry, dict) and r_entry.get("num_ctx") != validated_ctx:
-                r_entry["num_ctx"] = validated_ctx
-                reserve_policy_path.write_text(
-                    json.dumps(raw_reserve, indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
-                )
-                reserve_synced = True
+    reserve_synced, _ = _save_model_context(
+        model, validated_ctx, validated_rec, ollama_config_path, reserve_policy_path,
+    )
 
     # 3. Optional Ollama MLX runner unload so --ctx-size takes effect on next load
     unloaded = False
