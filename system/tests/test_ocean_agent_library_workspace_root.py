@@ -1,6 +1,7 @@
 """Managed Ocean module-role discovery uses the installed workspace root."""
 
 import sys
+from types import ModuleType
 
 import pytest
 
@@ -54,14 +55,24 @@ def test_isolated_runtime_loads_pinned_ocean_code_and_workspace_roles(monkeypatc
     code_root = tmp_path / "resources" / "ocean"
     tools = code_root / "tools"
     tools.mkdir(parents=True)
-    (tools / "__init__.py").write_text("", encoding="utf-8")
+    (tools / "install_binding.py").write_text("BINDING = 'pinned-install-binding'\n", encoding="utf-8")
+    (tools / "catalog_projection.py").write_text(
+        "from tools.install_binding import BINDING\n"
+        "def _is_link(): return BINDING\n",
+        encoding="utf-8",
+    )
     (tools / "persona_routing.py").write_text("PIN = 'verified-package-source'\n", encoding="utf-8")
     (tools / "agent_library.py").write_text(
         "from tools.persona_routing import PIN\n"
+        "from tools.catalog_projection import _is_link\n"
         "def build_full_agent_library_catalog(*, repos_root=None):\n"
-        "    return {'code_pin': PIN, 'repos_root': str(repos_root)}\n",
+        "    return {'code_pin': PIN, 'projection_pin': _is_link(), 'repos_root': str(repos_root)}\n",
         encoding="utf-8",
     )
+    bach_tools = tmp_path / "bach" / "tools"
+    bach_tools.mkdir(parents=True)
+    shadow = ModuleType("tools")
+    shadow.__path__ = [str(bach_tools)]
     workspace = tmp_path / "workspace"
     expected_modules = workspace / "modules"
     expected_modules.mkdir(parents=True)
@@ -70,15 +81,18 @@ def test_isolated_runtime_loads_pinned_ocean_code_and_workspace_roles(monkeypatc
     monkeypatch.setattr(ocean_stack_bridge, "_MODULE_CACHE", {})
 
     previous_path = list(sys.path)
-    module_names = ("tools", "tools.persona_routing", "tools.agent_library",
+    module_names = ("tools", "tools.persona_routing", "tools.install_binding",
+                    "tools.catalog_projection", "tools.agent_library",
                     "ocean_persona_routing", "ocean_agent_library")
     missing = object()
     previous_modules = {name: sys.modules.get(name, missing) for name in module_names}
     for name in module_names:
         sys.modules.pop(name, None)
+    sys.modules["tools"] = shadow
     try:
         catalog = ocean_stack_bridge.discover_ocean_agent_library_templates()
         assert catalog == {"code_pin": "verified-package-source",
+                           "projection_pin": "pinned-install-binding",
                            "repos_root": str(expected_modules)}
         assert ocean_stack_bridge._candidate_repo_roots() == [expected_modules]
     finally:

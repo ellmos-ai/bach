@@ -375,6 +375,22 @@ def load_learning_loop_module() -> Any:
 
 def load_agent_library_module() -> Any:
     load_persona_routing_module()
+    if _managed_ocean_code_root() is not None:
+        # The packaged BACH runtime already owns the top-level `tools`
+        # package. Register Ocean's two dependencies under their canonical
+        # names before importing agent_library, whose imports use those names.
+        _load_module_from_repo(
+            "ocean_install_binding",
+            "tools.install_binding",
+            "open-ocean",
+            "tools/install_binding.py",
+        )
+        _load_module_from_repo(
+            "ocean_catalog_projection",
+            "tools.catalog_projection",
+            "open-ocean",
+            "tools/catalog_projection.py",
+        )
     return _load_module_from_repo(
         "ocean_agent_library",
         "tools.agent_library",
