@@ -2,6 +2,8 @@
 
 import asyncio
 
+import pytest
+
 from core.app import App
 from core.db import Database
 from gui.api import core_system_agents, task_assignment, unified_api
@@ -27,6 +29,51 @@ def test_fresh_app_bootstrap_exposes_blueprints_to_read_only_route(tmp_path, mon
     assert result["schema"] == "bach.task-assignees.v1"
     assert any(item["type"] == "blueprint" for item in result["targets"])
     assert db_path.exists()
+
+
+def test_baselined_first_start_seed_failure_recovers_on_next_app_start(tmp_path, monkeypatch):
+    system_root = tmp_path / "synthetic-system"
+    schema_dir = system_root / "data" / "schema"
+    migrations_dir = schema_dir / "migrations"
+    migrations_dir.mkdir(parents=True)
+    (schema_dir / "schema.sql").write_text(
+        "CREATE TABLE marker (id INTEGER PRIMARY KEY);\n", encoding="utf-8"
+    )
+    migration_source = (
+        unified_api._SYSTEM_ROOT / "data" / "schema" / "migrations"
+        / "056_agent_blueprint_first_install.py"
+    )
+    (migrations_dir / migration_source.name).write_text(
+        migration_source.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+
+    db_path = tmp_path / "failed-first-start.db"
+    monkeypatch.setattr(bach_paths, "BACH_DB", db_path)
+    monkeypatch.setattr(unified_api, "BACH_DB", db_path)
+    from hub._services import blueprint_service
+
+    seed = blueprint_service.seed_default_blueprints
+
+    def fail_seed(conn):
+        raise RuntimeError("synthetic seed failure")
+
+    monkeypatch.setattr(blueprint_service, "seed_default_blueprints", fail_seed)
+    with pytest.raises(RuntimeError, match="synthetic seed failure"):
+        App(system_root).db
+
+    # The first launch baseline-booked migration 056 before the seed failed.
+    db = Database(db_path, schema_dir)
+    assert db.execute_scalar(
+        "SELECT COUNT(*) FROM _migrations WHERE filename = ?",
+        (migration_source.name,),
+    ) == 1
+    assert not db.table_exists("agent_blueprints")
+
+    monkeypatch.setattr(blueprint_service, "seed_default_blueprints", seed)
+    repaired = App(system_root).db
+    assert repaired.table_exists("agent_blueprints")
+    result = asyncio.run(unified_api.list_agent_blueprints())
+    assert any(item["name"] == "buddha" for item in result["templates"])
 
 
 def test_upgrade_migration_preserves_existing_user_blueprints(tmp_path):

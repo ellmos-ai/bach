@@ -68,6 +68,23 @@ class App:
         if str(base_path) not in sys.path:
             sys.path.insert(0, str(base_path))
 
+    def _ensure_agent_blueprint_bootstrap(self) -> None:
+        """Retry default blueprint setup when a prior startup stopped midway."""
+        from hub._services.blueprint_service import seed_default_blueprints
+
+        with self._db.connect() as conn:
+            existing = conn.execute(
+                "SELECT type FROM sqlite_master WHERE name = 'agent_blueprints'"
+            ).fetchone()
+            if existing is not None and existing[0] != "table":
+                raise RuntimeError("agent_blueprints has an unknown legacy layout")
+            if existing is None or conn.execute(
+                "SELECT 1 FROM agent_blueprints LIMIT 1"
+            ).fetchone() is None:
+                # The seed owner is idempotent and only runs for a missing or
+                # empty table, so existing user blueprints remain untouched.
+                seed_default_blueprints(conn)
+
     @property
     def db(self) -> Database:
         """Lazy-Initialisierte Datenbank."""
@@ -94,10 +111,7 @@ class App:
                     # migrations without running them. Agent-blueprint reads
                     # are read-only, so provision their canonical schema and
                     # built-in targets as part of this fresh-DB bootstrap.
-                    from hub._services.blueprint_service import seed_default_blueprints
-
-                    with self._db.connect() as conn:
-                        seed_default_blueprints(conn)
+                    self._ensure_agent_blueprint_bootstrap()
                 else:
                     # Bestands-DB: NIE automatisch einen Alt-Rueckstand scharf
                     # schalten (Review PR #10 Befund 1; Produktiv-Vorfall
@@ -119,6 +133,11 @@ class App:
                         applied, error = self._db.run_migrations()
                         if error:
                             print(f"[WARNUNG] Migrationslauf unvollstaendig: {error}", file=sys.stderr)
+                        else:
+                            # A first-install seed may have failed after the
+                            # baseline already booked migration 056. Retry its
+                            # canonical setup on a clean normal startup.
+                            self._ensure_agent_blueprint_bootstrap()
         return self._db
 
     @property
