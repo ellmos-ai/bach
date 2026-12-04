@@ -6,6 +6,7 @@ import httpx
 
 
 def test_managed_control_start_skips_reconcile_and_monitor_and_guards_all_gets(monkeypatch):
+    monkeypatch.setenv("BACH_CONTROL_ONLY", "1")
     from hub._services.chat import slots_config, telegram_chat
 
     calls = []
@@ -78,6 +79,7 @@ def test_gui_lifespan_owns_control_listener_until_shutdown(monkeypatch):
     from hub._services.chat import slots_config, telegram_chat
     from hub._services.chat.control_auth import get_control_api_auth_header
 
+    monkeypatch.setenv("BACH_CONTROL_ONLY", "1")
     monkeypatch.setattr(gui_server, "init_financial_tables", lambda: None)
     monkeypatch.setattr(slots_config, "initialize_system_slots", lambda: None)
     monkeypatch.setattr(telegram_chat, "reconcile_workers",
@@ -112,3 +114,21 @@ def test_gui_lifespan_owns_control_listener_until_shutdown(monkeypatch):
         assert control_runtime.internal_token() is None
     finally:
         control_runtime.configure_required(False)
+
+
+def test_control_profile_imports_without_optional_telegram_package(monkeypatch):
+    import importlib
+    import sys
+    from hub._services.chat import telegram_chat
+
+    monkeypatch.setenv("BACH_CONTROL_ONLY", "1")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "synthetic-token-must-be-ignored")
+    monkeypatch.setenv("TELEGRAM_OWNER_ID", "synthetic-owner-must-be-ignored")
+    monkeypatch.setitem(sys.modules, "telegram", None)
+    monkeypatch.setitem(sys.modules, "telegram.ext", None)
+    importlib.reload(telegram_chat)
+    assert telegram_chat.CONFIG["bot_token"] == ""
+    assert telegram_chat.CONFIG["owner_id"] == ""
+    monkeypatch.delenv("BACH_CONTROL_ONLY")
+    with pytest.raises(ImportError, match="python-telegram-bot nicht installiert"):
+        telegram_chat.main()
