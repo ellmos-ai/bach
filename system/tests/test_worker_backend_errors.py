@@ -14,7 +14,7 @@ import pytest
 from hub._services.chat import slots_config as slots
 from hub._services.chat.chat_runtime import ChatRuntime, FailedAnswer
 from hub._services.chat.session_store import SQLiteChatSessionStore
-from hub._services.llm.model_backend import OllamaBackend
+from hub._services.llm.model_backend import OllamaBackend, OllamaEmptyResponseError
 from gui.api.worker_status_adapter import _project_worker
 
 
@@ -114,7 +114,7 @@ def test_empty_provider_failure_is_projected_separately_and_without_private_fiel
            "eval_count": 0, "prompt_eval_count": 14, "thinking_present": True, "thinking_chars": 12,
            "chunk_count": 3, "num_ctx": 4096, "think_flag": True, "provider_body": "PRIVATE_BODY"}
     error = RuntimeError("Private wrapper text")
-    error.provider_failure = raw
+    error.__cause__ = OllamaEmptyResponseError(raw)
     answer = FailedAnswer.from_exception(error)
     assert str(answer) == f"{FailedAnswer.PREFIX}RuntimeError: Ollama lieferte eine leere Antwort"
     assert answer.backend_error is None and answer.reason_code is None and answer.transient_failure is None

@@ -220,28 +220,12 @@ class _StructuredRequestRejected(RuntimeError):
 class OllamaEmptyResponseError(RuntimeError):
     """A completed Ollama reply with no user-facing answer or tool call."""
 
-    _DONE_REASONS = frozenset({"stop", "length", "load", "unload"})
-
     def __init__(self, diagnostic: dict[str, Any]):
-        def bounded_count(value):
-            return value if type(value) is int and 0 <= value <= 1_000_000 else None
+        from hub._services.llm.backend_errors import normalize_provider_failure
 
-        done_reason = diagnostic.get("done_reason")
-        num_ctx = diagnostic.get("num_ctx")
-        think_flag = diagnostic.get("think_flag")
-        self.provider_failure = {
-            "provider": "ollama",
-            "kind": "empty_completed_reply",
-            "done_reason": (done_reason if type(done_reason) is str
-                            and done_reason in self._DONE_REASONS else "unknown"),
-            "eval_count": bounded_count(diagnostic.get("eval_count")),
-            "prompt_eval_count": bounded_count(diagnostic.get("prompt_eval_count")),
-            "thinking_present": diagnostic.get("thinking_present") is True,
-            "thinking_chars": bounded_count(diagnostic.get("thinking_chars")),
-            "chunk_count": bounded_count(diagnostic.get("chunk_count")),
-            "num_ctx": num_ctx if type(num_ctx) is int and 512 <= num_ctx <= 262_144 else None,
-            "think_flag": think_flag if type(think_flag) is bool else None,
-        }
+        self.provider_failure = normalize_provider_failure({
+            **diagnostic, "provider": "ollama", "kind": "empty_completed_reply",
+        })
         super().__init__("Ollama lieferte eine leere Antwort")
 
 

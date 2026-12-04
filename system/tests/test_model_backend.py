@@ -325,9 +325,9 @@ def test_ollama_completed_empty_reply_carries_typed_safe_diagnostic(monkeypatch,
     payload = {"message": {"content": ""}, "done_reason": "stop",
                "eval_count": 317, "prompt_eval_count": 82}
 
-    with caplog.at_level("WARNING", logger="hub._services.llm.model_backend"):
-        with pytest.raises(OllamaEmptyResponseError) as caught:
-            _run_chat(monkeypatch, payload)
+    with (caplog.at_level("WARNING", logger="hub._services.llm.model_backend"),
+          pytest.raises(OllamaEmptyResponseError) as caught):
+        _run_chat(monkeypatch, payload)
 
     assert str(caught.value) == "Ollama lieferte eine leere Antwort"
     assert caught.value.provider_failure == {
