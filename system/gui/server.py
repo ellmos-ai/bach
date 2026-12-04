@@ -18870,6 +18870,12 @@ def run_server(host: str = "127.0.0.1", port: int = 8000, *, with_control: bool 
         print(f"[BACH GUI] API-Docs: http://{host}:{port}/docs")
 
         control_runtime.configure_required(with_control)
+        if with_control:
+            # telegram_chat.load_config() uses this explicit profile to avoid
+            # reading Telegram tokens or connector files for Control-only use.
+            os.environ["BACH_CONTROL_ONLY"] = "1"
+        else:
+            os.environ.pop("BACH_CONTROL_ONLY", None)
         uvicorn.run(app, host=host, port=port)
 
     except ImportError:
