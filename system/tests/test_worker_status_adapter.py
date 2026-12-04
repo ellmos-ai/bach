@@ -499,16 +499,27 @@ def test_worker_start_passes_saved_task_prompt_only_to_control_api(monkeypatch):
     assert "Bearbeite den gespeicherten Auftrag" not in json.dumps(result)
 
 
-def test_worker_is_not_started_when_model_is_not_ready(monkeypatch):
+@pytest.mark.parametrize(("reason_code", "message"), [
+    (None, "Gewähltes Modell ist derzeit nicht bereit"),
+    ("private-provider-reason", "Gewähltes Modell ist derzeit nicht bereit"),
+    ({"malformed": True}, "Gewähltes Modell ist derzeit nicht bereit"),
+    ("local_reserve_waiting_memory_reserve", "Für den Worker ist derzeit zu wenig Arbeitsspeicher frei."),
+    ("local_reserve_missing_model_budget", "Für das Modell des Workers fehlt ein bestätigtes Ressourcenbudget."),
+])
+def test_worker_is_not_started_when_model_is_not_ready(monkeypatch, reason_code, message):
     calls = _install_fake_control(monkeypatch, {
         ("GET", "workers"): [FakeResponse({
             "ok": True, "workers": [{"id": "worker-cloud1", "status": "idle"}],
         })],
-        ("GET", "readiness"): FakeResponse({"available": False, "status": "Key fehlt"}),
+        ("GET", "readiness"): FakeResponse({
+            "available": False, "reason_code": reason_code, "status": "Private provider response",
+        }),
     })
 
-    with pytest.raises(adapter.WorkerActionRejected, match="Modell ist derzeit nicht bereit"):
+    with pytest.raises(adapter.WorkerActionRejected) as exc:
         adapter.start_worker("worker-cloud1", device_token="device-token-test")
+    assert str(exc.value) == message
+    assert exc.value.status_code == 503
     assert all(endpoint != "workers/run" for _method, endpoint, *_ in calls)
 
 
