@@ -93,6 +93,7 @@ except Exception as e:
 from hub._services.llm.model_backend import (
     CLIBackend,
     OllamaBackend,
+    OllamaModelCatalogUnavailable,
     OpenRouterBackend,
     backend_identifier,
     create_backend,
@@ -8473,8 +8474,11 @@ class ControlHandler(BaseHTTPRequestHandler):
                         selected_backend = runtime.backend
                     models = selected_backend.list_models()
                     self._json({"models": models, "provider": backend_identifier(selected_backend)})
-            except Exception as e:
-                self._json({"error": str(e)}, 500)
+            except OllamaModelCatalogUnavailable as exc:
+                self._json({"error_code": exc.reason_code, "error": str(exc)}, 503)
+            except Exception as exc:
+                logger.warning("Modellkatalog fehlgeschlagen (%s)", type(exc).__name__)
+                self._json({"error_code": "internal_error", "error": "Modellliste konnte nicht geladen werden"}, 500)
 
         elif path == "/api/history":
             if not self._allow_control_request():

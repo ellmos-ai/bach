@@ -29,6 +29,7 @@ from hub._services.llm.model_backend import (  # noqa: E402
     OpenRouterBackend,
     OllamaEmptyResponseError,
     OllamaBackend,
+    OllamaModelCatalogUnavailable,
     OpenAIBackend,
     backend_identifier,
     create_backend,
@@ -208,6 +209,31 @@ def _run_chat(monkeypatch, payload, status_code=200):
 def test_ollama_chat_returns_nonempty_content(monkeypatch):
     result = _run_chat(monkeypatch, {"message": {"content": "Antwort"}})
     assert result["content"] == "Antwort"
+
+
+def test_ollama_model_catalog_maps_transport_failure_to_safe_closed_reason(monkeypatch):
+    def offline(*_args, **_kwargs):
+        raise httpx.ConnectError("private endpoint and credential detail")
+
+    monkeypatch.setattr(httpx, "get", offline)
+    with pytest.raises(OllamaModelCatalogUnavailable) as error:
+        OllamaBackend(default_model="test-model").list_models()
+
+    assert error.value.reason_code == "provider_unavailable"
+    assert str(error.value) == "Ollama ist derzeit nicht erreichbar."
+    assert "private" not in str(error.value)
+
+
+def test_ollama_model_catalog_keeps_a_real_empty_list_as_success(monkeypatch):
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"models": []}
+
+    monkeypatch.setattr(httpx, "get", lambda *_args, **_kwargs: Response())
+    assert OllamaBackend(default_model="test-model").list_models() == []
 
 
 def test_ollama_chat_hides_disabled_thinking(monkeypatch):

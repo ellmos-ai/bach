@@ -41,6 +41,21 @@ class _OllamaRequestStopped(Exception):
     """Only the exact event supplied for this provider request can raise this."""
 
 
+class OllamaModelCatalogUnavailable(RuntimeError):
+    """Safe, bounded failure for a local Ollama model-catalog read."""
+
+    _PUBLIC_MESSAGES = {
+        "provider_unavailable": "Ollama ist derzeit nicht erreichbar.",
+        "invalid_provider_response": "Ollama hat keine gültige Modellliste geliefert.",
+    }
+
+    def __init__(self, reason_code: str = "provider_unavailable"):
+        if reason_code not in self._PUBLIC_MESSAGES:
+            reason_code = "invalid_provider_response"
+        self.reason_code = reason_code
+        super().__init__(self._PUBLIC_MESSAGES[reason_code])
+
+
 def _observe_ollama_request(observer, phase, **details):
     if observer is not None:
         try:
@@ -676,8 +691,23 @@ class OllamaBackend(ModelBackend):
         if self._models_cache and (time.time() - self._models_cache_time) < 60:
             return self._models_cache
         import httpx
-        r = httpx.get(f"{self.base_url}/api/tags", timeout=5)
-        self._models_cache = [m["name"] for m in r.json().get("models", [])]
+        try:
+            response = httpx.get(f"{self.base_url}/api/tags", timeout=5)
+            response.raise_for_status()
+        except httpx.HTTPError:
+            raise OllamaModelCatalogUnavailable("provider_unavailable") from None
+        try:
+            payload = response.json()
+        except (TypeError, ValueError):
+            raise OllamaModelCatalogUnavailable("invalid_provider_response") from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+            raise OllamaModelCatalogUnavailable("invalid_provider_response")
+        models = []
+        for item in payload["models"]:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
+                raise OllamaModelCatalogUnavailable("invalid_provider_response")
+            models.append(item["name"].strip())
+        self._models_cache = models
         self._models_cache_time = time.time()
         return self._models_cache
 

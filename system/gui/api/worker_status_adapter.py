@@ -575,6 +575,18 @@ def _request_control_api(
     if response.status_code in (401, 403):
         raise WorkerActionRejected("Control-API hat die Anfrage abgelehnt", response.status_code)
     if not 200 <= response.status_code < 300:
+        if (response.status_code == 503 and method == "GET" and endpoint == "models"
+                and (params or {}).get("provider") in {"ollama", "ollama-cloud"}):
+            try:
+                error_code = response.json().get("error_code")
+            except (TypeError, ValueError, AttributeError):
+                error_code = None
+            safe_details = {
+                "provider_unavailable": "Ollama ist derzeit nicht erreichbar.",
+                "invalid_provider_response": "Ollama hat keine gültige Modellliste geliefert.",
+            }
+            if isinstance(error_code, str) and error_code in safe_details:
+                raise WorkerActionRejected(safe_details[error_code], 503)
         raise WorkerActionRejected("Control-API hat die Workeraktion nicht bestätigt", response.status_code)
     try:
         payload = response.json()
