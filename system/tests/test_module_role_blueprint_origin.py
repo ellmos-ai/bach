@@ -48,6 +48,54 @@ def test_current_unique_public_module_role_saves_owned_draft_and_revision(db, mo
     assert json.loads(snapshot["module_role_origin_json"]) == origin()
 
 
+def test_only_persisted_module_role_origin_allows_long_persona_prompt_on_create_edit_and_restore(db, monkeypatch):
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates",
+                        lambda: catalog([module_template()]))
+    long_prompt = "ä" * 65536
+    with pytest.raises(ValueError, match="Blueprint enthält ungültigen Text"):
+        blueprint_service.save_blueprint(db, payload(persona_prompt="x" * 20001))
+    assert db.execute("SELECT COUNT(*) FROM agent_blueprints").fetchone()[0] == 0
+
+    saved = blueprint_service.save_blueprint(db, payload(
+        persona_prompt=long_prompt, module_role_origin=origin()))
+    row = blueprint_revisions.read_blueprint(db, saved["id"])
+    assert row["persona_prompt"] == long_prompt
+    assert json.loads(row["module_role_origin_json"]) == origin()
+
+    with pytest.raises(ValueError, match="Blueprint enthält ungültigen Text"):
+        blueprint_service.save_blueprint(db, payload(
+            persona_prompt="x" * 65537, expected_version=1))
+    row = blueprint_revisions.read_blueprint(db, saved["id"])
+    assert row["version"] == 1 and row["persona_prompt"] == long_prompt
+
+    edited_prompt = "ö" * 65536
+    edited = blueprint_service.save_blueprint(db, payload(
+        persona_prompt=edited_prompt, expected_version=1))
+    assert edited["version"] == 2
+    assert blueprint_revisions.read_blueprint(db, saved["id"])["persona_prompt"] == edited_prompt
+
+    restored = blueprint_revisions.restore_revision(db, saved["id"], 1, expected_version=2)
+    row = blueprint_revisions.read_blueprint(db, saved["id"])
+    assert restored["version"] == 3 and row["persona_prompt"] == long_prompt
+    assert json.loads(row["module_role_origin_json"]) == origin()
+
+
+def test_module_role_origin_does_not_raise_limits_for_other_text_fields_or_ordinary_blueprints(db, monkeypatch):
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates",
+                        lambda: catalog([module_template()]))
+    with pytest.raises(ValueError, match="Blueprint enthält ungültigen Text"):
+        blueprint_service.save_blueprint(db, payload(description="d" * 20001,
+            module_role_origin=origin()))
+    assert db.execute("SELECT COUNT(*) FROM agent_blueprints").fetchone()[0] == 0
+
+    saved = blueprint_service.save_blueprint(db, payload(kind="agent"))
+    with pytest.raises(ValueError, match="Blueprint enthält ungültigen Text"):
+        blueprint_service.save_blueprint(db, payload(
+            kind="agent", persona_prompt="x" * 20001, expected_version=1))
+    row = blueprint_revisions.read_blueprint(db, saved["id"])
+    assert row["version"] == 1 and row["persona_prompt"] == payload()["persona_prompt"]
+
+
 def test_normal_later_edit_preserves_module_origin_without_reselection(db, monkeypatch):
     monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates",
                         lambda: catalog([module_template()]))

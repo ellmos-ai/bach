@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 from .taskmaster_roles import role_specs
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+_TEXT_FIELD_LIMIT = 20000
+_MODULE_ROLE_PROMPT_LIMIT = 65536
 ALLOWED_KINDS = {"agent", "role", "skill", "workflow", "service", "contractus"}
 VALID_BLUEPRINT_KINDS = ALLOWED_KINDS
 
@@ -890,10 +892,15 @@ def list_blueprints(
 
 
 def validate_blueprint_fields(title, desc, persona_role, persona_prompt, animus, modus,
-                              skills, contractus, governance) -> None:
+                              skills, contractus, governance, *,
+                              module_role_origin_verified: bool = False) -> None:
     """Feldprüfung für Nutzer-Saves und paketgelieferte Systemvorlagen."""
-    if any(not isinstance(text, str) or len(text) > 20000 or "\x00" in text
-           for text in (title, desc, persona_role, persona_prompt)):
+    persona_limit = _MODULE_ROLE_PROMPT_LIMIT if module_role_origin_verified else _TEXT_FIELD_LIMIT
+    if any(not isinstance(text, str) or len(text) > _TEXT_FIELD_LIMIT or "\x00" in text
+           for text in (title, desc, persona_role)):
+        raise ValueError("Blueprint enthält ungültigen Text")
+    if (not isinstance(persona_prompt, str) or len(persona_prompt) > persona_limit
+            or "\x00" in persona_prompt):
         raise ValueError("Blueprint enthält ungültigen Text")
     if (len(title) > 120 or not isinstance(animus, str) or animus not in {"api", "cli", "subscription", "local"}
             or not isinstance(modus, str) or modus not in {"casualis", "usus", "impetus_temporal", "impetus_causa"}):
@@ -991,9 +998,17 @@ def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
         if type(payload.get("expected_version", 0)) is not int or payload.get("expected_version", 0) != curr_version:
             conn.rollback()
             raise RuntimeError("blueprint_version_conflict")
+        module_origin = json.loads(existing.get("module_role_origin_json") or "null") if existing else None
+        if selected_module_origin is not ...:
+            module_origin = selected_module_origin
+        module_origin_verified = (
+            kind == "role" and _is_module_role_origin(module_origin)
+            and (selected_module_origin is not ... or (existing is not None and existing.get("is_template") == 0))
+        )
         try:
             validate_blueprint_fields(title, desc, persona_role, persona_prompt, animus, modus,
-                                      skills, contractus, governance)
+                                      skills, contractus, governance,
+                                      module_role_origin_verified=module_origin_verified)
         except ValueError:
             conn.rollback()
             raise
@@ -1003,9 +1018,6 @@ def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
                 raise ValueError("blueprint_lineage_immutable")
             if not existing and payload["derived_from"] is not None:
                 derived = resolve_lineage(conn, payload["derived_from"])
-        module_origin = json.loads(existing.get("module_role_origin_json") or "null") if existing else None
-        if selected_module_origin is not ...:
-            module_origin = selected_module_origin
         if existing:
             record_revision(conn, existing)
         color = supplied_color if "color" in payload else (existing.get("color") if existing else None)
@@ -1095,15 +1107,21 @@ def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
         raise
 
 
+def _is_module_role_origin(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == {"schema", "source", "module_id", "role_id", "source_revision"}
+        and value.get("schema") == "bach.module-role-origin.v1"
+        and value.get("source") == "module_manifest_role"
+        and isinstance(value.get("module_id"), str) and bool(value["module_id"].strip())
+        and isinstance(value.get("role_id"), str) and bool(value["role_id"].strip())
+        and value.get("source_revision") is None
+    )
+
+
 def _resolve_module_role_origin(value: Any) -> dict[str, Any]:
     """Accept only an unambiguous role currently projected by the Ocean catalog."""
-    if (not isinstance(value, dict)
-            or set(value) != {"schema", "source", "module_id", "role_id", "source_revision"}
-            or value.get("schema") != "bach.module-role-origin.v1"
-            or value.get("source") != "module_manifest_role"
-            or not isinstance(value.get("module_id"), str) or not value["module_id"].strip()
-            or not isinstance(value.get("role_id"), str) or not value["role_id"].strip()
-            or value.get("source_revision") is not None):
+    if not _is_module_role_origin(value):
         raise ValueError("module_role_origin_invalid")
     try:
         from .ocean_stack_bridge import discover_ocean_agent_library_templates
