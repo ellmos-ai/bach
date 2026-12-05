@@ -224,6 +224,49 @@ def _skill_locale(meta: dict) -> tuple[str, bool]:
     return ENGLISH_LOCALE, False
 
 
+def _declared_language_parent_id(
+    meta: dict,
+    source_dir: Path,
+    root: Path,
+    locale: str,
+    locale_declared: bool,
+) -> str | None:
+    """Return a verified parent skill ID for an explicitly named locale folder.
+
+    A directory such as ``docs-analysis/EN/SKILL.md`` is a language variant only
+    when the locale folder agrees with the source's declared language, the child
+    identifies itself as the parent's skill, and a safely contained parent
+    ``SKILL.md`` confirms that identity. Explicit ``canonical_skill_id``/``id``
+    values always keep the existing identity path.
+    """
+    if not locale_declared or normalize_locale(source_dir.name) != locale:
+        return None
+    if any(key in meta and meta.get(key) not in (None, "")
+           for key in ("canonical_skill_id", "id")):
+        return None
+
+    parent_dir = source_dir.parent
+    if parent_dir == root or parent_dir.is_symlink() or not SKILL_ID.fullmatch(parent_dir.name):
+        return None
+    parent_path = parent_dir / "SKILL.md"
+    try:
+        parent_bytes = _source_bytes(parent_path, root)
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+    parent_meta = _metadata(parent_bytes.decode("utf-8"))
+    parent_id = _skill_identity(parent_meta, parent_dir.name)
+    child_name = meta.get("name")
+    parent_name = parent_meta.get("name")
+    if not isinstance(child_name, str) or not child_name.strip():
+        return None
+    child_identity = child_name.strip().casefold()
+    accepted_parent_identities = {parent_id.casefold()}
+    if isinstance(parent_name, str) and parent_name.strip():
+        accepted_parent_identities.add(parent_name.strip().casefold())
+    return parent_id if child_identity in accepted_parent_identities else None
+
+
 def _inferred_category(meta: dict, parent: Path, root: Path) -> str:
     explicit = meta.get("category")
     if isinstance(explicit, str) and explicit.strip():
@@ -289,10 +332,17 @@ def source_catalog(
             locale, locale_declared = _skill_locale(meta)
             if not locale:
                 continue
+            category_parent = parent
+            language_parent_id = _declared_language_parent_id(
+                meta, parent, root, locale, locale_declared
+            )
+            if language_parent_id is not None:
+                canonical_id = language_parent_id
+                category_parent = parent.parent
             item = {
                 "id": canonical_id, "canonical_skill_id": canonical_id,
                 "name": str(meta.get("name") or canonical_id),
-                "category": _inferred_category(meta, parent, root),
+                "category": _inferred_category(meta, category_parent, root),
                 "role": str(meta.get("description") or "")[:300],
                 "version": str(meta.get("version") or "ohne Versionsnummer"),
                 "symbol": meta.get("symbol") if isinstance(meta.get("symbol"), str) and meta["symbol"] in TICKET_SYMBOL_IDS else "",
