@@ -578,6 +578,7 @@ async def test_local_model_route_without_runtime_and_slot_is_unavailable():
         allow_fallback=False, local_only=True,
     )
     assert pin["verified"] is False
+    assert pin.get("available") is not True
 
 
 def _local_report_runtime(
@@ -718,6 +719,7 @@ async def test_local_report_dispatch_uses_runtime_gates_and_worker_priority(tmp_
         allow_fallback=False, local_only=True,
     )
     assert pin["verified"] is True
+    assert pin["available"] is True  # foerderplaner_reports._route() requires it
     response = await local.generate(
         "synthetic prompt", run_id="run-route-runtime", mode="local", request_mode="local",
         route_id=pin["route_id"], route_ref=pin["route_ref"],

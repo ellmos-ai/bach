@@ -1106,6 +1106,8 @@ class BachModelRoutePort:
         )
         return {
             "verified": True,
+            # foerderplaner_reports checks pin_route like route_status: "available" must be True.
+            "available": True,
             "run_id": safe_run_id,
             "mode": self._mode,
             "request_mode": request_mode,
