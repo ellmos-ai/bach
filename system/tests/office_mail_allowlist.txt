@@ -1,0 +1,6 @@
+# Erlaubte getrackte Office- und Mail-Dateien, eine pro Zeile.
+# Format: <Pfad relativ zum Repo> | <Begründung>
+# Jeder Eintrag braucht zusätzlich ein !-Muster in .gitignore.
+# Berichte, Vorlagen und echte Mails gehören nie ins Repo, auch nicht als Fixture;
+# Tests erzeugen ihre Dokumente zur Laufzeit in tmp_path.
+# Stand: keine Ausnahmen.
