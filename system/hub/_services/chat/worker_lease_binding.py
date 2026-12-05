@@ -242,7 +242,8 @@ class WorkerLeaseBinding:
                     or getattr(_review_grant, "slot_id", None) != slot.get("id")):
                 raise _TaskDoesNotMatch("Reviewtask passt nicht zur gebundenen Reviewerroute")
             review_slot = {**slot, "pickup_filter": {"enabled": False}}
-            reason = cls._selection_rejection_reason(snapshot, review_slot, selection_policy=selection_policy_pin["policy"])
+            reason = cls._selection_rejection_reason(snapshot, review_slot,
+                selection_policy=selection_policy_pin["policy"], review_grant=_review_grant)
             if reason:
                 raise _TaskDoesNotMatch("Reviewtask passt nicht zur gebundenen Reviewerroute",
                     reason="repository_changed" if reason in _REPOSITORY_REJECTIONS else "changed_selection")
@@ -421,7 +422,8 @@ class WorkerLeaseBinding:
         return cls._selection_rejection_reason(snapshot, slot,selection_policy=selection_policy) is None
 
     @classmethod
-    def _selection_rejection_reason(cls, snapshot, slot, *, selection_policy=None):
+    def _selection_rejection_reason(cls, snapshot, slot, *, selection_policy=None,
+                                    review_grant=None):
         if selection_policy is None and isinstance(slot, dict):
             try:
                 from .worker_queue_status import worker_selection_policy
@@ -443,10 +445,10 @@ class WorkerLeaseBinding:
         if not cls._matches_slot(snapshot,slot,selection_policy=selection_policy):
             from .slots_config import pickup_filter_rejection
             return pickup_filter_rejection(snapshot,cls._effective_pickup_slot(snapshot,slot),selection_policy=selection_policy) or 'pickup_filter'
-        return cls._repository_rejection_reason(snapshot,slot)
+        return cls._repository_rejection_reason(snapshot, slot, review_grant=review_grant)
 
     @classmethod
-    def _repository_rejection_reason(cls, snapshot, slot):
+    def _repository_rejection_reason(cls, snapshot, slot, *, review_grant=None):
         """Require trusted task source authority, then apply an optional repo list."""
         if not isinstance(slot, dict):
             return "repository_capability_missing"
@@ -462,11 +464,35 @@ class WorkerLeaseBinding:
             binding = resolve_task_repository(snapshot.get("id"))
         except Exception:  # noqa: BLE001 -- unreadable/malformed registry fails closed.
             from .worker_repo_registry import registry_path
+            if cls._valid_result_only_review_grant(snapshot, slot, repositories, review_grant):
+                return None
             if not repositories and not registry_path().exists():
                 return None
             return "repository_unverified"
         from hub._services.worker_policy_settings import _selection_kernel
         return _selection_kernel().repository_rejection(binding.repository,repositories)
+
+    @staticmethod
+    def _valid_result_only_review_grant(snapshot, slot, repositories, grant):
+        """Narrow repo-gate bridge for a sealed submission-bound result-only review."""
+        if (not isinstance(snapshot, dict) or not isinstance(slot, dict)
+                or slot.get("allowed_tools") != ["task_manage"] or repositories):
+            return False
+        try:
+            from ..worker_result_review import review_grant_allows_repo_free_task
+            return bool(
+                getattr(grant, "target_kind", None) == "submission"
+                and isinstance(grant.target_tree, dict)
+                and grant.target_tree.get("availability") in {"result_only", "absent"}
+                and grant.task_id == snapshot.get("id")
+                and grant.slot_id == slot.get("id")
+                and type(grant.target_task_id) is int and grant.target_task_id > 0
+                and snapshot.get("github_pr_review_required") in (None, False, 0)
+                and snapshot.get("completion_contract_json") is None
+                and review_grant_allows_repo_free_task(
+                    grant, snapshot.get("id"), slot.get("id"), reviewer_slot=slot))
+        except Exception:
+            return False
 
     @classmethod
     def acquire_next(cls, client, slot, *, observe_queue=None, review_route=None,
@@ -495,13 +521,6 @@ class WorkerLeaseBinding:
                 explicit = int(explicit)
             observation.candidate(explicit)
             fixed_snapshot = client.task_snapshot(explicit)
-            repository_reason = cls._repository_rejection_reason(fixed_snapshot, slot)
-            if repository_reason:
-                observation.reject(repository_reason)
-                observation.waiting()
-                return None
-            observation.record["matched_count"] += 1
-            observation.record["attempted_count"] += 1
             fixed_version = fixed_snapshot.get("task_version") if isinstance(fixed_snapshot, dict) else None
             review_grant = None
             if getattr(client, "mode", None) == "local":
@@ -525,6 +544,14 @@ class WorkerLeaseBinding:
                             stop_event=kwargs.get("stop_event"), clock=clock)
                     except Exception:
                         review_grant = None
+            repository_reason = cls._repository_rejection_reason(
+                fixed_snapshot, slot, review_grant=review_grant)
+            if repository_reason:
+                observation.reject(repository_reason)
+                observation.waiting()
+                return None
+            observation.record["matched_count"] += 1
+            observation.record["attempted_count"] += 1
             try:
                 acquire_kwargs = dict(kwargs)
                 if review_grant is not None:
@@ -661,11 +688,8 @@ class WorkerLeaseBinding:
                     continue
                 observation.candidate(task["id"])
                 policy_pin = cls._effective_selection_policy_snapshot(client,task,cls._selection_profile_snapshot(slot))
-                reason = ("selection_policy_unavailable" if policy_pin is None else cls._selection_rejection_reason(
-                    task, {**slot, "pickup_filter": {"enabled": False}},selection_policy=policy_pin["policy"]))
-                if reason:
-                    observation.reject(reason if reason in {"slot_binding", "model_binding",
-                        "explicit_slot_required", "selection_policy_unavailable", "ownership", *_REPOSITORY_REJECTIONS} else "ownership")
+                if policy_pin is None:
+                    observation.reject("selection_policy_unavailable")
                     continue
                 if deferred_versions.get(task["id"]) == task.get("task_version"):
                     observation.reject("deferred_version")
@@ -679,6 +703,13 @@ class WorkerLeaseBinding:
                     grant = None
                 if grant is None:
                     observation.reject("ownership")
+                    continue
+                reason = cls._selection_rejection_reason(
+                    task, {**slot, "pickup_filter": {"enabled": False}},
+                    selection_policy=policy_pin["policy"], review_grant=grant)
+                if reason:
+                    observation.reject(reason if reason in {"slot_binding", "model_binding",
+                        "explicit_slot_required", "selection_policy_unavailable", "ownership", *_REPOSITORY_REJECTIONS} else "ownership")
                     continue
                 observation.record["matched_count"] += 1
                 observation.record["attempted_count"] += 1
@@ -870,7 +901,8 @@ class WorkerLeaseBinding:
             profile = self._selection_profile
             if self._review_grant is not None:
                 profile = {**profile, 'pickup_filter': {'enabled': False}}
-            return self._selection_rejection_reason(self._snapshot,profile,selection_policy=pin['policy']) is not None
+            return self._selection_rejection_reason(self._snapshot, profile,
+                selection_policy=pin['policy'], review_grant=self._review_grant) is not None
         from hub._services.worker_policy_settings import _selection_kernel
         policy = _selection_kernel().SelectionPolicy(**{
             key:pin['policy'][key] for key in ('require_assigned_slot','enforce_model_binding')})
@@ -889,7 +921,9 @@ class WorkerLeaseBinding:
         actual = {**self._selection_profile, 'id':slot['id'], 'model':slot.get('model')}
         if self._review_grant is not None:
             actual['pickup_filter'] = {'enabled': False}
-        return self._selection_rejection_reason(self._snapshot,actual,selection_policy=self._selection_policy_pin['policy']) is None
+        return self._selection_rejection_reason(self._snapshot, actual,
+            selection_policy=self._selection_policy_pin['policy'],
+            review_grant=self._review_grant) is None
 
     def assert_active(self, soft=False):
         with self._lock:

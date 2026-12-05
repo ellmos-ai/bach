@@ -21,6 +21,10 @@ _RECEIPT_SCHEMA = "bach.worker-scope-receipt.v1"
 _READ_SCHEMA = "bach.worker-scope-evidence.v1"
 _REVISION_SCHEMA = "bach.worker-result-revision.v1"
 _EVENT_ACTION = "worker_result_scope_capture"
+_RESULT_ONLY_PREFLIGHT_ACTION = "worker_result_only_scope_preflight"
+_RESULT_ONLY_CAPTURE_ACTION = "worker_result_only_scope_capture"
+_RESULT_ONLY_ACTOR = "native-result-only-scope-controller"
+_RESULT_ONLY_SCHEMA = "bach.worker-result-only-scope.v1"
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _SUBMISSION_REVISION = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -134,6 +138,378 @@ def _event_detail(receipt, receipt_sha256):
             "task_scope_version": receipt["task_scope_version"],
             "scope_receipt_sha256": receipt_sha256,
             "captured_at": receipt["captured_at"]}
+
+
+def _result_only_preflight_detail(binding, slot, allowed_repositories, *,
+                                  lease_event, registry_sha256):
+    ack = binding._ack
+    profile = binding._selection_profile
+    task = binding.task_snapshot()
+    return {
+        "schema": _RESULT_ONLY_SCHEMA,
+        "task_id": binding.task_id,
+        "task_version": task.get("task_version"),
+        "assigned_slot": task.get("assigned_slot"),
+        "slot_id": slot.get("id"),
+        "allowed_tools": list(slot.get("allowed_tools", [])),
+        "allowed_repositories": list(allowed_repositories),
+        "selection_profile_sha256": _digest(profile),
+        "worker_id": ack.worker_id,
+        "host": ack.host,
+        "lease_id_sha256": hashlib.sha256(str(ack.lease_id).encode("utf-8")).hexdigest(),
+        "fence": ack.fence,
+        "generation": binding.generation,
+        "lease_acquire_event_id": lease_event["event_id"],
+        "lease_acquire_sha256": lease_event["sha256"],
+        "registry_sha256": registry_sha256,
+    }
+
+
+def _lease_acquire_witness(conn, binding):
+    ack = binding._ack
+    rows = conn.execute("SELECT id,field_changed,old_value,new_value,changed_by FROM task_history "
+                        "WHERE task_id=? AND action='lease_acquire' ORDER BY id",
+                        (binding.task_id,)).fetchall()
+    matches = []
+    for event_id, field_changed, old_value, raw, changed_by in rows:
+        detail = json.loads(raw)
+        if (isinstance(detail, dict) and detail.get("fence") == ack.fence
+                and detail.get("host") == ack.host and changed_by == ack.worker_id):
+            matches.append((event_id, field_changed, old_value, detail))
+    if len(matches) != 1:
+        return None
+    event_id, field_changed, old_value, detail = matches[0]
+    if (type(event_id) is not int or event_id <= 0 or field_changed != "lease"
+            or type(detail.get("fence")) is not int or detail["fence"] != ack.fence
+            or detail.get("host") != ack.host or detail.get("took_over") not in {
+                "none", "legacy", "lease"}):
+        return None
+    return {"event_id": event_id, "sha256": _digest(detail), "detail": detail}
+
+
+def _registry_attestation():
+    from .chat.worker_repo_registry import load_registry, registry_path, _read_registry_bytes
+    path = registry_path()
+    before = _read_registry_bytes(path)
+    registry = load_registry(path)
+    after = _read_registry_bytes(path)
+    if before != after:
+        return None
+    return hashlib.sha256(before).hexdigest(), registry
+
+
+def _trace_result_only_safe(conn, task_id, *, require_complete):
+    from .chat.worker_tool_trace import task_trace_recovery_state
+    table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                         ("worker_tool_trace_events",)).fetchone()
+    if table is None:
+        return not require_complete
+    if task_trace_recovery_state(conn, task_id) != "clear":
+        return False
+    names = {row[0] for row in conn.execute(
+        "SELECT DISTINCT tool_name FROM worker_tool_trace_events WHERE task_id=?",
+        (task_id,)).fetchall()}
+    return not (names - {"task_manage"})
+
+
+def record_result_only_preflight(conn, binding, slot, allowed_repositories) -> bool:
+    """Record the controller's exact successful no-repository admission branch."""
+    if conn.in_transaction or not isinstance(slot, dict) or not isinstance(allowed_repositories, list):
+        return False
+    try:
+        from .worker_execution_evidence import _holder
+        from .chat.worker_repo_registry import is_verified_result_only_task
+        from .chat.worker_queue_status import worker_selection_policy
+        snapshot = binding.task_snapshot()
+        policy = worker_selection_policy(slot)
+        if (policy.get("allowed_repositories") != allowed_repositories
+                or not is_verified_result_only_task(snapshot, slot, allowed_repositories)
+                or slot.get("allowed_tools") != ["task_manage"]
+                or allowed_repositories or not _holder(conn, binding, binding._clock())):
+            return False
+        conn.execute("BEGIN")
+        if not _trace_result_only_safe(conn, binding.task_id, require_complete=False):
+            conn.rollback()
+            return False
+        conn.rollback()
+        lease_event = _lease_acquire_witness(conn, binding)
+        registry_attestation = _registry_attestation()
+        if lease_event is None or registry_attestation is None:
+            return False
+        registry_sha256, registry = registry_attestation
+        if str(binding.task_id) in registry["tasks"]:
+            return False
+        detail = _result_only_preflight_detail(binding, slot, allowed_repositories,
+                                               lease_event=lease_event,
+                                               registry_sha256=registry_sha256)
+        conn.execute("BEGIN IMMEDIATE")
+        if not _holder(conn, binding, binding._clock()):
+            conn.rollback()
+            return False
+        if (not is_verified_result_only_task(binding.task_snapshot(), slot, allowed_repositories)
+                or not _trace_result_only_safe(conn, binding.task_id, require_complete=False)
+                or _lease_acquire_witness(conn, binding) != lease_event
+                or _registry_attestation() != registry_attestation):
+            conn.rollback()
+            return False
+        # Recheck idempotence under the same writer lock as insertion.
+        rows = conn.execute("SELECT id,new_value FROM task_history WHERE task_id=? AND action=? AND changed_by=? ORDER BY id",
+                            (binding.task_id, _RESULT_ONLY_PREFLIGHT_ACTION, _RESULT_ONLY_ACTOR)).fetchall()
+        matching = [json.loads(row[1]) for row in rows
+                    if _matches_preflight_identity(json.loads(row[1]), detail)]
+        if matching:
+            conn.rollback()
+            if len(matching) != 1:
+                return False
+            prior = matching[0]
+            prior_without_registry = {key: value for key, value in prior.items()
+                                      if key != "registry_sha256"}
+            current_without_registry = {key: value for key, value in detail.items()
+                                        if key != "registry_sha256"}
+            return (prior_without_registry == current_without_registry
+                    and str(binding.task_id) not in registry["tasks"])
+        event_id = _history(conn, binding.task_id, _RESULT_ONLY_PREFLIGHT_ACTION,
+                            _RESULT_ONLY_ACTOR, binding._clock(), detail)
+        if type(event_id) is not int or event_id <= 0:
+            conn.rollback()
+            return False
+        conn.commit()
+        return True
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        return False
+
+
+def _result_only_preflight(conn, record):
+    """Validate the single immutable pre-submission admission witness."""
+    task_id = record.get("task_id") if isinstance(record, dict) else None
+    if type(task_id) is not int or task_id <= 0:
+        return None
+    try:
+        rows = conn.execute("SELECT id,new_value,changed_at FROM task_history WHERE task_id=? AND action=? AND changed_by=? ORDER BY id",
+                            (task_id, _RESULT_ONLY_PREFLIGHT_ACTION, _RESULT_ONLY_ACTOR)).fetchall()
+        matching = []
+        for event_id, raw, changed_at in rows:
+            detail = json.loads(raw)
+            if (isinstance(detail, dict) and detail.get("fence") == record.get("fence")
+                    and detail.get("generation") == record.get("generation")
+                    and detail.get("task_version") == record.get("task_version")):
+                matching.append((event_id, raw, changed_at, detail))
+        if len(matching) != 1:
+            return None
+        event_id, raw, changed_at, detail = matching[0]
+        if (type(event_id) is not int or event_id <= 0 or not isinstance(detail, dict)
+                or detail.get("schema") != _RESULT_ONLY_SCHEMA
+                or detail.get("task_id") != task_id
+                or detail.get("task_version") != record.get("task_version")
+                or detail.get("slot_id") != record.get("execution", {}).get("slot_id")
+                or detail.get("assigned_slot") != detail.get("slot_id")
+                or detail.get("allowed_tools") != ["task_manage"]
+                or detail.get("allowed_repositories") != []
+                or detail.get("fence") != record.get("fence")
+                or detail.get("generation") != record.get("generation")
+                or not isinstance(detail.get("worker_id"), str) or not detail["worker_id"]
+                or not isinstance(detail.get("host"), str) or not detail["host"]
+                or not _HEX.fullmatch(detail.get("lease_id_sha256", ""))
+                or not _HEX.fullmatch(detail.get("selection_profile_sha256", ""))
+                or not _HEX.fullmatch(detail.get("lease_acquire_sha256", ""))
+                or not _HEX.fullmatch(detail.get("registry_sha256", ""))
+                or type(detail.get("lease_acquire_event_id")) is not int
+                or detail["lease_acquire_event_id"] >= event_id
+                or not isinstance(changed_at, str) or not changed_at):
+            return None
+        lease = _row(conn.execute("SELECT id,field_changed,old_value,new_value,changed_by FROM task_history WHERE id=? AND task_id=? AND action='lease_acquire'",
+                                  (detail["lease_acquire_event_id"], task_id)))
+        lease_detail = json.loads(lease["new_value"]) if lease is not None else None
+        if (lease is None or lease["field_changed"] != "lease"
+                or lease["changed_by"] != detail["worker_id"]
+                or not isinstance(lease_detail, dict)
+                or _digest(lease_detail) != detail["lease_acquire_sha256"]
+                or lease_detail.get("fence") != detail["fence"]
+                or lease_detail.get("host") != detail["host"]
+                ):
+            return None
+        return {"event_id": event_id, "detail": detail, "sha256": _digest(detail)}
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
+
+
+def result_only_witness_history_exists(conn, task_id) -> bool | None:
+    """Fail closed if this task has ever entered the typed result-only lane."""
+    if type(task_id) is not int or task_id <= 0:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM task_history WHERE task_id=? AND action IN (?,?) LIMIT 1",
+            (task_id, _RESULT_ONLY_PREFLIGHT_ACTION, _RESULT_ONLY_CAPTURE_ACTION),
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return None
+
+
+def _matches_preflight_identity(left, right):
+    return (isinstance(left, dict) and isinstance(right, dict)
+            and all(left.get(key) == right.get(key) for key in (
+                "task_id", "task_version", "fence", "generation")))
+
+
+def capture_result_only_scope(conn, binding) -> bool:
+    """Link an admitted no-repository execution to one immutable submission."""
+    if conn.in_transaction:
+        return False
+    try:
+        current = _submitted(conn, binding)
+        if current is None:
+            return False
+        preflight = _result_only_preflight(conn, current)
+        if preflight is None:
+            return False
+        execution = read_execution_evidence(conn, current)
+        if (execution.get("availability") != "available"
+                or execution.get("fence") != current["fence"]
+                or execution.get("generation") != current["generation"]
+                or execution.get("submission_task_version") != current["task_version"]
+                or execution.get("slot_id") != preflight["detail"]["slot_id"]):
+            return False
+        registry_attestation = _registry_attestation()
+        if (registry_attestation is None or str(current["task_id"]) in registry_attestation[1]["tasks"]):
+            return False
+        conn.execute("BEGIN")
+        if not _trace_result_only_safe(conn, binding.task_id, require_complete=True):
+            conn.rollback()
+            return False
+        conn.rollback()
+        detail = {"schema": _RESULT_ONLY_SCHEMA, "task_id": current["task_id"],
+                  "result_id": current["result_id"], "result_sha256": current["result_sha256"],
+                  "submission_revision": current["submission_revision"],
+                  "task_version": current["task_version"], "fence": current["fence"],
+                  "generation": current["generation"],
+                  "worker_id": preflight["detail"]["worker_id"],
+                  "host": preflight["detail"]["host"],
+                  "slot_id": preflight["detail"]["slot_id"],
+                  "execution_id": execution["execution_id"],
+                  "execution_revision": execution["execution_revision"],
+                  "preflight_event_id": preflight["event_id"],
+                  "preflight_sha256": preflight["sha256"]}
+        conn.execute("BEGIN IMMEDIATE")
+        latest = _submitted(conn, binding)
+        current_preflight = _result_only_preflight(conn, current)
+        # A registry rebind, malformed trace, or new out-of-lane tool after
+        # submission invalidates this evidence before the immutable link lands.
+        registry_attestation = _registry_attestation()
+        if (registry_attestation is None
+                or str(current["task_id"]) in registry_attestation[1]["tasks"]
+                or not _trace_result_only_safe(conn, binding.task_id, require_complete=True)):
+            conn.rollback()
+            return False
+        if (latest is None or latest.get("result_id") != current["result_id"]
+                or current_preflight != preflight):
+            conn.rollback()
+            return False
+        rows = conn.execute("SELECT new_value FROM task_history WHERE task_id=? AND action=? AND changed_by=? ORDER BY id",
+                            (binding.task_id, _RESULT_ONLY_CAPTURE_ACTION, _RESULT_ONLY_ACTOR)).fetchall()
+        matching = [json.loads(row[0]) for row in rows
+                    if json.loads(row[0]).get("result_id") == current["result_id"]
+                    and json.loads(row[0]).get("submission_revision") == current["submission_revision"]]
+        if matching:
+            conn.rollback()
+            return len(matching) == 1 and matching[0] == detail
+        event_id = _history(conn, binding.task_id, _RESULT_ONLY_CAPTURE_ACTION,
+                            _RESULT_ONLY_ACTOR, binding._clock(), detail)
+        if type(event_id) is not int or event_id <= preflight["event_id"]:
+            conn.rollback()
+            return False
+        conn.commit()
+        return True
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        return False
+
+
+def read_result_only_scope(conn, record):
+    """Return a typed no-repository witness only for one linked native result."""
+    if (not isinstance(record, dict)
+            or record.get("reason") not in {"awaiting_review", "accepted"}
+            or record.get("submission", {}).get("availability") != "available"
+            or record.get("execution", {}).get("availability") != "available"):
+        return None
+    try:
+        preflight = _result_only_preflight(conn, record)
+        if preflight is None:
+            return None
+        task = _row(conn.execute("SELECT * FROM tasks WHERE id=?",
+                                 (record["task_id"],)))
+        if (task is None or task.get("assigned_slot") != preflight["detail"]["slot_id"]
+                or task.get("claim_id") or task.get("status") not in {"review", "completed", "done"}):
+            return None
+        from .task_lease import task_content_version
+        if task_content_version(task) != record.get("task_version"):
+            return None
+        from .chat.worker_tool_trace import task_trace_recovery_state
+        trace_started = not conn.in_transaction
+        if trace_started:
+            conn.execute("BEGIN")
+        try:
+            if (task_trace_recovery_state(conn, record["task_id"]) != "clear"
+                    or conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                                    ("worker_tool_trace_events",)).fetchone() is None):
+                return None
+            names = {row[0] for row in conn.execute(
+                "SELECT DISTINCT tool_name FROM worker_tool_trace_events WHERE task_id=?",
+                (record["task_id"],)).fetchall()}
+            if names - {"task_manage"}:
+                return None
+        finally:
+            if trace_started and conn.in_transaction:
+                conn.rollback()
+        from .chat.worker_repo_registry import load_registry, registry_path
+        if (not registry_path().exists()
+                or str(record["task_id"]) in load_registry()["tasks"]):
+            return None
+        rows = conn.execute("SELECT id,new_value,changed_at FROM task_history WHERE task_id=? AND action=? AND changed_by=? ORDER BY id",
+                            (record["task_id"], _RESULT_ONLY_CAPTURE_ACTION, _RESULT_ONLY_ACTOR)).fetchall()
+        matching = []
+        for event_id, raw, changed_at in rows:
+            candidate = json.loads(raw)
+            if (isinstance(candidate, dict)
+                    and candidate.get("result_id") == record.get("result_id")
+                    and candidate.get("submission_revision") == record.get("submission_revision")):
+                matching.append((event_id, raw, changed_at, candidate))
+        if len(matching) != 1:
+            return None
+        event_id, raw, changed_at, detail = matching[0]
+        execution = record["execution"]
+        expected = {"schema": _RESULT_ONLY_SCHEMA, "task_id": record["task_id"],
+                    "result_id": record["result_id"], "result_sha256": record["result_sha256"],
+                    "submission_revision": record["submission_revision"],
+                    "task_version": record["task_version"], "fence": record["fence"],
+                    "generation": record["generation"],
+                    "worker_id": preflight["detail"]["worker_id"],
+                    "host": preflight["detail"]["host"],
+                    "slot_id": preflight["detail"]["slot_id"],
+                    "execution_id": execution["execution_id"],
+                    "execution_revision": execution["execution_revision"],
+                    "preflight_event_id": preflight["event_id"],
+                    "preflight_sha256": preflight["sha256"]}
+        if (type(event_id) is not int or event_id <= preflight["event_id"]
+                or detail != expected or not isinstance(changed_at, str) or not changed_at
+                or type(record.get("submission_event_id")) is not int
+                or type(record.get("submitted_status_event_id")) is not int
+                or not preflight["detail"]["lease_acquire_event_id"]
+                    < preflight["event_id"] < record["submitted_status_event_id"]
+                    < record["submission_event_id"] < event_id
+                or execution.get("fence") != record.get("fence")
+                or execution.get("generation") != record.get("generation")
+                or execution.get("submission_task_version") != record.get("task_version")
+                or execution.get("slot_id") != preflight["detail"]["slot_id"]):
+            return None
+        return {"availability": "result_only", "preflight_event_id": preflight["event_id"],
+                "preflight_sha256": preflight["sha256"]}
+    except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        return None
 
 
 def capture_scope_evidence(conn, binding) -> bool:

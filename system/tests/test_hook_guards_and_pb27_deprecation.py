@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import warnings
@@ -100,6 +101,44 @@ def test_global_non_embargo_hooks_pass_when_repo_has_no_local_hooks(tmp_path):
 
     payload = _global_guards_payload(hooks_dir, repo)
     assert guard.has_blocking_hook_guards(payload, repo, global_hooks_dir=hooks_dir) is False
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX account database")
+def test_native_worker_scan_uses_host_hooks_when_data_home_is_isolated(tmp_path, monkeypatch):
+    import pwd
+    from types import SimpleNamespace
+
+    host_home = tmp_path / "host-home"
+    worker_home = tmp_path / "isolated-home"
+    host_hooks = _setup_global_hooks(host_home)
+    worker_hooks = _setup_global_hooks(worker_home)
+    monkeypatch.setenv("HOME", str(worker_home))
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(host_home)))
+
+    repo = tmp_path / "repo"
+    (repo / ".git" / "hooks").mkdir(parents=True)
+    payload = _global_guards_payload(host_hooks, repo)
+    monkeypatch.setattr(guard, "_scanner_path", lambda: tmp_path / "lock_scan.py")
+    monkeypatch.setattr(guard, "_darwin_hydrate_argv", lambda argv, **_: argv)
+    monkeypatch.setattr(guard, "_RUN", lambda argv, **_: subprocess.CompletedProcess(
+        argv, 0, stdout=json.dumps(payload), stderr=""
+    ))
+
+    assert guard._scan_locks(repo, main_repo=True) == payload
+
+    payload["hook_guards"] = _global_guards_payload(worker_hooks, repo)["hook_guards"]
+    with pytest.raises(guard.WorkerWriteGuardError, match="Hook-Guard"):
+        guard._scan_locks(repo, main_repo=True)
+
+    payload["hook_guards"] = _global_guards_payload(host_hooks, repo)["hook_guards"]
+    (repo / ".git" / "hooks" / "pre-push").write_text("exit 1\n", encoding="utf-8")
+    with pytest.raises(guard.WorkerWriteGuardError, match="Hook-Guard"):
+        guard._scan_locks(repo, main_repo=True)
+
+    for invalid_home in ("relative-home", str(tmp_path / "absent-home")):
+        monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=invalid_home))
+        with pytest.raises(guard.WorkerWriteGuardError, match="Host-Konto"):
+            guard._scan_locks(repo, main_repo=True)
 
 
 def test_global_hooks_still_block_when_repo_local_hook_exists_behind_forwarder(tmp_path):
