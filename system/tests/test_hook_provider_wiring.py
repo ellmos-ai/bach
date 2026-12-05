@@ -307,7 +307,7 @@ class TestWorkflowHookerProbe:
     def test_package_pin_uses_workflowhooker_with_hook_master_dependency(self):
         requirements = (SYSTEM_DIR.parent / "requirements.txt").read_text(encoding="utf-8")
         pin = next(line for line in requirements.splitlines() if line.startswith("workflowhooker @ "))
-        assert pin.endswith("@6e14743b2a6ea96fbb7e8850ad5917b3788d1a35")
+        assert pin.endswith("@dc4a9a59ccc79026a40f0f0f2f3566fcf1e281da")
 
 
 class TestExternalWorkflowInterceptor:
