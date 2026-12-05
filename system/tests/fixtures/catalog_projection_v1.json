@@ -162,6 +162,10 @@
       ],
       "category": "runtime",
       "description": "Synthetic module stored in <pfad> and <pfad> or <pfad>, see /api/tasks and https://example.org/a/b",
+      "description_i18n": {
+        "de": "Synthetisches Alpha-Modul",
+        "en": "Synthetic alpha module"
+      },
       "git": {
         "branch": null,
         "host": null,
@@ -240,6 +244,7 @@
       "aliases": [],
       "category": "tools",
       "description": null,
+      "description_i18n": null,
       "git": {
         "branch": null,
         "host": null,
@@ -285,6 +290,7 @@
       "aliases": [],
       "category": "control",
       "description": "Synthetic bundle",
+      "description_i18n": null,
       "git": {
         "branch": null,
         "host": null,
@@ -352,6 +358,7 @@
       "aliases": [],
       "category": "control",
       "description": null,
+      "description_i18n": null,
       "git": {
         "branch": null,
         "host": null,
@@ -397,6 +404,7 @@
       "aliases": [],
       "category": "control",
       "description": null,
+      "description_i18n": null,
       "git": {
         "branch": null,
         "host": null,
@@ -444,6 +452,7 @@
       ],
       "category": "deployment-projection",
       "description": "Synthetic deployment stack",
+      "description_i18n": null,
       "git": {
         "branch": null,
         "host": null,
@@ -506,6 +515,7 @@
       ],
       "category": "module-stack",
       "description": null,
+      "description_i18n": null,
       "git": {
         "branch": null,
         "host": null,
@@ -580,6 +590,7 @@
       "aliases": [],
       "category": "assist",
       "description": "Synthetic skill",
+      "description_i18n": null,
       "git": {
         "branch": null,
         "host": null,
@@ -630,6 +641,7 @@
       "aliases": [],
       "category": "util",
       "description": null,
+      "description_i18n": null,
       "git": {
         "branch": null,
         "host": null,
@@ -677,6 +689,7 @@
       "aliases": [],
       "category": "x",
       "description": null,
+      "description_i18n": null,
       "git": {
         "branch": "feature/x",
         "host": "TEST-HOST",
@@ -737,6 +750,7 @@
       "aliases": [],
       "category": "y",
       "description": null,
+      "description_i18n": null,
       "git": {
         "branch": null,
         "host": null,
@@ -825,7 +839,7 @@
       "modified_at": "2025-10-09T08:53:20+00:00",
       "path_label": ".MODULES/modules.catalog.json",
       "schema": "ellmos.modules-catalog.v1",
-      "source_version": "bd10b9d56470d2e88dcf74a96ca709d9e837da2a2bfd000ecca0f59a082be7b6"
+      "source_version": "192ebdbecff56ff56d4a25beed5c38d551813f9e890e050b9455b97c8586ee72"
     },
     {
       "availability": "available",
