@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import re
+import time
 from typing import Any
 
 import httpx
@@ -13,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from hub._services.document.report_provider_adapter import ReportProviderAdapter
 from hub._services.document.report_provider_contract import (
+    SCHEMA,
     ReportApproval,
     ReportContractError,
     ReportRequest,
@@ -23,6 +26,13 @@ from hub._services.document.report_provider_contract import (
 
 MAX_REPORT_REQUEST_BYTES = 256 * 1024
 MAX_CONTROL_RESPONSE_BYTES = 512 * 1024
+CONTROL_REQUEST_TIMEOUT = 8.0
+# A finish with a local model runs for minutes, the request timeout is 8 s. A finish that times out counts as "running": the client
+# then asks for the run state until it is final, within an overall cap (never a blindly raised request timeout).
+FINISH_MAX_WAIT_ENV = "BACH_REPORT_FINISH_MAX_WAIT_SECONDS"
+FINISH_MAX_WAIT_DEFAULT = 900.0
+FINISH_POLL_INTERVAL = 2.0
+_FINAL_RUN_STATES = frozenset({"draft", "blocked"})
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
 
@@ -106,6 +116,35 @@ async def _read_object(request: Request) -> dict[str, Any]:
     return value
 
 
+class _ControlTimeout(RuntimeError):
+    """The Control request did not answer within its time limit (the run may still be going)."""
+
+
+def _finish_max_wait() -> float:
+    try:
+        value = float(os.environ.get(FINISH_MAX_WAIT_ENV, FINISH_MAX_WAIT_DEFAULT))
+    except ValueError:
+        return FINISH_MAX_WAIT_DEFAULT
+    return min(max(value, 30.0), 7200.0) if math.isfinite(value) else FINISH_MAX_WAIT_DEFAULT
+
+
+def _result_from_run_state(run_id: str, state: dict[str, Any]) -> dict[str, Any] | None:
+    """Map a final run state to the finish result; None while the run is still going."""
+    status, reason = state.get("status"), state.get("reason_code")
+    refs: list[str] = []
+    if status == "draft":
+        outcome = ("draft", "completed", "draft_created")
+        refs = [ref for ref in state.get("artifact_refs", []) if isinstance(ref, str)]
+    elif status == "blocked":
+        outcome = ("blocked", "unknown" if reason == "provider_effect_unknown" else "none", reason or "provider_unavailable")
+    elif status in {"unknown", "unavailable"} and reason not in {None, "provider_unavailable"}:
+        outcome = ("unavailable", "unknown", reason)
+    else:
+        return None  # queued, prepared, or unknown/provider_unavailable (the owner is still busy)
+    return {"schema": SCHEMA, "run_id": run_id, "status": outcome[0], "effect": outcome[1], "reason_code": outcome[2],
+            "artifact_refs": refs, "review_required": True}
+
+
 class _ControlReportProvider:
     """Fixed-path client for the authenticated Control owner; no URL overrides."""
 
@@ -119,6 +158,7 @@ class _ControlReportProvider:
         *,
         params: dict[str, str] | None = None,
         body: dict[str, Any] | None = None,
+        timeout: float = CONTROL_REQUEST_TIMEOUT,
     ) -> dict[str, Any]:
         try:
             from gui.api.worker_status_adapter import _control_context
@@ -127,7 +167,7 @@ class _ControlReportProvider:
                 _control_context, self._device_token,
             )
             async with httpx.AsyncClient(
-                timeout=8.0, trust_env=False, follow_redirects=False,
+                timeout=timeout, trust_env=False, follow_redirects=False,
             ) as client:
                 status_response = await client.get(base + "/status", headers=headers)
                 status_payload = status_response.json() if status_response.status_code == 200 else None
@@ -151,6 +191,8 @@ class _ControlReportProvider:
             if not isinstance(payload, dict):
                 raise RuntimeError("control_response_invalid")
             return payload
+        except httpx.TimeoutException:
+            raise _ControlTimeout("control_report_provider_timeout") from None
         except Exception:
             # Do not leak URL, authorization headers, response text, or provider errors.
             raise RuntimeError("control_report_provider_unavailable") from None
@@ -167,9 +209,40 @@ class _ControlReportProvider:
         return await self._request("POST", "reports/prepare", body=request)
 
     async def finish(self, run_id: str, approval: dict[str, Any]):
-        return await self._request(
-            "POST", "reports/finish", body={"run_id": run_id, "approval": approval},
-        )
+        try:
+            return await self._request(
+                "POST", "reports/finish", body={"run_id": run_id, "approval": approval},
+            )
+        except _ControlTimeout:
+            return await self._await_finish(run_id)
+
+    async def _await_finish(self, run_id: str) -> dict[str, Any]:
+        """The finish request timed out: the run is going. Ask for its state until it is final or the cap is reached.
+
+        A real failure of the first request (not a timeout) never gets here. A state is final only after two identical
+        reads in a row, so a transient answer of the busy owner is not taken for the result. When the cap is reached the
+        effect stays unknown and the caller must look at the run again (status), the run is not cancelled.
+
+        The artifact refs of a finished draft come from the status (the provider's draft status carries them)."""
+        deadline = time.monotonic() + _finish_max_wait()
+        previous: str | None = None
+        while time.monotonic() < deadline:
+            await asyncio.sleep(FINISH_POLL_INTERVAL)
+            try:
+                state = await self._request("GET", "reports/status", params={"run_id": run_id})
+            except RuntimeError:
+                previous = None
+                continue
+            result = _result_from_run_state(run_id, state)
+            if result is None:
+                previous = None
+                continue
+            fingerprint = json.dumps(result, sort_keys=True)
+            if fingerprint == previous:
+                return result
+            previous = fingerprint
+        return {"schema": SCHEMA, "run_id": run_id, "status": "unavailable", "effect": "unknown",
+                "reason_code": "provider_effect_unknown", "artifact_refs": [], "review_required": True}
 
     async def status(self, run_id: str):
         return await self._request("GET", "reports/status", params={"run_id": run_id})
