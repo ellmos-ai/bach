@@ -29,6 +29,10 @@ class WorkerSelfCheckRequired(ValueError):
     """A confirmed simple-task submission lacks its required full self-check."""
 
 
+class CooldownResultUnchanged(ValueError):
+    """A result after a 429 return repeats the preceding result revision."""
+
+
 class ResultConflict(ValueError):
     """The result, task content or status changed since the operator read it."""
 
@@ -518,8 +522,14 @@ def validate_submission(payload, *, max_chars=None):
     if max_chars is not None and (type(max_chars) is not int or not 1 <= max_chars <= 3000):
         raise ValueError("Task-Ausgabelimit muss eine Ganzzahl von 1 bis 3000 sein")
     limit = min(max_chars, 3000) if max_chars is not None else 3000
-    if not isinstance(payload, dict) or set(payload) != {"generation", "result"}:
+    if (not isinstance(payload, dict) or not {"generation", "result"} <= set(payload)
+            or set(payload) - {"generation", "result", "cooldown_scope_id"}):
         raise ValueError("Ergebnisabgabe erlaubt nur generation und result")
+    if "cooldown_scope_id" in payload and (
+        not isinstance(payload["cooldown_scope_id"], str)
+        or re.fullmatch(r"[a-f0-9]{64}", payload["cooldown_scope_id"]) is None
+    ):
+        raise ValueError("429-Session-Scope ist ungültig")
     generation, text = payload["generation"], payload["result"]
     if not isinstance(generation, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", generation):
         raise ValueError("Workergeneration fehlt oder ist ungültig")
@@ -551,6 +561,15 @@ def insert_submission(conn, row, payload, *, worker, now, max_chars=None):
                 if not self_check_met and not completion_asserted:
                     raise WorkerSelfCheckRequired("Vollständiger Selbstcheck erforderlich")
     ensure_result_schema(conn)
+    previous = conn.execute(
+        "SELECT result_sha256 FROM worker_task_results "
+        "WHERE task_id=? AND fence<? ORDER BY fence DESC LIMIT 1",
+        (row["id"], row["claim_fence"]),
+    ).fetchone()
+    if previous is not None and previous[0] == digest:
+        from .task_lease import resume_after_429
+        if resume_after_429(conn, row["id"], row["claim_fence"]):
+            raise CooldownResultUnchanged("Nach einer 429-Rückgabe ist eine geänderte Ergebnisrevision erforderlich")
     version = task_content_version(row)
     cursor = conn.execute("""INSERT INTO worker_task_results
         (task_id,fence,generation,task_version,result,result_sha256,submitted_by,submitted_at,
@@ -691,7 +710,8 @@ def prepare_submission_receipt(conn, record):
         "submitted_at": record["submitted_at"], "submitted_status_event_id": status_id,
         "submitted_status_changed_at": status[3],
         "completion_policy_version": record["completion_policy_version"],
-        "policy": _submission_policy(conn, record["task_id"])}
+        "policy": _submission_policy(conn, record["task_id"]),
+        **({"cooldown_scope_id": record["cooldown_scope_id"]} if "cooldown_scope_id" in record else {})}
 
 
 def _submission_revision(record, digest):
@@ -794,6 +814,11 @@ def _submission_readback(conn, record):
         "policy": receipt.get("policy")}
     if completion_version == 1:
         expected["completion_policy_version"] = 1
+    scope = receipt.get("cooldown_scope_id")
+    if "cooldown_scope_id" in receipt:
+        if not isinstance(scope, str) or re.fullmatch(r"[a-f0-9]{64}", scope) is None:
+            return invalid
+        expected["cooldown_scope_id"] = scope
     policy = receipt.get("policy")
     try:
         digest_matches = _receipt_digest(receipt) == digest
@@ -819,7 +844,7 @@ def _submission_readback(conn, record):
         return invalid
     return {"schema": SUBMISSION_READBACK_SCHEMA, "availability": "available",
         "receipt_sha256": digest, "submitted_status_event_id": status_id,
-        "policy": policy}
+        "policy": policy, **({"cooldown_scope_id": scope} if scope is not None else {})}
 
 
 def _legacy_result(conn, task_id):

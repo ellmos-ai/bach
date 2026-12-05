@@ -365,6 +365,25 @@ def ensure_blueprint_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def ensure_default_blueprints(db: Any) -> None:
+    """Retry default blueprint setup when a first install stopped midway.
+
+    The baseline books migration 056 without running it, so a fresh DB (or a
+    seed that failed after booking) is repaired here on startup. Seeds only a
+    missing or empty table; existing user blueprints remain untouched.
+    """
+    with db.connect() as conn:
+        existing = conn.execute(
+            "SELECT type FROM sqlite_master WHERE name = 'agent_blueprints'"
+        ).fetchone()
+        if existing is not None and existing[0] != "table":
+            raise RuntimeError("agent_blueprints has an unknown legacy layout")
+        if existing is None or conn.execute(
+            "SELECT 1 FROM agent_blueprints LIMIT 1"
+        ).fetchone() is None:
+            seed_default_blueprints(conn)
+
+
 def seed_default_blueprints(conn: sqlite3.Connection) -> None:
     """Befuellt Core-Vorlagen fuer alle Kinds (GUX-015, GUX-023, GUX-025)."""
     ensure_blueprint_schema(conn)

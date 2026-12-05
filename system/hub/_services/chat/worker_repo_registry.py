@@ -15,6 +15,8 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -198,6 +200,26 @@ def load_registry(path: Path | None = None) -> dict:
     return value
 
 
+def is_verified_result_only_task(snapshot, slot, allowed_repositories):
+    """Recognise an explicitly routed result-only task with no repository binding."""
+    from ..worker_completion_contract import parse_contract
+    slot_id = slot.get("id")
+    raw_contract = snapshot.get("completion_contract_json")
+    if raw_contract is None:
+        result_only_contract = True
+    else:
+        parsed = parse_contract(raw_contract)
+        result_only_contract = (parsed is not None and all(
+            item["kind"] != "git_blob_sha256" for item in parsed["criteria"]))
+    if (not isinstance(slot_id, str) or not slot_id or snapshot.get("assigned_slot") != slot_id
+            or slot.get("allowed_tools") != ["task_manage"]
+            or allowed_repositories or not registry_path().exists()
+            or snapshot.get("github_pr_review_required") not in (None, False, 0)
+            or not result_only_contract):
+        return False
+    return str(canonical_task_id(snapshot.get("id"))) not in load_registry()["tasks"]
+
+
 def resolve_task_repository(task_id, *, path: Path | None = None) -> RepositoryBinding:
     tid = canonical_task_id(task_id)
     registry = load_registry(path)
@@ -209,6 +231,23 @@ def resolve_task_repository(task_id, *, path: Path | None = None) -> RepositoryB
     version = task_record.get("task_version")
     return RepositoryBinding(tid, repository_id, record["origin"], record["default_branch"],
                              task_record["source_sha"], version)
+
+
+def _require_unleased_enrollment_task(conn, task_id, task_version, *, allow_open=False):
+    """Validate the task under its native writer lock before enrollment."""
+    from hub._services import task_lease as native
+
+    row = native._row(conn, task_id)
+    if row is None:
+        raise RepositoryBindingError("Task ist nicht mehr vorhanden")
+    if native.task_content_version(row) != task_version:
+        raise RepositoryBindingError("Taskversion änderte sich; frisch zuordnen")
+    allowed_statuses = native.CLAIMABLE_STATUSES if allow_open else {"pending"}
+    if row.get("status") not in allowed_statuses:
+        raise RepositoryBindingError("Task ist nicht mehr ausstehend und frei")
+    state = native._lease_state(row, datetime.now(timezone.utc), native.LeaseConfig.from_env())
+    if (state.get("live") or row.get("claim_id") or row.get("claimed_by")):
+        raise RepositoryBindingError("Task hat einen aktiven oder nicht eindeutig gelösten Claim")
 
 
 def enroll_task_repository(client, task_id, *, repository, task_version, source_sha,
@@ -238,13 +277,13 @@ def enroll_task_repository(client, task_id, *, repository, task_version, source_
     identity = database.stat()
     if not stat.S_ISREG(identity.st_mode) or identity.st_nlink != 1 or os.name != "nt" and identity.st_uid != os.getuid():
         raise RepositoryBindingError("Kanonische Taskdatei ist nicht physisch eigentümergebunden")
-    def current_task_version(tid):
+    def current_task_version(tid, *, read_only=False):
         current = database.lstat()
         if (not stat.S_ISREG(current.st_mode) or current.st_dev != identity.st_dev
                 or current.st_ino != identity.st_ino):
             raise RepositoryBindingError("Kanonische Taskdatei wurde ausgetauscht")
         # This same-authority reader has no ensure_schema/migration path.
-        observed = client._task_policy_snapshot(tid)
+        observed = client._task_policy_snapshot(tid, _read_only=read_only)
         if (not isinstance(observed, dict) or observed.get("schema") != "bach.task-worker-policy-override.v1"
                 or observed.get("availability") != "available" or observed.get("task_id") != tid):
             raise RepositoryBindingError("Kanonischer Taskreadback fehlt")
@@ -263,6 +302,7 @@ def enroll_task_repository(client, task_id, *, repository, task_version, source_
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     descriptor = None
     temporary = None
+    enrollment_conn = None
     try:
         initial = _read_registry_bytes(path)
         if hashlib.sha256(initial).hexdigest() != expected_registry_sha256:
@@ -331,9 +371,10 @@ def enroll_task_repository(client, task_id, *, repository, task_version, source_
             raise RepositoryBindingError("Task oder Registry änderte sich vor Enrollment")
         registered_at = datetime.now(timezone.utc).isoformat()
         registry["schema"] = ENROLLED_SCHEMA
-        registry["tasks"][str(tid)] = {"repository": repository, "source_sha": source_sha,
+        enrollment_record = {"repository": repository, "source_sha": source_sha,
             "task_version": task_version, "operator": operator, "registered_at": registered_at,
             "source_proof_sha256": hashlib.sha256(json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
+        registry["tasks"][str(tid)] = enrollment_record
         raw = (json.dumps(registry, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".repo-enrollment-", delete=False) as output:
             temporary = Path(output.name)
@@ -341,37 +382,130 @@ def enroll_task_repository(client, task_id, *, repository, task_version, source_
             output.write(raw)
             output.flush()
             os.fsync(output.fileno())
-        latest_version = current_task_version(tid)
-        latest_lease = client.read(tid) if rebind_existing else None
-        if (_read_registry_bytes(path) != initial or latest_version != task_version
+        # Keep the established lock order: registry operator fence, then TaskDB
+        # writer fence. Lease/acquire operations take only TaskDB, so a concurrent
+        # claim either wins first and is rejected below, or waits until this
+        # binding has been published and the read-only transaction released.
+        _assert_database_identity(database, identity)
+        try:
+            enrollment_conn = sqlite3.connect(
+                database.as_uri() + "?mode=rw", uri=True, timeout=30.0, isolation_level=None)
+        except sqlite3.Error:
+            raise RepositoryBindingError("Kanonische Taskdatei ist nicht schreibgesperrt lesbar") from None
+        enrollment_conn.row_factory = sqlite3.Row
+        _assert_database_identity(database, identity)
+        main_files = [row[2] for row in enrollment_conn.execute("PRAGMA database_list") if row[1] == "main"]
+        if main_files != [str(database)]:
+            raise RepositoryBindingError("Taskverbindung ist nicht an die kanonische Lead-Datei gebunden")
+        try:
+            enrollment_conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", None)
+            if isinstance(code, int) and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise RepositoryBindingError("TaskDB-Schreibfence ist belegt; Enrollment erneut prüfen",
+                                             reason_code="taskdb_busy") from None
+            raise RepositoryBindingError("TaskDB-Schreibfence konnte nicht bestätigt werden",
+                                         reason_code="taskdb_unavailable") from None
+        _require_unleased_enrollment_task(enrollment_conn, tid, task_version,
+                                          allow_open=existing is None)
+        _assert_database_identity(database, identity)
+        if (_read_registry_bytes(path) != initial
                 or marker.lstat().st_ino != marker_identity.st_ino
-                or latest_lease is not None and (latest_lease.leased or latest_lease.status != "pending")
                 or rebind_existing and (target.exists() or target.is_symlink())):
             raise RepositoryBindingError("Enrollmentfence, Task-Status oder Preimage änderte sich")
-        os.replace(temporary, path)
-        temporary = None
-        if os.name != "nt":
-            directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        replace_error_recovered = False
+        try:
+            os.replace(temporary, path)
+            temporary = None
+        except OSError:
+            # A failed replace call is normally pre-publication, but verify the
+            # exact target before telling the operator that nothing was written.
             try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        observed = resolve_task_repository(tid)
-        if observed != binding:
-            raise RepositoryBindingError("Enrollmentreadback stimmt nicht")
+                replaced_bytes = _read_registry_bytes(path)
+            except Exception:
+                raise RepositoryBindingError(
+                    "Registryzustand nach Replace-Fehler unbestätigt; Enrollment erneut frisch prüfen",
+                    reason_code="registry_published_unconfirmed") from None
+            if replaced_bytes == initial:
+                raise RepositoryBindingError(
+                    "Registry blieb unverändert; Enrollment wurde nicht veröffentlicht",
+                    reason_code="registry_publish_failed") from None
+            if replaced_bytes != raw:
+                raise RepositoryBindingError(
+                    "Registryzustand nach Replace-Fehler unbestätigt; Enrollment erneut frisch prüfen",
+                    reason_code="registry_published_unconfirmed") from None
+            temporary = None
+            replace_error_recovered = True
+
+        directory_fsync = "not_supported"
+        if os.name != "nt":
+            try:
+                directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+                directory_fsync = "confirmed"
+            except OSError:
+                directory_fsync = "unconfirmed"
+
+        try:
+            published_bytes = _read_registry_bytes(path)
+            if published_bytes != raw:
+                raise RepositoryBindingError("Veröffentlichte Registry weicht von der beabsichtigten Bindung ab")
+            observed = resolve_task_repository(tid)
+            if observed != binding:
+                raise RepositoryBindingError("Veröffentlichte Task-Repo-Bindung stimmt nicht überein")
+            if current_task_version(tid, read_only=True) != task_version:
+                raise RepositoryBindingError("Task-Readback änderte sich nach der Veröffentlichung")
+        except Exception:
+            raise RepositoryBindingError(
+                "Registry wurde ersetzt, aber frische Registry- und Taskreadbacks bestätigen die beabsichtigte Bindung nicht; Zustand erneut prüfen",
+                reason_code="registry_published_unconfirmed") from None
+        release_confirmed = True
+        try:
+            enrollment_conn.rollback()  # No TaskDB fields change; release the lease fence.
+        except sqlite3.Error:
+            release_confirmed = False
+        try:
+            enrollment_conn.close()
+        except sqlite3.Error:
+            release_confirmed = False
+        finally:
+            enrollment_conn = None
+        if not release_confirmed:
+            raise RepositoryBindingError(
+                "Registry wurde ersetzt und Readbacks stimmen; TaskDB-Freigabe blieb unbestätigt; Zustand erneut prüfen",
+                reason_code="registry_published_unconfirmed") from None
         return {"task_id": tid, "repository": repository, "source_sha": source_sha,
                 "task_version": task_version, "operator": operator,
-                "registry_sha256": hashlib.sha256(_read_registry_bytes(path)).hexdigest(),
-                "registered_at": registered_at, "task_mutated": False}
+                "registry_sha256": hashlib.sha256(published_bytes).hexdigest(),
+                "registered_at": registered_at, "task_mutated": False,
+                "publication_state": ("verified_durability_unconfirmed" if directory_fsync == "unconfirmed"
+                                      else "verified_after_replace_error" if replace_error_recovered
+                                      else "verified"),
+                "registry_readback_verified": True, "task_readback_verified": True,
+                "directory_fsync": directory_fsync}
     except FileExistsError:
         raise RepositoryBindingError("Kanonische Source-Operatorfence ist belegt") from None
     finally:
+        if enrollment_conn is not None:
+            try:
+                if enrollment_conn.in_transaction:
+                    enrollment_conn.rollback()
+            finally:
+                enrollment_conn.close()
         if temporary is not None:
             temporary.unlink(missing_ok=True)
         if descriptor is not None:
-            current = marker.lstat()
-            os.close(descriptor)
-            if current.st_ino == marker_identity.st_ino and current.st_dev == marker_identity.st_dev:
+            try:
+                current = marker.lstat()
+            except FileNotFoundError:
+                current = None
+            finally:
+                os.close(descriptor)
+            if (current is not None and current.st_ino == marker_identity.st_ino
+                    and current.st_dev == marker_identity.st_dev):
                 marker.unlink()
 
 
@@ -1287,3 +1421,138 @@ def try_auto_enroll_created_task(
     except Exception:  # noqa: BLE001 -- Never expose private paths or break task creation.
         _log.warning("auto_enroll_created_task_unavailable task_id=%s reason=enrollment_failed", task_id)
         return {"state": "unavailable", "task_id": task_id, "reason_code": "enrollment_failed", "task_mutated": False}
+
+
+_RESOLVER_SOURCE = re.compile(r"resolver:task:([1-9][0-9]{0,18})\Z")
+_RESOLVER_OPERATOR = "operator:bach-auto-resolver"
+
+
+def _resolver_origin(conn, tid: int) -> int:
+    """Return the origin task of a native block resolver from its audit receipt.
+
+    Authority comes from the native ``task_history`` receipt written in the same
+    transaction as the resolver row (``task_audit._ensure_block_resolver``), not
+    from the resolver's own text fields alone. Both must agree.
+    """
+    cursor = conn.execute("SELECT * FROM tasks WHERE id=?", (tid,))
+    found = cursor.fetchone()
+    if found is None:
+        raise RepositoryBindingError("Task nicht gefunden", reason_code="task_not_found")
+    row = dict(zip([column[0] for column in cursor.description], found))
+    status, claim_id = row.get("status"), row.get("claim_id")
+    created_by, source = row.get("created_by"), row.get("source")
+    match = _RESOLVER_SOURCE.fullmatch(source or "")
+    if created_by != "auto-resolver" or match is None:
+        raise RepositoryBindingError("Keine native Auflöser-Task", reason_code="resolver_provenance_unavailable")
+    if status not in {"pending", "open"} or claim_id:
+        raise RepositoryBindingError("Task ist nicht frei und ausstehend", reason_code="task_not_pending")
+    origin = int(match.group(1))
+    receipts = conn.execute(
+        "SELECT new_value FROM task_history WHERE task_id=? AND action='resolver_task' "
+        "AND changed_by='auto-resolver'", (origin,)).fetchall()
+    for (raw,) in receipts:
+        try:
+            value = json.loads(raw) if isinstance(raw, str) and len(raw) <= 4096 else None
+        except ValueError:
+            value = None
+        if isinstance(value, dict) and value.get("resolver_task_id") == tid:
+            return origin
+    raise RepositoryBindingError("Nativer Auflöser-Beleg fehlt", reason_code="resolver_provenance_unavailable")
+
+
+def enroll_resolver_task_repository(task_id, *, operator: str = _RESOLVER_OPERATOR) -> dict:
+    """Bind a native block resolver to the repository of its bound origin task.
+
+    Resolver tasks are created inside the caller's block transaction, so the
+    creation-time auto-enrollment (which needs a committed row and its own
+    writer) cannot run there. This completes it afterwards: the repository is
+    taken only from the origin task's existing trusted binding; the source pin
+    is verified freshly by ``auto_enroll_created_task`` under the usual fences.
+    """
+    tid = canonical_task_id(task_id)
+    path = registry_path()
+    if not path.exists():
+        return {"state": "skipped", "reason_code": "registry_absent", "task_id": tid, "task_mutated": False}
+    database = Path.home() / ".bach" / "bach.db"
+    try:
+        conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        raise RepositoryBindingError("Kanonische Lead-Datei nicht erreichbar",
+                                     reason_code="canonical_lead_required") from None
+    try:
+        origin = _resolver_origin(conn, tid)
+    finally:
+        conn.close()
+    parent = load_registry(path)["tasks"].get(str(origin))
+    if parent is None:
+        raise RepositoryBindingError("Ursprungstask hat keine Repo-Bindung", reason_code="parent_binding_missing")
+    return auto_enroll_created_task(tid, repository=parent["repository"], operator=operator)
+
+
+# Resolvers that could not be bound (e.g. ``parent_binding_missing``) are not
+# retried on every sweep: they rest for a cooldown so that ``limit`` bounds the
+# actual work per sweep and later resolvers are not starved by earlier ones.
+_RESOLVER_RETRY_COOLDOWN_SECONDS = 1800.0
+_resolver_sweep_failures: dict = {}
+_resolver_sweep_failures_lock = threading.Lock()
+
+
+def enroll_pending_resolver_tasks(*, limit: int = 3, monotonic=None) -> dict:
+    """Self-healing sweep: attempt at most ``limit`` unbound pending native resolvers.
+
+    ``limit`` bounds attempts, not successes. A resolver that could not be bound
+    is skipped by later sweeps until ``_RESOLVER_RETRY_COOLDOWN_SECONDS`` passed.
+    Never raises; skipped/failed tasks are reported by reason code only.
+    """
+    result = {"enrolled": [], "skipped": {}}
+    now = (monotonic or time.monotonic)()
+    database = None
+    try:
+        path = registry_path()
+        database = Path.home() / ".bach" / "bach.db"
+        if not path.exists() or not database.is_file():
+            return result
+        bound = load_registry(path)["tasks"]
+        conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5.0)
+        try:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+            claim_filter = " AND (claim_id IS NULL OR claim_id='')" if "claim_id" in columns else ""
+            rows = conn.execute(
+                "SELECT id FROM tasks WHERE created_by='auto-resolver' AND source LIKE 'resolver:task:%' "
+                "AND status IN ('pending','open')" + claim_filter + " ORDER BY id"
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 -- a sweep must never disturb the caller.
+        return result
+    db_key = str(database)
+    with _resolver_sweep_failures_lock:
+        for key in [k for k, failed_at in _resolver_sweep_failures.items()
+                    if now - failed_at >= _RESOLVER_RETRY_COOLDOWN_SECONDS]:
+            del _resolver_sweep_failures[key]
+        resting = {k[1] for k in _resolver_sweep_failures if k[0] == db_key}
+    attempts = 0
+    for (tid,) in rows:
+        if attempts >= limit:
+            break
+        if str(tid) in bound or tid in resting:
+            continue
+        attempts += 1
+        try:
+            receipt = enroll_resolver_task_repository(tid)
+            if receipt.get("state") in {"enrolled", "already_bound"}:
+                result["enrolled"].append(tid)
+            else:
+                result["skipped"][tid] = receipt.get("reason_code")
+        except RepositoryBindingError as exc:
+            result["skipped"][tid] = exc.reason_code
+        except Exception:  # noqa: BLE001
+            result["skipped"][tid] = "enrollment_failed"
+    if result["skipped"]:
+        with _resolver_sweep_failures_lock:
+            for tid in result["skipped"]:
+                _resolver_sweep_failures[(db_key, tid)] = now
+    if result["enrolled"] or result["skipped"]:
+        _log.info("resolver_enrollment_sweep enrolled=%s skipped=%s",
+                  result["enrolled"], sorted(set(result["skipped"].values())))
+    return result

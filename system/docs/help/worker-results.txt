@@ -45,6 +45,17 @@ ihn und akzeptiert mit einem eigenen Operator-Schlüssel. Die Abnahme bindet das
 genaue Ergebnis, seinen SHA-256, die Task-Inhaltsversion und die Statusrevision.
 Ein frischer Abruf bestätigt die tatsächlich gespeicherte Abnahme.
 
+Ein Taskvertrag kann neben result_min_chars auch result_contains_text oder
+result_exact_text festlegen. Diese Kriterien verlangen eine wörtliche,
+Teilzeichenfolge oder den exakt gleichen vollständigen
+Ergebnistext. Die Unicode-Zeichen werden unverändert verglichen; reguläre
+Ausdrücke oder normalisierte Schreibweisen kommen nicht zum Einsatz. Groß-
+und Kleinschreibung zählen. Ein
+Textkriterium kann ohne Git-Arbeitsbaum geprüft werden. Ein Git-Kriterium
+benötigt weiterhin die vertrauenswürdige Repo-Bindung und den geprüften
+Task-Arbeitsbaum. Fehlende Textanforderungen bleiben trotz positiver
+Modellprüfung offen und führen über die Policy zur sachlichen Korrektur.
+
 Der Operator wird ausschließlich lokal auf dem kanonischen Backend eingerichtet:
 gui.device_auth.create_task_result_operator(name). Die Funktion erzeugt ein neues
 Geräte-Credential; bestehende Tray-, Worker- und allgemeine Geräteschlüssel erhalten

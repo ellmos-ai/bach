@@ -123,7 +123,7 @@ def _run_packaging_setup() -> None:
             "console": [_CONSOLE_REQUIREMENT],
             "worker-policy": [
                 "taskplan @ git+https://github.com/ellmos-ai/task-master.git@"
-                "450920023206cc2e1a2cee0cd93e225126e82cfd"
+                "23ddcb3b66bdbff03342872adf5a096333a4a30c"
             ],
         },
         entry_points={

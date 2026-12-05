@@ -472,3 +472,43 @@ def test_unbound_local_calls_from_two_runtimes_share_host_gate(tmp_path, monkeyp
     asyncio.run(run())
     assert maximum == 1
     assert not runtimes[0].compute_turn_status()["active"]
+
+
+def test_host_gate_override_is_shared_across_runtime_dirs_without_creating_it(tmp_path, monkeypatch):
+    from hub._services.chat.host_inference_gate import HostInferenceGate
+    shared = tmp_path / "host" / "local-inference"
+    monkeypatch.setenv("BACH_HOST_INFERENCE_DIR", str(shared))
+    gates = []
+    for runtime in (tmp_path / "runtime-a", tmp_path / "runtime-b"):
+        monkeypatch.setenv("BACH_RUNTIME_DIR", str(runtime))
+        gates.append(HostInferenceGate())
+    assert gates[0].root == gates[1].root == shared
+    assert not shared.exists()
+    explicit = tmp_path / "explicit-gate"
+    assert HostInferenceGate(explicit).root == explicit
+
+
+@pytest.mark.parametrize("bad_value", [
+    "relative/gate",
+    "",
+])
+def test_host_gate_override_rejects_malformed_paths(tmp_path, monkeypatch, bad_value):
+    from hub._services.chat.host_inference_gate import HostInferenceGate
+    monkeypatch.setenv("BACH_HOST_INFERENCE_DIR", bad_value)
+    with pytest.raises(RuntimeError, match="BACH_HOST_INFERENCE_DIR"):
+        HostInferenceGate()
+
+
+def test_host_gate_override_accepts_missing_chain_without_creating_it(tmp_path, monkeypatch):
+    from hub._services.chat.host_inference_gate import HostInferenceGate
+    target = tmp_path / "native"
+    target.mkdir()
+    link = tmp_path / "redirect"
+    link.symlink_to(target, target_is_directory=True)
+    monkeypatch.setenv("BACH_HOST_INFERENCE_DIR", str(link / "gate"))
+    with pytest.raises(RuntimeError, match="BACH_HOST_INFERENCE_DIR"):
+        HostInferenceGate()
+    missing_chain = tmp_path / "absent" / "runtime" / "local-inference"
+    monkeypatch.setenv("BACH_HOST_INFERENCE_DIR", str(missing_chain))
+    assert HostInferenceGate().root == missing_chain
+    assert not missing_chain.exists()

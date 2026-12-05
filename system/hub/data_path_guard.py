@@ -23,10 +23,10 @@ from typing import Iterable
 # Same idea as SNAPSHOT_DENY in system/bin/harvest-local-commits.sh, extended by
 # the 14 path patterns from the leak finding.
 DATA_PATH_PATTERNS = tuple(re.compile(p) for p in (
-    r"\.(db|sqlite3?)(-wal|-shm|-journal)?$",            # databases
+    r"\.(db|sqlite[^/]*)(-wal|-shm|-journal)?$",           # databases
     r"^data/",                                             # top-level runtime data
     r"(^|/)data/temp/",                                    # temp dumps and scratch
-    r"(^|/)data/.*\.csv$",                                 # csv exports under data
+    r"\.csv$",                                             # csv exports outside explicit tests/fixtures/
     r"^system/data/[^/]*export",                           # system/data/*export*
     r"^system/data/inbox_",                                # mail rules, folder lists
     r"(^|/)inbox_config[^/]*\.json$",
@@ -35,18 +35,19 @@ DATA_PATH_PATTERNS = tuple(re.compile(p) for p in (
     r"(^|/)[^/]*dump[^/]*\.(json|jsonl|sql|txt|csv|tsv|db|log|xml|ya?ml|gz|zip|tar)$",
     r"(^|/)[^/.]*dump[^/.]*$",
     r"\.dump$",                                            # pg_dump, core.dump, heap.dump
-    r"(^|/)TO-DECIDE-USER",                                # user decisions
+    r"(^|/)TO-DECIDE",                                     # user/agent decision files
     r"(^|/)exports/",                                      # exports/**, system/exports/**
     r"(^|/)\.pytest_tmp/",
     r"(^|/)staging/(.+/)?backup/",
-    r"\.bak([._\-0-9]|$)",                                 # *.bak, *.bak.*, *.bak-*
+    r"\.bak([^/]*)$",                                      # *.bak, *.bak.*, *.bak-*, *.bak2
     r"^system/scripts/[^/]*(_output|out[0-9]*)\.txt$",     # ad-hoc query output
     r"[:\\]",                                              # Windows path used as file name
 ))
 
-# Tracked on main on purpose (release translations, placeholders).
+# Tracked on main on purpose (release translations, placeholders, explicit test fixtures).
 ALLOWED_PATHS = tuple(re.compile(p) for p in (
     r"^system/exports/translations/",
+    r"(^|/)tests/fixtures/",
     r"(^|/)\.gitkeep$",
 ))
 

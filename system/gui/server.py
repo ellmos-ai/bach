@@ -51,6 +51,7 @@ from hub.lang import t, get_lang
 from hub.theme import ThemeHandler
 from hub.task_audit import apply_task_field_changes, claim_task_atomic, GateReopenBlocked, LeaseRequired, normalize_task_tags
 from hub._services.chat.control_auth import get_control_api_auth_header
+from gui import control_runtime
 from gui.config import settings
 from gui.console import mount_console
 from gui.api.task_dates import (
@@ -219,6 +220,13 @@ def _startspine_runtime_dir() -> Path:
 
 
 def _chat_control_base_url() -> str | None:
+    # A GUI-owned Control listener belongs to this process and outranks any
+    # stale Startspine discovery or legacy fixed-port fallback.
+    managed_base_url = control_runtime.base_url()
+    if control_runtime.is_required():
+        return managed_base_url
+    if managed_base_url:
+        return managed_base_url
     discovery_path = _startspine_runtime_dir() / "discovery.json"
     try:
         discovery = json.loads(discovery_path.read_text(encoding="utf-8"))
@@ -1213,6 +1221,39 @@ async def lifespan(app: FastAPI):
 
         print(f"[BACH GUI] Financial-Tabellen nicht initialisiert: {type(exc).__name__}")
 
+    control_server = None
+    control_thread = None
+    if control_runtime.is_required():
+        try:
+            from hub._services.chat.telegram_chat import start_control_api
+
+            control_server = start_control_api(
+                bind_host="127.0.0.1",
+                port=0,
+                reconcile_startup=False,
+                start_startup_monitor=False,
+                require_auth_all=True,
+                strict_startup=True,
+            )
+            if control_server is None:
+                raise RuntimeError("embedded Control listener failed to start")
+            control_thread = getattr(control_server, "control_thread", None)
+            if control_thread is None:
+                raise RuntimeError("embedded Control listener has no owner thread")
+            import secrets
+
+            control_runtime.start(control_server, control_thread, secrets.token_urlsafe(32))
+            print(f"[BACH GUI] Embedded Control bereit auf {control_server.server_address[0]}:{control_server.server_port}")
+        except Exception:
+            if control_server is not None:
+                try:
+                    control_server.shutdown()
+                finally:
+                    control_server.server_close()
+                    if control_thread is not None:
+                        control_thread.join(timeout=5.0)
+            raise
+
 
 
     # File Watcher für Live-Updates (Phase 4.3)
@@ -1297,23 +1338,35 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        report_cleanup.cancel()
         try:
-            await report_cleanup
-        except asyncio.CancelledError:
-            pass
-        if _report_workflow_service is not None:
-            _report_workflow_service.reap_web_sessions(closing=True)
-
-
-
-    # Cleanup
-
-    if file_watcher:
-
-        file_watcher.stop()
-
-        print(f"[BACH GUI] File-Watcher gestoppt")
+            report_cleanup.cancel()
+            try:
+                await report_cleanup
+            except asyncio.CancelledError:
+                pass
+            if _report_workflow_service is not None:
+                _report_workflow_service.reap_web_sessions(closing=True)
+        finally:
+            try:
+                if file_watcher:
+                    file_watcher.stop()
+                    print(f"[BACH GUI] File-Watcher gestoppt")
+            finally:
+                if control_server is not None:
+                    control_runtime.stop(control_server)
+                    try:
+                        control_server.shutdown()
+                    except Exception as exc:
+                        print(f"[BACH GUI] Embedded Control-Shutdown fehlgeschlagen: {type(exc).__name__}")
+                    finally:
+                        try:
+                            control_server.server_close()
+                        except Exception as exc:
+                            print(f"[BACH GUI] Embedded Control-Close fehlgeschlagen: {type(exc).__name__}")
+                        if control_thread is not None:
+                            control_thread.join(timeout=5.0)
+                            if control_thread.is_alive():
+                                print("[BACH GUI] Embedded Control-Thread beendet nicht innerhalb des Zeitlimits")
 
     print(f"[BACH GUI] Server beendet.")
 
@@ -1781,6 +1834,7 @@ class DeviceAuthMiddleware(BaseHTTPMiddleware):
         "/api/modules/list",
         "/api/modules/surfaces",
         "/api/financial/summary",
+        "/api/financial/wishlist",
         "/api/life/overview",
         "/api/automations",
     }
@@ -1868,15 +1922,15 @@ class DeviceAuthMiddleware(BaseHTTPMiddleware):
             request.state.device = device
             return await call_next(request)
 
-        # A separate service credential may reach only the four exact result
+        # A separate service credential may reach only the exact result
         # routes. The handler verifies its scoped identity and revision in BACH.
         service_id = request.headers.get("X-BACH-Result-Service-ID")
         service_token = request.headers.get("X-BACH-Result-Service")
         if service_id is not None or service_token is not None:
             import re
-            match = re.fullmatch(r"/api/tasks/[1-9][0-9]*/result(?:/history|/correction|/accept)?", path)
+            match = re.fullmatch(r"/api/tasks/[1-9][0-9]*/result(?:/history|/document|/correction|/accept)?", path)
             allowed_methods = {
-                "/result": {"GET"}, "/result/history": {"GET"},
+                "/result": {"GET"}, "/result/history": {"GET"}, "/result/document": {"GET"},
                 "/result/correction": {"POST"}, "/result/accept": {"POST"},
             }
             suffix = path[path.find("/result"):]
@@ -1906,10 +1960,12 @@ class DeviceAuthMiddleware(BaseHTTPMiddleware):
                 or path == "/api/mounts" or path.startswith("/api/mounts/")
                 or path == "/api/artifacts" or path.startswith("/api/artifacts/")
                 or path == "/api/artefakte"
-                or path in {"/api/system/cluster-cockpit", "/api/system/fackel", "/api/system/models/tuning"}
+                or path in {"/api/system/cluster-cockpit", "/api/system/fackel",
+                            "/api/system/models/tuning", "/api/system/models/resource-reserve"}
                 or path == "/api/agent-triggers" or path.startswith("/api/agent-triggers/")
                 or path == "/api/system/core-agents" or path.startswith("/api/system/core-agents/")
                 or path == "/api/system/core-prompts" or path.startswith("/api/system/core-prompts/")
+                or path == "/api/system/worker-queue"
                 or path == "/api/system/worker-policy"
                 or path == "/api/system/task-lease-settings"
                 or path == "/api/system/task-resolver-settings"
@@ -1988,8 +2044,12 @@ class SharedGUIReleaseMiddleware(BaseHTTPMiddleware):
                     verify_installed_dist,
                 )
                 kit = get_pinned_kit_manifest()
-                dist = verify_installed_dist(ASTRO_DIST_DIR, expected_commit=kit.get("pinned_source_commit"),
-                                             requested_page=page)
+                dist = await asyncio.to_thread(
+                    verify_installed_dist,
+                    ASTRO_DIST_DIR,
+                    expected_commit=kit.get("pinned_source_commit"),
+                    requested_page=page,
+                )
                 trusted = (kit.get("verified") is True and dist.get("verified") is True
                            and type(kit.get("expected_page_count")) is int
                            and dist.get("page_count") == kit["expected_page_count"])
@@ -2079,6 +2139,8 @@ try:
     app.include_router(model_sockets_router)
     from gui.api.agent_history import router as agent_history_router
     app.include_router(agent_history_router)
+    from gui.api.merge_agent_preflight import router as merge_agent_preflight_router
+    app.include_router(merge_agent_preflight_router)
     from gui.api.docs_maintenance import router as docs_maintenance_router
     app.include_router(docs_maintenance_router)
     app.include_router(prompt_router)
@@ -2138,7 +2200,7 @@ async def get_gui_capabilities():
     """Describe registered GUI adapters without inventing runtime availability."""
     from datetime import datetime, timezone
     from gui.branding import read_gui_brand
-    from hub._services.gui_contract_service import get_pinned_kit_manifest, verify_installed_dist
+    from hub._services.gui_contract_service import get_pinned_kit_manifest, verify_pinned_dist
 
     observed = datetime.now(timezone.utc).isoformat()
     registered_paths = {getattr(route, "path", None) for route in app.routes}
@@ -2164,7 +2226,7 @@ async def get_gui_capabilities():
         }
 
     kit_manifest = get_pinned_kit_manifest()
-    dist_info = verify_installed_dist(ASTRO_DIST_DIR, expected_commit=kit_manifest.get("pinned_source_commit"))
+    dist_info = verify_pinned_dist(ASTRO_DIST_DIR, kit_manifest)
     expected_pages = kit_manifest.get("expected_page_count")
     is_kit_verified = bool(
         kit_manifest.get("verified")
@@ -2204,10 +2266,10 @@ async def get_gui_capabilities():
 @app.get("/api/gui/kit-manifest")
 async def get_gui_kit_manifest():
     """Return pinned kit manifest and verification status for ellmos-system-gui (GUX-001)."""
-    from hub._services.gui_contract_service import get_pinned_kit_manifest, verify_installed_dist
+    from hub._services.gui_contract_service import get_pinned_kit_manifest, verify_pinned_dist
 
     manifest = get_pinned_kit_manifest()
-    dist_info = verify_installed_dist(ASTRO_DIST_DIR, expected_commit=manifest.get("pinned_source_commit"))
+    dist_info = verify_pinned_dist(ASTRO_DIST_DIR, manifest)
     return {
         **manifest,
         "installed_dist": dist_info,
@@ -2573,6 +2635,21 @@ async def api_tasks_meta():
         }
     except Exception as e:
         return {"success": False, "error": public_error_message()}
+
+
+@app.get("/api/system/worker-queue")
+def api_worker_queue_summary():
+    """Authenticated body-free inventory from the local canonical task selector."""
+    from hub._services.task_lease_client import LeaseProtocolError, TaskLeaseClient
+
+    try:
+        client = TaskLeaseClient(db_path=BACH_DB)
+        return client.task_inventory_summary()
+    except (LeaseProtocolError, sqlite3.Error, OSError):
+        raise HTTPException(
+            status_code=503,
+            detail="Der lokale Aufgabenbestand kann derzeit nicht verlässlich gelesen werden.",
+        ) from None
 
 @app.get("/api/tasks")
 async def api_get_tasks(
@@ -3062,6 +3139,29 @@ async def read_task_result(task_id: int, request: Request):
     return data
 
 
+@app.get("/api/tasks/{task_id}/result/document")
+async def download_task_result_document(task_id: int, request: Request):
+    """Download the exact canonical worker result as a Markdown attachment."""
+    data = await read_task_result(task_id, request)
+    record = data.get("result")
+    if not isinstance(record, dict) or type(record.get("result_id")) is not int:
+        raise HTTPException(status_code=404, detail="Kein kanonisches Worker-Ergebnis vorhanden")
+    if record.get("reason") not in {"awaiting_review", "accepted"}:
+        raise HTTPException(status_code=409, detail="Ergebnis ist nicht mehr aktuell")
+    result_id = record["result_id"]
+    text = record.get("result")
+    digest = record.get("result_sha256")
+    if record.get("task_id") != task_id or result_id <= 0 or not isinstance(text, str):
+        raise HTTPException(status_code=409, detail="Ergebnisbeleg ist unvollständig")
+    body = text.encode("utf-8")
+    if hashlib.sha256(body).hexdigest() != digest:
+        raise HTTPException(status_code=409, detail="Ergebnis-Hash stimmt nicht")
+    return Response(body, media_type="text/markdown",
+                    headers={"Content-Disposition": f'attachment; filename="task-{task_id}-result-{result_id}.md"',
+                             "X-Content-SHA256": digest, "Cache-Control": "no-store",
+                             "X-Content-Type-Options": "nosniff"})
+
+
 @app.get("/api/tasks/{task_id}/result/history")
 async def read_task_result_history(task_id: int, request: Request, before_event_id: int | None = None, limit: int = 20):
     from hub._services.task_result_service import (
@@ -3265,6 +3365,71 @@ async def reopen_legacy_review_task(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={
             "code": "legacy_review_request_invalid", "message": str(exc),
+        }) from None
+
+
+
+@app.get("/api/tasks/{task_id}/review-requeue/eligibility")
+async def review_task_requeue_eligibility_read(task_id: int, request: Request):
+    """Personal correction-owner observation; the writer rechecks every preimage."""
+    from hub._services.review_task_requeue import review_requeue_eligibility
+    from hub._services.task_result_service import ResultConflict, ResultPermissionDenied
+
+    operator_token = request.headers.get("X-BACH-Result-Operator", "")
+
+    def run():
+        conn = get_bach_db()
+        try:
+            return review_requeue_eligibility(conn, task_id, operator_token=operator_token)
+        finally:
+            conn.close()
+
+    try:
+        import asyncio
+        return await asyncio.to_thread(run)
+    except ResultPermissionDenied as exc:
+        raise HTTPException(status_code=403, detail={
+            "code": "result_operator_correction_scope_required", "message": str(exc),
+        }) from None
+    except ResultConflict as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": "review_requeue_eligibility_unavailable", "message": str(exc),
+        }) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={
+            "code": "review_requeue_request_invalid", "message": str(exc),
+        }) from None
+
+
+@app.post("/api/tasks/{task_id}/review-requeue")
+async def review_task_requeue_write(task_id: int, body: dict, request: Request):
+    """Single-task atomic CAS; preserve the prior result and its history."""
+    from hub._services.review_task_requeue import requeue_review_task
+    from hub._services.task_result_service import ResultConflict, ResultPermissionDenied
+
+    operator_token = request.headers.get("X-BACH-Result-Operator", "")
+
+    def run():
+        conn = get_bach_db()
+        try:
+            return requeue_review_task(conn, task_id, body, operator_token=operator_token)
+        finally:
+            conn.close()
+
+    try:
+        import asyncio
+        return await asyncio.to_thread(run)
+    except ResultPermissionDenied as exc:
+        raise HTTPException(status_code=403, detail={
+            "code": "result_operator_correction_scope_required", "message": str(exc),
+        }) from None
+    except ResultConflict as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": "review_requeue_changed_reload", "message": str(exc),
+        }) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={
+            "code": "review_requeue_request_invalid", "message": str(exc),
         }) from None
 
 
@@ -6307,6 +6472,10 @@ async def life_page():
 @app.get("/api/health")
 async def get_api_health():
     """Kanonischer Health-Endpunkt für Shared-GUI-Runtime und Smoke-Tests (#3744)."""
+    if control_runtime.is_required():
+        if not control_runtime.is_ready():
+            raise HTTPException(status_code=503, detail={"status": "unavailable", "control": "required"})
+        return {"status": "ok", "control": "ready"}
     return {"status": "ok"}
 
 
@@ -6325,6 +6494,27 @@ async def get_life_providers():
     # Fail-closed: nur wenn ein tatsächlicher Startvertrag oder verifizierter Prozess existiert
     routinika_installed = False
     uptoday_installed = False
+    from hub._services.life_overview_service import get_health_energy_summary
+    health_summary = get_health_energy_summary()
+    health_source = health_summary.get("data_source", "unavailable")
+    if health_source == "measured":
+        health_block = {
+            "available": True,
+            "status": "measured",
+            "message": "Lokaler Zero-PII-Gesundheits-Adapter aktiv (nur numerische Aggregate und ISO-Daten; Klartext-Befunde bleiben lokal).",
+        }
+    elif health_source == "empty_configured":
+        health_block = {
+            "available": False,
+            "status": "empty_configured",
+            "message": "Zero-PII-Gesundheits-Adapter bereit; noch keine lokale Datenbank unter ~/.ellmos/health/store.db (MEDIZIN_STORE) angelegt. Klartext-Befunde werden nur lokal über /medizin-daten (CLI) verwaltet.",
+        }
+    else:
+        health_block = {
+            "available": False,
+            "status": "unavailable",
+            "message": "Lokaler Gesundheits-Store nicht verfügbar oder durch Cloud-Sync-Schutz blockiert.",
+        }
     return {
         "routinika": {
             "available": routinika_installed,
@@ -6338,11 +6528,7 @@ async def get_life_providers():
             "status": "available" if uptoday_installed else "in_progress",
             "message": "UpToday Web verfügbar" if uptoday_installed else "Für UpToday ist keine installierte Web-Oberfläche mit verifiziertem Startvertrag belegt."
         },
-        "health": {
-            "available": False,
-            "status": "in_progress",
-            "message": "Die bisherige Gesundheitsansicht enthält nur geplante Funktionen. Für Vitalwerte, Arzttermine und Medikamente fehlen ein geprüfter Fachadapter, ein Datenvertrag und ein Gerätezugriffsvertrag. Hier werden keine Gesundheitsdaten gelesen oder angezeigt."
-        },
+        "health": health_block,
         "balance": {
             "available": False,
             "status": "in_progress",
@@ -6368,6 +6554,16 @@ async def get_financial_summary_endpoint():
         from hub._services.life_overview_service import get_financial_summary
         return get_financial_summary(BACH_DB)
     except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": public_error_message()})
+
+
+@app.get("/api/financial/wishlist")
+async def get_financial_wishlist_endpoint():
+    """Return measured, PII-scrubbed consumer wishlist & savings snapshot (U3A)."""
+    try:
+        from hub._services.life_overview_service import get_financial_wishlist
+        return get_financial_wishlist(BACH_DB)
+    except Exception:
         return JSONResponse(status_code=500, content={"error": public_error_message()})
 
 
@@ -6648,7 +6844,11 @@ async def logs_page():
 
 @app.get("/chat", response_class=HTMLResponse, tags=["shared-gui"])
 async def chat_page():
-    """Buddha Chat Seite."""
+    """Serve the shared chat when present, with the BACH template as fallback."""
+    shared_chat = ASTRO_DIST_DIR / "chat.html"
+    if shared_chat.is_file():
+        return FileResponse(shared_chat)
+
     chat_file = TEMPLATES_DIR / "chat.html"
     if chat_file.exists():
         return FileResponse(chat_file)
@@ -18669,7 +18869,7 @@ except Exception as _ug_exc:  # noqa: BLE001 — Mount-Fehler duerfen BACH nie s
 
 
 
-def run_server(host: str = "127.0.0.1", port: int = 8000):
+def run_server(host: str = "127.0.0.1", port: int = 8000, *, with_control: bool = False):
 
     """Startet den Server."""
 
@@ -18688,6 +18888,13 @@ def run_server(host: str = "127.0.0.1", port: int = 8000):
 
         print(f"[BACH GUI] API-Docs: http://{host}:{port}/docs")
 
+        control_runtime.configure_required(with_control)
+        if with_control:
+            # telegram_chat.load_config() uses this explicit profile to avoid
+            # reading Telegram tokens or connector files for Control-only use.
+            os.environ["BACH_CONTROL_ONLY"] = "1"
+        else:
+            os.environ.pop("BACH_CONTROL_ONLY", None)
         uvicorn.run(app, host=host, port=port)
 
     except ImportError:
@@ -18709,8 +18916,10 @@ if __name__ == "__main__":
 
     parser.add_argument("--port", type=int, default=8000, help="Port (default: 8000)")
 
+    parser.add_argument("--with-control", action="store_true", help="Start the native BACH Control API inside this GUI process")
+
     args = parser.parse_args()
 
 
 
-    run_server(args.host, args.port)
+    run_server(args.host, args.port, with_control=args.with_control)

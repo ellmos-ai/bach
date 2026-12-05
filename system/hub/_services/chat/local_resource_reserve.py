@@ -13,6 +13,9 @@ import json
 import os
 import re
 import shutil
+import stat
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -55,8 +58,28 @@ def runtime_root() -> Path:
     return Path(os.environ.get("BACH_RUNTIME_DIR") or Path.home() / ".bach/runtime").expanduser().resolve()
 
 
+def check_private_path(path: Path) -> None:
+    """Reject synced locations and filesystem aliases before resolving them."""
+    if path.drive.startswith("\\\\"):
+        raise ValueError("network runtime")
+    for candidate in (path, *path.parents):
+        if candidate.name.lower().startswith("onedrive"):
+            raise ValueError("cloud-synced runtime")
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or candidate == path and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)):
+            raise ValueError("non-private policy path")
+
+
 def policy_path() -> Path:
-    return runtime_root() / "local-inference/resource-reserve.json"
+    configured = Path(os.environ.get("BACH_RUNTIME_DIR") or Path.home() / ".bach/runtime")
+    path = Path(os.path.abspath(configured.expanduser())) / "local-inference/resource-reserve.json"
+    check_private_path(path)
+    return path
 
 
 def _integer(raw, low, high):
@@ -167,12 +190,9 @@ def _unique_object(pairs):
     return result
 
 
-def read_policy():
-    path = policy_path()
-    if any(part.lower().startswith("onedrive") for part in path.parts):
-        raise ValueError("cloud-synced runtime")
-    if any(part.is_symlink() for part in (path, *path.parents)):
-        raise ValueError("symlink policy")
+def read_policy_document(path: Path):
+    """Return the validated policy and its exact bytes when it exists."""
+    check_private_path(path)
     try:
         with path.open("rb") as handle:
             data = handle.read(_MAX_POLICY + 1)
@@ -180,7 +200,48 @@ def read_policy():
         return None, None
     if len(data) > _MAX_POLICY:
         raise ValueError("oversized reserve policy")
-    return validate_policy(json.loads(data, object_pairs_hook=_unique_object)), hashlib.sha256(data).hexdigest()
+    return validate_policy(json.loads(data, object_pairs_hook=_unique_object)), data
+
+
+def read_policy():
+    policy, data = read_policy_document(policy_path())
+    return policy, hashlib.sha256(data).hexdigest() if data is not None else None
+
+
+def encode_policy(raw):
+    """Validate writes against the same schema and size limit as admission."""
+    payload = (json.dumps(validate_policy(raw), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(payload) > _MAX_POLICY:
+        raise ValueError("oversized reserve policy")
+    return payload
+
+
+@contextmanager
+def reserve_settings_lock(path: Path):
+    """Serialize all cooperating tuning and policy writers across processes."""
+    from filelock import FileLock
+
+    check_private_path(path)
+    marker = path.with_name(path.name + ".write.lock")
+    check_private_path(marker)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(marker, timeout=2):
+        check_private_path(path)
+        yield
+
+
+def write_atomic(path: Path, payload: bytes) -> None:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _data_roots():

@@ -2122,16 +2122,26 @@ class TaskHandler(BaseHandler):
         generation = row["claim_result_generation"]
         if not generation:
             return False, f"[ERROR] Task {task_id}: keine result_generation im Lease — bitte beim take --result-generation angeben"
+        from hub._services.task_lease import cooldown_scope_for_lease
         from hub._services.task_lease_client import TaskLeaseClient, LeaseError, LeaseDeniedError
+        db = self._get_db()
+        try:
+            # Nach einer 429-Rueckgabe bindet der Server die Abgabe an den Scope der eigenen Lease.
+            scope = cooldown_scope_for_lease(db, task_id, row["claim_id"], fence)
+        finally:
+            db.close()
         try:
             with TaskLeaseClient.for_task_db(self._get_db) as client:
                 client.submit_result(
                     task_id, lease_id=row["claim_id"], fence=fence, task_version=task_version,
-                    generation=generation, result=result_text,
+                    generation=generation, result=result_text, cooldown_scope_id=scope,
                 )
             return True, f"[OK] Task {task_id} Ergebnis zur Abnahme eingereicht (Status review, Fence {fence})"
         except LeaseDeniedError as e:
-            return False, f"[CONFLICT] Task {task_id}: {e.reason}"
+            hint = ""
+            if scope is not None and e.reason == "completion_guard":
+                hint = " (nach einer 429-Rueckgabe muss sich das Ergebnis gegenueber der letzten Abgabe aendern)"
+            return False, f"[CONFLICT] Task {task_id}: {e.reason}{hint}"
         except LeaseError as e:
             return False, f"[ERROR] {e}"
 

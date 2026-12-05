@@ -100,8 +100,19 @@ def parse_contract(raw):
         if not isinstance(item, dict):
             return None
         kind = item.get("kind")
+        if type(kind) is not str:
+            return None
         if kind == "result_min_chars":
             if set(item) != {"kind", "min_chars"} or type(item["min_chars"]) is not int or not 1 <= item["min_chars"] <= 3000:
+                return None
+        elif kind in {"result_contains_text", "result_exact_text"}:
+            if (set(item) != {"kind", "text"} or type(item["text"]) is not str
+                    or not item["text"].strip() or len(item["text"]) > 3000
+                    or "\x00" in item["text"]):
+                return None
+            try:
+                item["text"].encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
                 return None
         elif kind == "git_blob_sha256":
             if (set(item) != {"kind", "path", "sha256"}
@@ -131,11 +142,22 @@ def evaluate_contract(raw, *, result, snapshot, repo_root=None, worktrees_dir=No
     contract = parse_contract(raw)
     if contract is None:
         return {"availability": "unavailable", "reason": "contract_invalid", "met": False}
-    if not isinstance(result, str) or not isinstance(snapshot, dict) or snapshot.get("availability") != "available":
+    has_git_criterion = any(item["kind"] == "git_blob_sha256" for item in contract["criteria"])
+    if has_git_criterion and (not isinstance(snapshot, dict) or snapshot.get("availability") != "available"):
         return {"availability": "unavailable", "reason": "contract_scope_unavailable", "met": False}
+    if not isinstance(result, str):
+        return {"availability": "unavailable", "reason": "contract_scope_unavailable" if has_git_criterion else "contract_result_unavailable", "met": False}
     for index, item in enumerate(contract["criteria"]):
         if item["kind"] == "result_min_chars":
             if len(result.strip()) < item["min_chars"]:
+                return {"availability": "available", "reason": "criterion_failed", "criterion_index": index, "met": False}
+            continue
+        if item["kind"] == "result_contains_text":
+            if item["text"] not in result:
+                return {"availability": "available", "reason": "criterion_failed", "criterion_index": index, "met": False}
+            continue
+        if item["kind"] == "result_exact_text":
+            if item["text"] != result:
                 return {"availability": "available", "reason": "criterion_failed", "criterion_index": index, "met": False}
             continue
         # The registered task tree, not a worker-supplied path, selects Git.

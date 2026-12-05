@@ -196,6 +196,59 @@ def test_pb7_modules_surfaces_matrix_contract() -> None:
     assert robotics.get("integration_status") == "demo"
 
 
+def test_pb7_projects_only_unambiguous_manifest_metadata(tmp_path, monkeypatch):
+    def manifest(root, folder, module_id, surfaces, languages):
+        path = root / folder / "ellmos-module.v2.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({
+            "schema": "ellmos.module.v2",
+            "id": module_id,
+            "ui": {"agent_only": False, "surfaces": surfaces},
+            "languages": languages,
+        }), encoding="utf-8")
+
+    source = tmp_path / "source"
+    second = tmp_path / "second"
+    manifest(source, "task-master", "task-master", ["/tasks", "/modules"],
+             ["de", "en", "de", "bad language"])
+    manifest(source, "doc-keeper", "different-id", ["/wrong"], ["fr"])
+    monkeypatch.setenv("BACH_OCEAN_ROOTS", json.dumps([str(source)]))
+    rows = get_module_surfaces_matrix()["modules"]
+    assert rows["task-master"]["surface_source"] == "module_manifest"
+    assert rows["task-master"]["ui"]["surfaces"] == ["/tasks", "/modules"]
+    assert rows["task-master"]["declared_languages"] == ["de", "en"]
+    assert rows["doc-keeper"]["surface_source"] == "ocean_matrix"
+    assert "declared_languages" not in rows["doc-keeper"]
+
+    manifest(second, "task-master", "task-master", ["/conflicting"], ["fr"])
+    monkeypatch.setenv("BACH_OCEAN_ROOTS", json.dumps([str(source), str(second)]))
+    fallback = get_module_surfaces_matrix()["modules"]["task-master"]
+    assert fallback["surface_source"] == "ocean_matrix"
+    assert "declared_languages" not in fallback
+    assert fallback["integration_status"] == rows["task-master"]["integration_status"]
+
+
+def test_pb7_fallback_matrix_includes_open_ocean_connectors_and_lock_master(monkeypatch, tmp_path):
+    """Verify BACH fallback surface matrix stays aligned with open-ocean module-surfaces.v1.json."""
+    import hub._services.life_overview_service as svc
+
+    original_is_file = svc.Path.is_file
+
+    def _hide_ocean_matrix(self: Path) -> bool:
+        if self.name == "module-surfaces.v1.json":
+            return False
+        return original_is_file(self)
+
+    monkeypatch.setattr(svc.Path, "is_file", _hide_ocean_matrix)
+    monkeypatch.setenv("BACH_OCEAN_ROOTS", json.dumps([str(tmp_path / "empty")]))
+
+    modules = svc.get_module_surfaces_matrix()["modules"]
+    assert modules["open-ocean"]["ui"]["surfaces"] == ["/system/ocean", "/modules"]
+    assert modules["open-ocean"]["agent_only"] is False
+    assert modules["connectors"]["ui"]["surfaces"] == ["/connectors"]
+    assert modules["lock-master"]["ui"]["surfaces"] == ["/governance/sperren"]
+
+
 # ── PB-12 CONTRACT TESTS (DATA-SOURCE=MEASURED) ──
 
 def test_pb12_financial_summary_measured(test_db: Path) -> None:
@@ -296,14 +349,13 @@ def test_pb12_life_overview_measured(test_db: Path) -> None:
     assert routines.get("active") == 2
     assert routines.get("due_today") == 2
 
-    # 3. Health & Energy (SpoonCheck local-only)
-    health = overview.get("health_energy", {})
-    assert health.get("data_source") == "measured"
-    assert health.get("local_only") is True
-    spoon_budget = health.get("spoon_budget", {})
-    assert spoon_budget.get("spoons_total") == 12
-    assert isinstance(spoon_budget.get("spoons_remaining"), int)
-    assert spoon_budget.get("status") in ("balanced", "rest_recommended")
+    # 3. Health & Energy (Zero-PII local-only adapter U4A)
+    health = overview["health_energy"]
+    assert health["data_source"] == "empty_configured"
+    assert health["local_only"] is True
+    assert health["zero_pii"] is True
+    assert health["reason_code"] == "health_store_not_created_yet"
+    assert health["spoon_budget"] is None
 
     # 4. Tasks & Sequences (MarbleRun)
     tasks_seq = overview.get("tasks_sequences", {})
@@ -314,6 +366,15 @@ def test_pb12_life_overview_measured(test_db: Path) -> None:
 
 
 # ── PB-12 PRIVACY & PII REDACTION TEST ──
+
+def test_pb12_missing_health_adapter_does_not_open_task_database(tmp_path):
+    database = tmp_path / "not-created.db"
+    res = get_health_energy_summary(database)
+    assert res["data_source"] == "empty_configured"
+    assert res["zero_pii"] is True
+    assert res["reason_code"] == "health_store_not_created_yet"
+    assert not database.exists()
+
 
 def test_pb12_privacy_guard_no_pii_in_logs_or_errors(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """Verify that synthetic PII (IBAN, email, diagnosis, names) in DB rows is never logged."""

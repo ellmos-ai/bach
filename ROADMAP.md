@@ -17,8 +17,8 @@
 Mit dem GUI-Meilenstein `v3.15.0` (*„BACH fließt ins Meer – gemeinsame GUI“*, Pin `ellmos-system-gui 0.2.30` @ `1277f0afc6e5`) und dem Architektur-Meilenstein **`v3.15.0-ocean-stack-m1`** ist die in Abschnitt *„Aktueller Transformationsrahmen: OCEAN als Nachfolgerlinie“* beschriebene Konvergenz produktiv im Code verankert:
 
 1. **Zentrale Ocean-Stack-Consumer-Brücke (`system/hub/_services/ocean_stack_bridge.py`):**
-   - BACH konsumiert die herausgelösten und neuen Ocean-Module direkt als gebrandeter Teil-OS-Stack (`stack_role: "branded_partial_os_stack_of_ocean"`, Live-Status über `GET /api/ocean/stack-bindings`).
-   - **11 aktiv gebundene Ocean-Seams:**
+   - BACH konsumiert die herausgelösten und neuen Ocean-Module direkt als gebrandeter Teil-OS-Stack (`stack_role: "branded-partial-os-stack-of-ocean"`, Live-Status über `GET /api/ocean/stack-bindings`).
+   - **11 aktive Modulbindungen zum Meilenstein:**
      1. `ocean-resources`: `RAMDistributor` & `WatchdogHysteresisPolicy` über `ocean_resources_adapter.evaluate_ocean_ram_admission()` (#2441 — löst das frühere Fackel-/Compute-Lock-Problem aus dem Programm *„Modell-Backend = das Herz von BACH“*).
      2. `task-master` (`taskplan`): `TaskLeaseManager` (`claim`, `heartbeat`, `release`, `sweep_expired`) über `taskplan_bridge.execute_taskplan_lease()` sowie gemeinsames CLI `bach.py task` / `ocean.py task` (#2096, #2124 — führt den *TASKPLAN-Cutover* fort; ATI-Datenbank wird stillgelegt).
      3. `ellmos-worker`: Multi-Repo-Arbeitsbaum- und Schreibschutzvertrag für alle Ocean-Modulrepos (`open-ocean/tools/worker_worktree_policy.py`, #2577).
@@ -31,7 +31,7 @@ Mit dem GUI-Meilenstein `v3.15.0` (*„BACH fließt ins Meer – gemeinsame GUI�
      10. `governance-bridge`: Governance-Audit, Task-Assignees und Task-Result-Projektion (`open-ocean/tools/governance_bridge.py`, #2094, #2097, #2098).
      11. `doc-keeper`: Dokumentations-Qualitätswächter (`doc_keeper`).
 2. **Verbindlicher Deprecation-Mechanismus (`@deprecated_legacy_bach("<canonical-ocean-module>")`):**
-   - Abgelöste BACH-interne Klassen (`OceanRamDistributor`, `BundledTaskPlanClient`) sind mit `@deprecated_legacy_bach(...)` dekoriert (`__bach_deprecated__ = True`, `DeprecationWarning`) und in [`DEPRICATED.md`](DEPRICATED.md) dokumentiert.
+   - Abgelöste BACH-interne Klassen (`OceanRamDistributor`, `BundledTaskPlanClient`) sind mit `@deprecated_legacy_bach(...)` dekoriert (`__ocean_deprecated__ = True`) und in [`DEPRICATED.md`](DEPRICATED.md) dokumentiert. Beim Aufruf wird `DeprecationWarning` nur mit `BACH_WARN_DEPRECATED=1` ausgelöst.
    - Die verbleibenden **54 `OCEAN-TRANSFER`-Tasks (`#1854`–`#1916`)** werden schrittweise nach demselben 3-Stufen-Muster (*Ocean-Seam aktivieren → BACH-Altcode `@deprecated_legacy_bach` → nach Paritätsabnahme entfernen*) umgesetzt.
 3. **Aktualisierung älterer Roadmap-Stränge in diesem Dokument:**
    - **Programm „Modell-Backend = das Herz von BACH“ (unten ab Z. 860):** Die offenen Punkte vom 13.09.2026 sind entschieden und modular aufgeteilt: Besetzung/Autorisierung in `agents-heart` + `persona-routing`, Vorlagen in `agent-library`, Ressourcen/RAM-Distributor in `ocean-resources`, atomarer Task-Claim in SALT (`task_lease.py` / `taskplan.lease`) und Single-Writer-Schutz in Polarstern (`resource_lease.py`).

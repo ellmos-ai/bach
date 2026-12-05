@@ -18,6 +18,9 @@ MIN_429_COOLDOWN_SECONDS = 1.0
 MAX_429_COOLDOWN_SECONDS = 3600.0
 
 
+OPENROUTER_429_RETURN_REASON = "backend_error:openrouter:rate_limited:429"
+
+
 class RateLimitCooldownError(ValueError):
     """Raised when a 429 cooldown or result-revision binding is invalid or stale."""
 
@@ -144,6 +147,17 @@ def bind_post_cooldown_submission(
         if not isinstance(previous_session_scope_id, str) or not previous_session_scope_id.strip():
             raise RateLimitCooldownError("previous_session_scope_id must be a non-empty string")
         previous_session_scope_id = previous_session_scope_id.strip()
+
+    if previous_claim_fence is not None and (
+        type(previous_claim_fence) is not int or previous_claim_fence <= 0
+    ):
+        raise RateLimitCooldownError("previous_claim_fence must be a positive integer")
+    if previous_result_sha256 is not None and (
+        not isinstance(previous_result_sha256, str)
+        or len(previous_result_sha256) != 64
+        or any(char not in "0123456789abcdef" for char in previous_result_sha256)
+    ):
+        raise RateLimitCooldownError("previous_result_sha256 must be a SHA-256 hex digest")
 
     digest = hashlib.sha256(result_text.encode("utf-8")).hexdigest()
     if previous_result_sha256 is not None and digest == previous_result_sha256:

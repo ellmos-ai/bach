@@ -68,7 +68,15 @@ from hub._services.cognitive_service import (
     list_denkarium_entries,
 )
 
+from .installer_profile_preview import router as installer_profile_preview_router
+
 router = APIRouter(prefix="/api", tags=["unified"])
+# Register the installer preview routes directly: a nested include_router would leave
+# a non-route entry in router.routes on newer FastAPI, and callers iterate those routes.
+for _installer_route in installer_profile_preview_router.routes:
+    router.add_api_route(_installer_route.path, _installer_route.endpoint,
+                         methods=sorted(_installer_route.methods), name=_installer_route.name,
+                         tags=_installer_route.tags)
 _COMPARE_RACE_LOCK = asyncio.Lock()
 
 try:
@@ -5151,6 +5159,39 @@ async def get_local_model_tuning(request: Request):
     return await asyncio.to_thread(_build_local_model_tuning_overview)
 
 
+async def _local_model_resource_settings(model, payload=None):
+    from hub._services.llm.resource_reserve_settings import (
+        ReserveSettingsConflict,
+        ReserveSettingsUnavailable,
+        model_resource_settings,
+    )
+
+    try:
+        return await model_resource_settings(model, payload=payload)
+    except ReserveSettingsConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ReserveSettingsUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(503, "Die lokale Ressourcenreserve konnte nicht gespeichert werden.") from exc
+
+
+@router.get("/system/models/resource-reserve")
+async def get_local_model_resource_settings(request: Request, model: str):
+    """Preview installed Ollama metadata and the current reserve policy without writes."""
+    _require_memory_device(request)
+    return await _local_model_resource_settings(model)
+
+
+@router.put("/system/models/resource-reserve")
+async def update_local_model_resource_settings(request: Request, payload: Dict[str, Any] = Body(...)):
+    """Save explicit host and model budgets against a fresh authenticated preview."""
+    _require_memory_device(request)
+    return await _local_model_resource_settings(payload.get("model"), payload)
+
+
 @router.put("/system/models/tuning")
 async def update_local_model_tuning(request: Request, payload: Dict[str, Any] = Body(default={})):
     """Save or reset a local model's `num_ctx` across config and reserve budget (#2972 / #4445)."""
@@ -5159,85 +5200,32 @@ async def update_local_model_tuning(request: Request, payload: Dict[str, Any] = 
     if not model or not _LOCAL_TUNING_MODEL_RE.fullmatch(model) or model.lower().endswith(":cloud"):
         raise HTTPException(status_code=400, detail="Ungültiger lokaler Modellname")
 
+    reset_to_default = payload.get("reset_to_default", False)
+    if not isinstance(reset_to_default, bool):
+        raise HTTPException(status_code=400, detail="reset_to_default muss true oder false sein")
+
     from hub._services.llm.model_tuning_resolver import (
-        apply_model_num_ctx_change,
-        resolve_effective_num_ctx,
+        update_model_num_ctx_settings,
         validate_num_ctx,
     )
 
-    cfg_path = _ollama_config_path()
-    reserve_path = None
     try:
-        from hub._services.chat.local_resource_reserve import policy_path
-
-        cand = policy_path()
-        if cand.is_file():
-            reserve_path = cand
-    except Exception:
-        reserve_path = None
-
-    reset_to_default = bool(payload.get("reset_to_default", False))
-    reserve_synced = False
-
-    if reset_to_default:
-        if cfg_path.is_file():
-            try:
-                raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                raw_cfg = {}
-            if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("models"), dict):
-                raw_cfg["models"].pop(model, None)
-                cfg_path.write_text(
-                    json.dumps(raw_cfg, indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
-                )
-        default_profile = resolve_effective_num_ctx(model)
-        if reserve_path is not None and reserve_path.is_file():
-            try:
-                raw_reserve = json.loads(reserve_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                raw_reserve = None
-            if isinstance(raw_reserve, dict) and isinstance(raw_reserve.get("models"), dict):
-                r_entry = raw_reserve["models"].get(model)
-                if isinstance(r_entry, dict) and r_entry.get("num_ctx") != default_profile["num_ctx_safe"]:
-                    r_entry["num_ctx"] = default_profile["num_ctx_safe"]
-                    reserve_path.write_text(
-                        json.dumps(raw_reserve, indent=2, ensure_ascii=False) + "\n",
-                        encoding="utf-8",
-                    )
-                    reserve_synced = True
-    else:
-        raw_ctx = payload.get("num_ctx")
-        try:
-            validated_ctx = validate_num_ctx(raw_ctx)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        receipt = apply_model_num_ctx_change(
-            model,
-            validated_ctx,
-            ollama_config_path=cfg_path,
-            reserve_policy_path=reserve_path,
+        num_ctx = None if reset_to_default else validate_num_ctx(payload.get("num_ctx"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        receipt = await asyncio.to_thread(
+            update_model_num_ctx_settings, model, num_ctx,
+            ollama_config_path=_ollama_config_path(), reset_to_default=reset_to_default,
         )
-        reserve_synced = bool(receipt.get("reserve_policy_synced"))
-
-    reserve_policy = None
-    try:
-        from hub._services.chat.local_resource_reserve import read_policy
-
-        reserve_policy, _ = read_policy()
-    except Exception:
-        reserve_policy = None
-    resolved = resolve_effective_num_ctx(
-        model,
-        ollama_config_path=cfg_path,
-        reserve_policy=reserve_policy,
-    )
+    except (OSError, ValueError) as exc:
+        raise HTTPException(503, "Der lokale Modellkontext konnte nicht gespeichert werden.") from exc
     return {
         "ok": True,
         "model": model,
         "reset_to_default": reset_to_default,
-        "reserve_policy_synced": reserve_synced,
-        "resolved": resolved,
+        "reserve_policy_synced": receipt["reserve_policy_synced"],
+        "resolved": receipt["resolved"],
     }
 
 

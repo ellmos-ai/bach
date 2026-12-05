@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,27 @@ def test_catalog_excludes_synced_cache_and_sanitizes_uuid_folder_category(tmp_pa
     assert "bach-vanilla" not in catalog
     assert catalog["clean-skill"]["category"] == "dev"
     assert catalog["uuid-skill"]["category"] == "general"
+
+
+def test_catalog_reads_version_category_and_language_from_metadata_block(tmp_path):
+    target = tmp_path / "dev" / "meta-skill" / "SKILL.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "---\n"
+        "name: meta-skill\n"
+        "version: 0.9.0\n"
+        'description: "Metadaten-Skill"\n'
+        "metadata:\n"
+        "  version: 2.5.0\n"
+        "  category: custom-cat\n"
+        "  language: de\n"
+        "---\n# Meta Skill\n",
+        encoding="utf-8",
+    )
+    catalog = source.source_catalog([tmp_path], requested_locale="de")
+    assert catalog["meta-skill"]["version"] == "2.5.0"
+    assert catalog["meta-skill"]["category"] == "custom-cat"
+    assert catalog["meta-skill"]["resolved_locale"] == "de"
 
 
 def test_locale_resolver_prefers_requested_base_then_english_without_other_locale(tmp_path):
@@ -77,6 +99,110 @@ def test_locale_resolver_prefers_requested_base_then_english_without_other_local
     missing = source.source_catalog([only_french], requested_locale="de", include_unresolved=True)["only"]
     assert missing["missing_locale"] is True
     assert missing["available_locales"] == ["fr"]
+
+
+def test_declared_language_subfolders_fold_only_to_verified_parent_skill(tmp_path):
+    root = tmp_path / "workspace" / "skills"
+    parent = root / "docs-analysis"
+    parent.mkdir(parents=True)
+    (parent / "SKILL.md").write_text(
+        "---\nname: docs-analysis\nlanguage: de\nversion: 1.0\n---\nDeutsche Basis\n",
+        encoding="utf-8",
+    )
+    en_path = parent / "EN" / "SKILL.md"
+    en_path.parent.mkdir()
+    en_path.write_text(
+        "---\nname: docs-analysis\nlanguage: en\nversion: 2.0\n---\nEnglish variant\n",
+        encoding="utf-8",
+    )
+    es_path = parent / "ES" / "SKILL.md"
+    es_path.parent.mkdir()
+    es_path.write_text(
+        "---\nname: docs-analysis\nlanguage: es\nversion: 2.1\n---\nSpanish variant\n",
+        encoding="utf-8",
+    )
+
+    standalone = root / "en" / "SKILL.md"
+    standalone.parent.mkdir()
+    standalone.write_text("---\nname: en\nversion: 1.0\n---\nStandalone skill\n", encoding="utf-8")
+
+    explicit_path = parent / "JA" / "SKILL.md"
+    explicit_path.parent.mkdir()
+    explicit_path.write_text(
+        "---\nname: docs-analysis\ncanonical_skill_id: docs-ja-special\nlanguage: ja\n---\nExplicit ID\n",
+        encoding="utf-8",
+    )
+
+    mismatch_path = parent / "FR" / "SKILL.md"
+    mismatch_path.parent.mkdir()
+    mismatch_path.write_text(
+        "---\nname: translation\nlanguage: fr\n---\nWrong identity\n", encoding="utf-8"
+    )
+
+    catalog = source.source_catalog([root], requested_locale="en")
+    assert set(catalog) == {"docs-analysis", "en"}
+    skill = catalog["docs-analysis"]
+    assert skill["resolved_locale"] == "en"
+    assert skill["available_locales"] == ["de", "en", "es"]
+    assert Path(skill["path"]).relative_to(skill["root"]).as_posix() == "docs-analysis/EN/SKILL.md"
+    assert skill["source_version"] == hashlib.sha256(en_path.read_bytes()).hexdigest()
+    assert Path(catalog["en"]["path"]).relative_to(catalog["en"]["root"]).as_posix() == "en/SKILL.md"
+    japanese = source.source_catalog([root], requested_locale="ja")["docs-ja-special"]
+    assert Path(japanese["path"]).relative_to(japanese["root"]).as_posix() == "docs-analysis/JA/SKILL.md"
+    french = source.source_catalog([root], requested_locale="fr")["FR"]
+    assert Path(french["path"]).relative_to(french["root"]).as_posix() == "docs-analysis/FR/SKILL.md"
+
+
+def test_language_folder_requires_declared_matching_language_and_parent_file(tmp_path):
+    root = tmp_path / "skills"
+    skill = root / "docs-analysis"
+    en = skill / "EN" / "SKILL.md"
+    en.parent.mkdir(parents=True)
+    en.write_text("---\nname: docs-analysis\nlanguage: es\n---\nMismatch\n", encoding="utf-8")
+    assert set(source.source_catalog([root], requested_locale="es")) == {"EN"}
+
+    en.write_text("---\nname: docs-analysis\nlanguage: en\n---\nNo parent source\n", encoding="utf-8")
+    assert set(source.source_catalog([root])) == {"EN"}
+
+
+def test_language_variant_fallback_reads_unquoted_colon_descriptions(tmp_path):
+    root = tmp_path / "workspace" / "skills"
+    parent = root / "docs-analysis"
+    parent.mkdir(parents=True)
+    parent_text = (
+        "---\n"
+        "name: docs-analysis\n"
+        "canonical_skill_id: docs-analysis-canonical\n"
+        "description: Document requirements analysis: Parent source.\n"
+        "language: de\n"
+        "---\nDeutsche Basis\n"
+    )
+    child_text = (
+        "---\n"
+        "name: docs-analysis\n"
+        "description: Document requirements analysis: Analyzes policies.\n"
+        "language: en\n"
+        "---\nEnglish variant\n"
+    )
+    (parent / "SKILL.md").write_text(parent_text, encoding="utf-8")
+    child = parent / "EN" / "SKILL.md"
+    child.parent.mkdir()
+    child.write_text(child_text, encoding="utf-8")
+
+    parent_meta = source._metadata(parent_text)
+    child_meta = source._metadata(child_text)
+    assert parent_meta["canonical_skill_id"] == "docs-analysis-canonical"
+    assert parent_meta["description"] == "Document requirements analysis: Parent source."
+    assert child_meta["name"] == "docs-analysis" and child_meta["language"] == "en"
+    assert child_meta["description"] == "Document requirements analysis: Analyzes policies."
+
+    catalog = source.source_catalog([root], requested_locale="en")
+    assert set(catalog) == {"docs-analysis-canonical"}
+    skill = catalog["docs-analysis-canonical"]
+    assert skill["resolved_locale"] == "en"
+    assert skill["available_locales"] == ["de", "en"]
+    assert Path(skill["path"]).relative_to(skill["root"]).as_posix() == "docs-analysis/EN/SKILL.md"
+    assert skill["source_version"] == hashlib.sha256(child.read_bytes()).hexdigest()
 
 
 def test_skill_symbol_is_current_source_metadata_and_part_of_historical_version(tmp_path, monkeypatch):

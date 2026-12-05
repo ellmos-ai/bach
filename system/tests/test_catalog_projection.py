@@ -3,13 +3,13 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-from starlette.testclient import TestClient
-
 from hub._services import catalog_projection as cp
+from starlette.testclient import TestClient
 
 FIXTURE = Path(__file__).parent / "fixtures" / "catalog_projection_v1.json"
 NOW = datetime(2026, 10, 10, 12, 0, 0, tzinfo=timezone.utc)
@@ -102,6 +102,71 @@ def build_sources(root: Path) -> cp.CatalogConfig:
                             githubbot_config=bot, sync_root=sync)
 
 
+def _write_ocean_install_workspace(root: Path, config: cp.CatalogConfig, *, host="TEST-HOST",
+                                   receipt_pin=None, module_head=True, module_id="alpha-core", bound=True):
+    workspace = root / "ocean-workspace"
+    workspace.mkdir()
+    commit = None
+    if module_head:
+        module = workspace / "modules" / module_id
+        module.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=module, check=True)
+        (module / "README.md").write_text("pinned module\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=module, check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "install fixture"], cwd=module, check=True)
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=module, capture_output=True,
+                                text=True, check=True).stdout.strip()
+    receipt_pin = receipt_pin or commit or "b" * 40
+    catalog_path = config.ai_root / ".MODULES" / "modules.catalog.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog_modules = catalog["modules"]
+    catalog_module = next(module for module in catalog["modules"] if module["id"] == "alpha-core")
+    catalog_module.update(id=module_id, display_name=module_id, commit_sha=receipt_pin)
+    catalog["modules"] = [catalog_module, *(module for module in catalog_modules if module is not catalog_module)]
+    _write(catalog_path, catalog)
+    ref = f"module:{module_id}"
+    component_detail = {"catalog_id": module_id}
+    if bound:
+        component_detail["binding"] = {"placement_id": module_id, "commit": receipt_pin}
+    receipt = {
+        "schema": "ellmos.open-ocean-install-state.v1",
+        "recorded_at": "2026-12-04T00:00:00Z",
+        "workspace": str(workspace.resolve()),
+        "binding": {
+            "schema": "ellmos.open-ocean-install-binding.v1",
+            "generation_id": str(uuid.uuid4()),
+            "host_id": host,
+            "host_id_source": "os_hostname",
+        },
+        "plan": {"transaction": {
+            "components": [{"ref": ref, "kind": "module", "status": "resolved",
+                            "detail": component_detail}],
+            "fetch": [{"ref": ref, "action": "fetched",
+                       "detail": {"sha": receipt_pin, "dest": str(workspace / "modules" / module_id)}}],
+        }},
+    }
+    _write(workspace / "ocean.install.json", receipt)
+    return workspace, receipt_pin
+
+
+def _append_public_module(config: cp.CatalogConfig, module_id: str, *, pin="c" * 40):
+    catalog_path = config.ai_root / ".MODULES" / "modules.catalog.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog["modules"].append({
+        "id": module_id,
+        "display_name": module_id,
+        "visibility": "public",
+        "status": "active",
+        "version": "1.0.0",
+        "commit_sha": pin,
+        "source_of_truth": {"repository": f"https://github.com/example-org/{module_id}",
+                            "type": "git-repository"},
+    })
+    catalog["module_count"] = len(catalog["modules"])
+    _write(catalog_path, catalog)
+
+
 @pytest.fixture()
 def projection(tmp_path):
     config = build_sources(tmp_path)
@@ -117,6 +182,258 @@ def source(result, source_id):
 
 
 # ---------------------------------------------------------------- counts, types, stacks
+
+def test_ocean_receipt_enriches_only_matching_existing_catalog_module(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, commit = _write_ocean_install_workspace(tmp_path, config)
+    rogue = tmp_path / "rogue-git"
+    rogue.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=rogue, check=True)
+    (rogue / "README.md").write_text("not the installed module\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=rogue, check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "rogue repository"], cwd=rogue, check=True)
+    monkeypatch.setenv("GIT_DIR", str(rogue / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(workspace / "modules" / "alpha-core"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.worktree")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(workspace / "modules" / "alpha-core"))
+    config = cp.CatalogConfig(
+        ai_root=config.ai_root, skills_registry=config.skills_registry, githubbot_config=config.githubbot_config,
+        sync_root=config.sync_root, ocean_install_workspace=workspace,
+    )
+
+    result = cp.observe(config=config, now=NOW)
+    alpha = by_id(result, "alpha-core")
+    assert alpha["pin"]["commit"] == commit
+    assert alpha["measured"]["installed"] is True
+    assert alpha["measured"]["host"] == "TEST-HOST"
+    assert alpha["measured"]["evidence"] == "ocean_install_receipt+host_generation+pinned_commit"
+    assert "ocean_install_state" in alpha["source_ids"]
+    assert source(result, "ocean_install_state")["availability"] == "available"
+    assert result["count"] == 11 and str(tmp_path) not in json.dumps(result)
+
+
+def test_ocean_unbound_git_fetch_requires_exact_action_and_destination(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, commit = _write_ocean_install_workspace(tmp_path, config, bound=False)
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+    receipt_path = workspace / "ocean.install.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+
+    matching = by_id(cp.observe(config=config), "alpha-core")
+    assert matching["measured"]["installed"] is True
+    assert matching["measured"]["evidence"] == "ocean_install_receipt+host_generation+pinned_commit"
+
+    fetch_rows = receipt["plan"]["transaction"]["fetch"]
+    fetch_rows.append(dict(fetch_rows[0]))
+    _write(receipt_path, receipt)
+    duplicate_fetch = by_id(cp.observe(config=config), "alpha-core")
+    assert duplicate_fetch["measured"]["installed"] is None
+    fetch_rows.pop()
+
+    receipt["plan"]["transaction"]["fetch"][0]["action"] = "skipped-present-in-workspace"
+    _write(receipt_path, receipt)
+    unknown_action = by_id(cp.observe(config=config), "alpha-core")
+    assert unknown_action["measured"]["installed"] is None
+    assert unknown_action["measured"]["evidence"] == "ocean_install_receipt+fetch_action_unverified"
+
+    receipt["plan"]["transaction"]["fetch"][0]["action"] = "fetched"
+    receipt["plan"]["transaction"]["fetch"][0]["detail"]["dest"] = str(tmp_path / "other")
+    _write(receipt_path, receipt)
+    unknown_destination = by_id(cp.observe(config=config), "alpha-core")
+    assert unknown_destination["measured"]["installed"] is None
+    assert unknown_destination["measured"]["evidence"] == "ocean_install_receipt+fetch_destination_unverified"
+    assert commit == receipt["plan"]["transaction"]["fetch"][0]["detail"]["sha"]
+
+
+def test_ocean_gui_stays_unknown_without_archive_verification(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, _commit = _write_ocean_install_workspace(
+        tmp_path, config, module_id="ellmos-system-gui",
+    )
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+    gui = by_id(cp.observe(config=config), "ellmos-system-gui")
+    assert gui["measured"]["installed"] is None
+    assert gui["measured"]["evidence"] == "ocean_install_receipt+gui_release_unverified"
+
+
+def test_ocean_receipt_missing_module_is_false_but_pin_mismatch_is_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    absent_root = tmp_path / "absent"
+    absent_config = build_sources(absent_root)
+    absent_workspace, _commit = _write_ocean_install_workspace(absent_root, absent_config, module_head=False)
+    absent_config = cp.CatalogConfig(ai_root=absent_config.ai_root, skills_registry=absent_config.skills_registry,
+                                     githubbot_config=absent_config.githubbot_config,
+                                     sync_root=absent_config.sync_root, ocean_install_workspace=absent_workspace)
+    absent = by_id(cp.observe(config=absent_config, host="TEST-HOST", now=NOW), "alpha-core")
+    assert absent["measured"]["installed"] is False
+    assert absent["measured"]["evidence"] == "ocean_install_receipt+directory_absent"
+
+    mismatch_root = tmp_path / "mismatch"
+    mismatch_config = build_sources(mismatch_root)
+    mismatch_workspace, receipt_pin = _write_ocean_install_workspace(mismatch_root, mismatch_config)
+    mismatch_config = cp.CatalogConfig(ai_root=mismatch_config.ai_root,
+                                       skills_registry=mismatch_config.skills_registry,
+                                       githubbot_config=mismatch_config.githubbot_config,
+                                       sync_root=mismatch_config.sync_root,
+                                       ocean_install_workspace=mismatch_workspace)
+    catalog_path = mismatch_config.ai_root / ".MODULES" / "modules.catalog.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    next(module for module in catalog["modules"] if module["id"] == "alpha-core")["commit_sha"] = "f" * 40
+    _write(catalog_path, catalog)
+    mismatch = by_id(cp.observe(config=mismatch_config, host="TEST-HOST", now=NOW), "alpha-core")
+    assert receipt_pin != mismatch["pin"]["commit"]
+    assert mismatch["measured"]["installed"] is None
+    assert mismatch["measured"]["evidence"] == "ocean_install_receipt+pin_unverified"
+
+
+def test_ocean_receipt_marks_absent_public_module_outside_composition_false(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, _commit = _write_ocean_install_workspace(tmp_path, config)
+    _append_public_module(config, "public-absent")
+    _append_public_module(config, "ellmos-system-gui")
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+
+    result = cp.observe(config=config, host="TEST-HOST", now=NOW)
+    absent = by_id(result, "public-absent")
+    private = by_id(result, "beta-tool")
+    gui = by_id(result, "ellmos-system-gui")
+    receipt_source = source(result, "ocean_install_state")
+
+    assert absent["measured"]["installed"] is False
+    assert absent["measured"]["evidence"] == "ocean_install_receipt+workspace_directory_absent"
+    assert absent["measured"]["host"] == "TEST-HOST"
+    assert absent["source_ids"].count("ocean_install_state") == 1
+    assert receipt_source["scope"] == "ocean_workspace"
+    assert private["measured"]["installed"] is None
+    assert "ocean_install_state" not in private["source_ids"]
+    assert gui["measured"]["installed"] is None
+    assert "ocean_install_state" not in gui["source_ids"]
+
+
+def test_ocean_receipt_rejects_an_unsafe_module_id_without_modules_directory(tmp_path):
+    assert cp._ocean_module_path(tmp_path, "../other") == (
+        None, None, "ocean_install_receipt+module_path_unsafe",
+    )
+
+
+def test_ocean_receipt_keeps_present_unbound_public_module_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, _commit = _write_ocean_install_workspace(tmp_path, config)
+    _append_public_module(config, "public-unbound")
+    (workspace / "modules" / "public-unbound").mkdir()
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+
+    module = by_id(cp.observe(config=config, host="TEST-HOST", now=NOW), "public-unbound")
+
+    assert module["measured"]["installed"] is None
+    assert module["measured"]["evidence"] == "ocean_install_receipt+workspace_module_unverified"
+    assert module["measured"]["host"] == "TEST-HOST"
+
+
+def test_ocean_receipt_keeps_outside_composition_module_unknown_when_receipt_is_ambiguous(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, _commit = _write_ocean_install_workspace(tmp_path, config)
+    _append_public_module(config, "public-ambiguous")
+    receipt_path = workspace / "ocean.install.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    component = {"ref": "module:public-ambiguous", "kind": "module", "status": "resolved",
+                 "detail": {"catalog_id": "public-ambiguous", "binding": {"placement_id": "public-ambiguous"}}}
+    duplicate = {"ref": "module:public-ambiguous", "kind": "unknown", "status": "resolved",
+                 "detail": {"catalog_id": "public-ambiguous"}}
+    receipt["plan"]["transaction"]["components"].extend([component, duplicate])
+    receipt["plan"]["transaction"]["fetch"].append(
+        {"ref": "module:public-ambiguous", "dest": "modules/public-ambiguous", "status": "fetched"}
+    )
+    _write(receipt_path, receipt)
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+
+    module = by_id(cp.observe(config=config, host="TEST-HOST", now=NOW), "public-ambiguous")
+
+    assert module["measured"]["installed"] is None
+    assert module["measured"]["host"] is None
+    assert "ocean_install_state" not in module["source_ids"]
+
+
+def test_ocean_receipt_keeps_public_module_unknown_when_workspace_path_read_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, _commit = _write_ocean_install_workspace(tmp_path, config)
+    _append_public_module(config, "public-unreadable")
+    original = cp._ocean_module_path
+
+    def unreadable(root, module_id):
+        if module_id == "public-unreadable":
+            raise PermissionError("synthetic path read failure")
+        return original(root, module_id)
+
+    monkeypatch.setattr(cp, "_ocean_module_path", unreadable)
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+
+    result = cp.observe(config=config, host="TEST-HOST", now=NOW)
+    module = by_id(result, "public-unreadable")
+
+    assert module["measured"]["installed"] is None
+    assert module["measured"]["evidence"] == "ocean_install_receipt+module_path_unreadable"
+    assert module["measured"]["host"] == "TEST-HOST"
+    assert not any(error["source"] == "ocean_install_state" for error in result["errors"])
+
+
+def test_ocean_receipt_absent_path_with_changed_component_pin_is_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, receipt_pin = _write_ocean_install_workspace(tmp_path, config, module_head=False)
+    catalog_path = config.ai_root / ".MODULES" / "modules.catalog.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    next(module for module in catalog["modules"] if module["id"] == "alpha-core")["commit_sha"] = "f" * 40
+    _write(catalog_path, catalog)
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+
+    module = by_id(cp.observe(config=config, host="TEST-HOST", now=NOW), "alpha-core")
+
+    assert receipt_pin != module["pin"]["commit"]
+    assert module["measured"]["installed"] is None
+    assert module["measured"]["evidence"] == "ocean_install_receipt+pin_unverified"
+
+
+def test_ocean_receipt_from_another_host_keeps_existing_catalog_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, _commit = _write_ocean_install_workspace(tmp_path, config, host="OTHER-HOST")
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+    result = cp.observe(config=config, host="TEST-HOST", now=NOW)
+    alpha = by_id(result, "alpha-core")
+    assert alpha["measured"]["installed"] is None
+    assert "ocean_install_state" not in alpha["source_ids"]
+    assert source(result, "ocean_install_state")["availability"] == "error"
+
+
+def test_ocean_install_workspace_has_no_default_auto_discovery(monkeypatch):
+    monkeypatch.delenv("BACH_OCEAN_INSTALL_WORKSPACE", raising=False)
+    assert cp.config_from_environment().ocean_install_workspace is None
 
 def test_counts_are_derived_from_items_only(projection):
     result, _ = projection
@@ -632,11 +949,14 @@ def test_fixture_matches_checked_in_copy(projection):
 
 def test_route_requires_device_token_and_serves_projection(tmp_path, monkeypatch):
     from gui import server
-    build_sources(tmp_path)
+    config = build_sources(tmp_path)
+    workspace, _commit = _write_ocean_install_workspace(tmp_path, config)
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
     monkeypatch.setenv("BACH_CATALOG_AI_ROOT", str(tmp_path / "ai"))
     monkeypatch.setenv("BACH_CATALOG_SKILLS_REGISTRY", str(tmp_path / "skills" / "components.json"))
     monkeypatch.setenv("BACH_CATALOG_GITHUBBOT_CONFIG", str(tmp_path / "bot"))
     monkeypatch.setenv("BACH_CATALOG_SYNC_ROOT", str(tmp_path / "sync"))
+    monkeypatch.setenv("BACH_OCEAN_INSTALL_WORKSPACE", str(workspace))
     assert "/api/capabilities/catalog" not in server.DeviceAuthMiddleware.EXEMPT_API_PATHS
     with TestClient(server.app, base_url="http://testserver") as client:
         assert client.get("/api/capabilities/catalog").status_code == 401
@@ -645,6 +965,9 @@ def test_route_requires_device_token_and_serves_projection(tmp_path, monkeypatch
         good = {"Authorization": "Bearer good"}
         ok = client.get("/api/capabilities/catalog", headers=good)
         assert ok.status_code == 200 and ok.json()["schema"] == "bach.catalog.v1" and ok.json()["count"] == 11
+        assert by_id(ok.json(), "alpha-core")["measured"]["installed"] is True
+        assert any(s["id"] == "ocean_install_state" and s["availability"] == "available"
+                   for s in ok.json()["sources"])
         assert str(tmp_path) not in ok.text
         assert client.get("/api/capabilities/catalog?kind=stack", headers=good).json()["counts"] == {"stack": 2}
         assert client.get("/api/capabilities/catalog?kind=nope", headers=good).status_code == 422
