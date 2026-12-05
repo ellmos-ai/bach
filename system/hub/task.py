@@ -2413,7 +2413,13 @@ class TaskHandler(BaseHandler):
 
             for tid in arch_ids:
                 conn.execute("UPDATE tasks SET status = 'archived', updated_at = ? WHERE id = ?", (now, tid))
-                self._log_task_history(conn, tid, "archive", "status", "cancelled", "archived", changed_by="system")
+                # _log_task_history existed nowhere: every default run with a non-worker cancelled
+                # task raised AttributeError before commit. Write the history row directly.
+                conn.execute(
+                    "INSERT INTO task_history(task_id, action, field_changed, old_value, new_value, "
+                    "changed_by, changed_at) VALUES(?,?,?,?,?,?,?)",
+                    (tid, "archive", "status", "cancelled", "archived", "system", now),
+                )
 
             conn.commit()
         return True, f"[OK] purge-cancelled: {len(del_ids)} geloescht, {len(arch_ids)} archiviert." 

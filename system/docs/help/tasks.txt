@@ -48,6 +48,17 @@ CLI-BEFEHLE (bach task)
   unblock <ID>      Entblockt Task(s) (Multi-ID)
   reopen <ID>       Öffnet erledigte Task(s) erneut (Multi-ID)
   delete <ID>       Löscht Task(s) permanent (Multi-ID)
+  archive <ID>      Archiviert Task(s) (Multi-ID). Pflicht: --reason TEXT oder --note TEXT,
+                    sonst Usage-Fehler. Setzt den Status auf archived, hängt den Grund als
+                    [ARCHIVED] an die Beschreibung und löscht den Claim (claimed_by/claimed_at).
+                    Unbekannte IDs werden als [WARN] gemeldet, die übrigen trotzdem bearbeitet.
+  purge-cancelled [--all]
+                    Bereinigt Tasks mit Status cancelled (ohne ID, ohne Rückfrage, ohne
+                    Alters- oder Duplikatprüfung). Standard: cancelled-Tasks mit created_by
+                    'worker-…' werden samt Historie und Worker-Ergebnissen ENDGÜLTIG gelöscht,
+                    alle übrigen cancelled-Tasks (auch manuell angelegte) archiviert.
+                    --all: ALLE cancelled-Tasks werden endgültig gelöscht. --dry-run/-n
+                    ändert nichts, zeigt aber auch keine Vorschau der betroffenen Tasks.
   priority <ID> <P> Ändert Priorität (P1-P4)
   result-service-history <ID> --service-id SERVICE-ID [--limit N] [--before EVENT-ID]
                     Ergebnisverlauf mit enger Service-Anmeldung lesen
