@@ -147,7 +147,7 @@ def test_section_fields_empty_blocks_and_unknown_values():
     assert "Name: Testperson Alpha" in text
     assert "Zeichen: AZ-1" in text and "{{ Zeichen" not in text
     assert "Amt: Beispielweg 1\n12345 Beispielstadt" in text
-    assert "Diagnose: F84.0 Fiktive Diagnose (Praxis X, 01.02.2025)" in text
+    assert "Diagnose: F84.0 Fiktive Diagnose (Diagnose Praxis X, 01.02.2025)" in text
     assert "Wir empfehlen die Weiterbewilligung (Weiterbewilligung), Umfang 2 Stunden." in text
     assert "Selbstversorgung: Selbst angezogen." in text
     assert "Mobilität: \n" in text + "\n" or "Mobilität:" in text  # inactive area prints nothing

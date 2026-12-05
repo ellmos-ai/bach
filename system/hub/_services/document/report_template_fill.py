@@ -126,7 +126,8 @@ def _diagnosis_lines(diagnoses: Any) -> str:
         if not isinstance(item, Mapping):
             continue
         line = f"{_text(item.get('icd_code'))} {_text(item.get('bezeichnung'))}".strip()
-        extras = [part for part in (_text(item.get("diagnostiker")), _text(item.get("datum"))) if part]
+        diagnostician = _text(item.get("diagnostiker"))
+        extras = [part for part in (f"Diagnose {diagnostician}" if diagnostician else "", _text(item.get("datum"))) if part]
         if extras and line:
             line += f" ({', '.join(extras)})"
         if line:
