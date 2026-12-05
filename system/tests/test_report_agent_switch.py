@@ -144,8 +144,30 @@ def test_rollback_refuses_when_the_config_changed_since_apply_unless_forced(worl
 
 def test_apply_refuses_to_run_twice_and_never_reuses_existing_blueprints(world):
     switch.apply(world.args, world.api, world.config)
-    with pytest.raises(SystemExit, match="already applied"):
+    with pytest.raises(SystemExit, match="rollback first"):
         switch.apply(world.args, world.api, world.config)
     world2 = argparse.Namespace(**{**vars(world.args), "state_dir": str(world.tmp / "state2")})
     with pytest.raises(SystemExit, match="already exists"):
         switch.apply(world2, world.api, world.config)
+
+
+def test_a_second_apply_after_a_failed_one_keeps_the_backup_and_rollback_cleans_up(world):
+    before = world.config.read_bytes()
+    world.site.rmdir()
+    world.site.write_text("not a directory", encoding="utf-8")  # the entry point step fails after the configuration was written
+    with pytest.raises(OSError):
+        switch.apply(world.args, world.api, world.config)
+    assert world.config.read_bytes() != before
+    with pytest.raises(SystemExit, match="rollback"):
+        switch.apply(world.args, world.api, world.config)
+    assert (world.tmp / "state" / "chat-config.before").read_bytes() == before, "the retry must not overwrite the backup"
+    world.args.site_packages = None
+    switch.rollback(world.args, world.api)
+    assert world.config.read_bytes() == before
+    assert world.api.blueprints == {} and world.api.slots == {}
+
+
+def test_the_plan_says_that_apply_refuses_an_existing_blueprint(world):
+    rows = {"berichts-agent-test": {"id": 1}}
+    text = "\n".join(switch.plan_text(world.args, world.api, rows, json.loads(world.config.read_text(encoding="utf-8"))))
+    assert "berichts-agent-test: EXISTS" in text and "reused" not in text

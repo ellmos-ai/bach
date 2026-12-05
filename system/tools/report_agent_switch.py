@@ -102,7 +102,7 @@ def plan_text(args: argparse.Namespace, api: Api, rows: dict, config: dict) -> l
     lines = [(f"chat configuration: reports.enabled={reports.get('enabled')} provider={reports.get('provider_name')} "
               f"agent_id={reports.get('agent_id')}")]
     for name in (args.name + "-basis", args.name):
-        lines.append(f"blueprint {name}: " + ("exists (reused)" if name in rows else "to create"))
+        lines.append(f"blueprint {name}: " + ("EXISTS: --apply will refuse, choose another --name" if name in rows else "to create"))
     lines.append(f"materialize slot with backend={args.backend} model={args.model} mode=safe think=false")
     lines.append(f"set reports.agent_id -> the new slot (backup of the configuration first) in {args.config}")
     lines.append(f"write placeholder template {args.template_path} (never the live file {Path(args.template_path).with_suffix('')})")
@@ -119,8 +119,9 @@ def apply(args: argparse.Namespace, api: Api, config_path: Path) -> None:
 
     state_dir = Path(args.state_dir)
     state = load_state(state_dir)
-    if state.get("applied"):
-        raise SystemExit("already applied (state file exists); run --rollback first")
+    if state:
+        # also after a failed --apply: a second run would overwrite the backup and the list of what was created
+        raise SystemExit("a state file exists (applied or stopped half-way); run --rollback first")
     config = json.loads(config_path.read_text(encoding="utf-8"))
     state = {"config_before_sha256": sha256(config_path), "config_path": str(config_path), "applied": False, "created": {}}
     backup = state_dir / "chat-config.before"
