@@ -244,3 +244,20 @@ def test_blank_directory_or_foreign_service_files_in_a_key_directory_are_no_key(
     assert telegram_chat._load_api_key("openai") == "", "the anthropic directory never serves openai"
     monkeypatch.setenv("BACH_API_KEY_DIRS", str(keys / "missing"))  # a configured directory that does not exist
     assert telegram_chat._load_api_key("claude-api") == ""
+
+
+@pytest.mark.parametrize("backend_id, service", [("openai", "openai"), ("claude-api", "anthropic")])
+def test_a_key_from_a_configured_directory_keeps_the_sealed_controller_route(monkeypatch, tmp_path, backend_id, service):
+    """Every reference the loader can return must be one the controller route accepts, or the backend is unsealed."""
+    from hub._services.chat import telegram_chat
+    from hub._services.llm.controller_route import route_snapshot
+
+    home = _fresh_home(monkeypatch, tmp_path)
+    keys = home / "keys"
+    _put(keys, service, "api_key", "sk-folder\n")
+    monkeypatch.setenv("BACH_API_KEY_DIRS", str(keys))
+    monkeypatch.setattr(telegram_chat, "_backends_pool", {})
+    backend = telegram_chat._get_or_create_backend(backend_id)
+    assert backend.api_key == "sk-folder"
+    snapshot = route_snapshot(backend)
+    assert snapshot is not None and snapshot["backend_id"] == backend_id
