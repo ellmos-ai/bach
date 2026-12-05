@@ -1,3 +1,4 @@
+# BACH Adapter: resource_reserve_settings (local model resource reserve setup, A11)
 # SPDX-License-Identifier: MIT
 """Local operator settings for the existing Ollama admission policy."""
 from __future__ import annotations
