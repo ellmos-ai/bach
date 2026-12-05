@@ -39,10 +39,45 @@ class _HeldTurn:
     dispatch_handle: object = None
 
 
+def _host_inference_root_override(value: str) -> Path:
+    """Validate the trusted process-level host gate root without creating it."""
+    candidate = Path(value)
+    if (
+        not value
+        or not candidate.is_absolute()
+        or str(candidate) != value
+        or ".." in candidate.parts
+        or any(part.lower().startswith("onedrive") for part in candidate.parts)
+    ):
+        raise RuntimeError("BACH_HOST_INFERENCE_DIR muss ein kanonischer absoluter Hostpfad sein")
+    parent = candidate.parent
+    try:
+        if parent.resolve(strict=True) != parent or not parent.is_dir():
+            raise ValueError("noncanonical-parent")
+        if candidate.is_symlink():
+            raise ValueError("gate-root-link")
+        if candidate.exists() and (
+            not candidate.is_dir() or candidate.resolve(strict=True) != candidate
+        ):
+            raise ValueError("noncanonical-gate-root")
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise RuntimeError("BACH_HOST_INFERENCE_DIR ist nicht sicher auflösbar") from exc
+    return candidate
+
+
 class HostInferenceGate:
     def __init__(self, root: Path | None = None):
         runtime = Path(os.environ.get("BACH_RUNTIME_DIR") or Path.home() / ".bach" / "runtime")
-        self.root = (root or runtime / "local-inference").expanduser().resolve()
+        if root is not None:
+            # Explicit callers retain the established test and internal API behavior.
+            self.root = root.expanduser().resolve()
+        else:
+            override = os.environ.get("BACH_HOST_INFERENCE_DIR")
+            self.root = (
+                _host_inference_root_override(override)
+                if override is not None
+                else (runtime / "local-inference").expanduser().resolve()
+            )
         if any(part.lower().startswith("onedrive") for part in self.root.parts):
             raise RuntimeError("Lokale Inferenzkoordination darf nicht in OneDrive liegen")
 
