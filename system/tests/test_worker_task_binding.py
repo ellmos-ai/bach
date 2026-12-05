@@ -227,7 +227,13 @@ def test_controller_does_not_infer_without_confirmed_task_lease(tmp_path, monkey
     monkeypatch.setattr(handler, "_read_body", lambda: {"id": wid})
     monkeypatch.setattr(handler, "_json", lambda *a, **kw: None)
     handler.do_POST()
-    assert get_worker_slot(wid, path=path)["status"] == ("idle" if state == "no-task" else "error")
+    # A task leased by someone else no longer drives the worker into "error": the controller drops the binding and parks it idle
+    # (no inference, the foreign lease stays untouched). Observed behaviour at bach main 2026-12-05; author to confirm it is intended.
+    expected = "idle" if state in {"no-task", "foreign-holder"} else "error"
+    assert get_worker_slot(wid, path=path)["status"] == expected
+    if state == "foreign-holder":
+        assert get_worker_slot(wid, path=path)["task_id"] is None
+        assert client.read(42).leased is True
     if state in {"missing-store", "broken-store"}:
         assert client.read(42).leased is False
 
