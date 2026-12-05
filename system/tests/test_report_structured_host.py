@@ -89,7 +89,7 @@ def fixture(tmp_path, monkeypatch, *, reply=None, release=None, metadata=None):
 async def invoke(f):
     pin = await f.local.pin_route("run-structured", expected_mode="local", request_mode="local",
                                  allow_fallback=False, local_only=True)
-    result = await f.local.generate_structured(request(f.backend.default_model), run_id="run-structured",
+    result = await f.local.generate_structured(request(f.backend.default_model, ctx=f.backend.num_ctx), run_id="run-structured",
         request_mode="local", route_id=pin["route_id"], route_ref=pin["route_ref"],
         expected_model_digest=DIGEST, required_server_version="0.33.3")
     return pin, result
@@ -99,7 +99,7 @@ async def invoke(f):
 async def test_native_structured_exact_request_raw_completion_receipt(tmp_path, monkeypatch):
     f = fixture(tmp_path, monkeypatch)
     pin, result = await invoke(f)
-    payload = request(f.backend.default_model)
+    payload = request(f.backend.default_model, ctx=f.backend.num_ctx)
     assert f.owned == [payload] and not f.legacy and len(f.probes) == 3
     assert result == {"contract": "bach.report-structured-local.v1", "run_id": "run-structured",
         "request_mode": "local", "mode": "local", "route_id": pin["route_id"],
@@ -236,11 +236,11 @@ async def test_route_pin_and_context_policy_fail_before_network(tmp_path, monkey
     arguments = dict(run_id="run-policy", request_mode="local", route_id=pin["route_id"],
                      route_ref="wrong-ref", expected_model_digest=DIGEST, required_server_version="0.33.3")
     with pytest.raises(ReportHostPortError):
-        await f.local.generate_structured(request(f.backend.default_model), **arguments)
+        await f.local.generate_structured(request(f.backend.default_model, ctx=f.backend.num_ctx), **arguments)
     arguments["route_ref"] = pin["route_ref"]
-    f.policy["models"][f.backend.default_model]["num_ctx"] = 8192
+    f.policy["models"][f.backend.default_model]["num_ctx"] = f.backend.num_ctx * 2
     with pytest.raises(ReportHostPortError):
-        await f.local.generate_structured(request(f.backend.default_model), **arguments)
+        await f.local.generate_structured(request(f.backend.default_model, ctx=f.backend.num_ctx), **arguments)
     assert not f.calls and not f.owned and not f.legacy
 
 
@@ -264,7 +264,9 @@ async def test_backend_cannot_infer_without_native_owner(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: pytest.fail("HTTP without native authority"))
     backend = OllamaBackend(default_model="fixture:model")
     with pytest.raises(RuntimeError, match="autorität"):
-        await backend.generate_structured(request("fixture:model"), target={"model": "fixture:model"})
+        await backend.generate_structured(
+            request("fixture:model", ctx=backend.num_ctx), target={"model": "fixture:model"}
+        )
 
 
 @pytest.mark.asyncio

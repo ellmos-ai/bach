@@ -247,6 +247,13 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python -B -m pytest -q -p no:cacheprovider --timeout=120 system/tests/test_worker_backend_errors.py
 
+      - name: Native task lease and result services (T-20261129-367405633)
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONDONTWRITEBYTECODE: '1'
+          PYSTRAY_BACKEND: dummy
+        run: python -B -m pytest -q -p no:cacheprovider --timeout=120 system/tests/test_task_lease_client.py system/tests/test_task_lease_client_review.py system/tests/test_task_lease_commands.py system/tests/test_task_lease_creator_priority.py system/tests/test_task_lease_creator_settings.py system/tests/test_task_lease_project_binding.py system/tests/test_task_lease_service.py system/tests/test_task_lease_settings_api.py system/tests/test_task_result_limit_surfaces.py system/tests/test_task_result_operator_rotation.py
+
       - name: Native task assignment and dynamic worker profiles
         env:
           PYTHONIOENCODING: utf-8

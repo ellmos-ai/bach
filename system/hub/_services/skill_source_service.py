@@ -120,6 +120,26 @@ def _source_bytes(path: Path, root: Path) -> bytes:
     return data
 
 
+def _resolve_metadata_fields(meta: dict) -> dict:
+    """Resolve `metadata:` block fields with legacy top-level fallback."""
+    if not isinstance(meta, dict):
+        return {}
+    resolved = dict(meta)
+    nested = meta.get("metadata")
+    if not isinstance(nested, dict):
+        return resolved
+    top_only = {"name", "description", "license", "compatibility", "allowed-tools"}
+    for key, val in nested.items():
+        if val in (None, ""):
+            continue
+        if key in top_only:
+            if resolved.get(key) in (None, ""):
+                resolved[key] = val
+        else:
+            resolved[key] = val
+    return resolved
+
+
 def _metadata(content: str) -> dict:
     if not content.startswith("---\n") and not content.startswith("---\r\n"):
         return {}
@@ -128,12 +148,47 @@ def _metadata(content: str) -> dict:
         return {}
     try:
         import yaml
+    except ImportError:
+        return _metadata_flat_fallback(chunks[1])
+    try:
         meta = yaml.safe_load(chunks[1])
-        return meta if isinstance(meta, dict) else {}
-    except (ImportError, ValueError):
-        return dict(re.findall(r"^([A-Za-z_]+):\s*[\"']?([^\r\n]+)", chunks[1], re.M))
+    except (yaml.YAMLError, ValueError):
+        # A handful of existing SKILL.md headers use an unquoted colon in a
+        # plain description. Keep the legacy bounded flat-field reader for
+        # those headers; do not broaden this into a general YAML parser.
+        return _metadata_flat_fallback(chunks[1])
     except Exception:
         return {}
+    return _resolve_metadata_fields(meta) if isinstance(meta, dict) else {}
+
+
+def _metadata_flat_fallback(header: str) -> dict:
+    """Read only simple top-level fields and the existing shallow metadata block."""
+    top: dict = {}
+    nested: dict = {}
+    in_meta = False
+    for raw in header.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            in_meta = False
+            m = re.match(r"^([A-Za-z_]+):\s*(.*)$", raw)
+            if m:
+                key, val = m.group(1), m.group(2).strip().strip("\"'")
+                if key == "metadata" and not val:
+                    in_meta = True
+                elif val:
+                    top[key] = val
+        elif in_meta:
+            m = re.match(r"^([A-Za-z_]+):\s*(.*)$", raw.lstrip())
+            if m:
+                val = m.group(2).strip().strip("\"'")
+                if val:
+                    nested[m.group(1)] = val
+    if nested:
+        top["metadata"] = nested
+    return _resolve_metadata_fields(top)
 
 
 def normalize_locale(value: str | None) -> str | None:
@@ -178,6 +233,49 @@ def _skill_locale(meta: dict) -> tuple[str, bool]:
     # absent marker as English preserves them without treating another locale
     # as an English fallback.
     return ENGLISH_LOCALE, False
+
+
+def _declared_language_parent_id(
+    meta: dict,
+    source_dir: Path,
+    root: Path,
+    locale: str,
+    locale_declared: bool,
+) -> str | None:
+    """Return a verified parent skill ID for an explicitly named locale folder.
+
+    A directory such as ``docs-analysis/EN/SKILL.md`` is a language variant only
+    when the locale folder agrees with the source's declared language, the child
+    identifies itself as the parent's skill, and a safely contained parent
+    ``SKILL.md`` confirms that identity. Explicit ``canonical_skill_id``/``id``
+    values always keep the existing identity path.
+    """
+    if not locale_declared or normalize_locale(source_dir.name) != locale:
+        return None
+    if any(key in meta and meta.get(key) not in (None, "")
+           for key in ("canonical_skill_id", "id")):
+        return None
+
+    parent_dir = source_dir.parent
+    if parent_dir == root or parent_dir.is_symlink() or not SKILL_ID.fullmatch(parent_dir.name):
+        return None
+    parent_path = parent_dir / "SKILL.md"
+    try:
+        parent_bytes = _source_bytes(parent_path, root)
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+    parent_meta = _metadata(parent_bytes.decode("utf-8"))
+    parent_id = _skill_identity(parent_meta, parent_dir.name)
+    child_name = meta.get("name")
+    parent_name = parent_meta.get("name")
+    if not isinstance(child_name, str) or not child_name.strip():
+        return None
+    child_identity = child_name.strip().casefold()
+    accepted_parent_identities = {parent_id.casefold()}
+    if isinstance(parent_name, str) and parent_name.strip():
+        accepted_parent_identities.add(parent_name.strip().casefold())
+    return parent_id if child_identity in accepted_parent_identities else None
 
 
 def _inferred_category(meta: dict, parent: Path, root: Path) -> str:
@@ -245,10 +343,17 @@ def source_catalog(
             locale, locale_declared = _skill_locale(meta)
             if not locale:
                 continue
+            category_parent = parent
+            language_parent_id = _declared_language_parent_id(
+                meta, parent, root, locale, locale_declared
+            )
+            if language_parent_id is not None:
+                canonical_id = language_parent_id
+                category_parent = parent.parent
             item = {
                 "id": canonical_id, "canonical_skill_id": canonical_id,
                 "name": str(meta.get("name") or canonical_id),
-                "category": _inferred_category(meta, parent, root),
+                "category": _inferred_category(meta, category_parent, root),
                 "role": str(meta.get("description") or "")[:300],
                 "version": str(meta.get("version") or "ohne Versionsnummer"),
                 "symbol": meta.get("symbol") if isinstance(meta.get("symbol"), str) and meta["symbol"] in TICKET_SYMBOL_IDS else "",

@@ -18,7 +18,7 @@ from .task_result_service import read_result
 from .worker_scope_evidence import project_scope_evidence
 from .worker_result_provenance import (author_principal, current_result_revision,
                                        source_kind, source_pin)
-from .worker_completion_contract import (evaluate_contract, evaluate_worker_self_check,
+from .worker_completion_contract import (evaluate_contract, parse_contract, evaluate_worker_self_check,
     evaluate_worker_completion_assertion)
 from .worker_github_review import observe_github_review
 from .worker_review_identity import identity_snapshot, principal_for_execution
@@ -329,6 +329,26 @@ def evaluate_current_result(conn, task_id: int, *, repo_root=None, worktrees_dir
             github_pr_review_required=github_required, result_age_seconds=_age_seconds(record.get("submitted_at")),
             review=review_record, user_review=user_record, external_review=external_record)
         decision = kernel.evaluate_worker_policy(policy, context, override).as_dict()
+        # A current independent approval cannot waive a deterministic criterion
+        # declared before submission. Route only failed literal text criteria
+        # through the existing correction ledger; preserve the real review.
+        parsed_contract = parse_contract(task.get("completion_contract_json"))
+        failed_index = contract.get("criterion_index")
+        failed_text_criterion = (
+            contract.get("reason") == "criterion_failed"
+            and parsed_contract is not None
+            and type(failed_index) is int
+            and 0 <= failed_index < len(parsed_contract["criteria"])
+            and parsed_contract["criteria"][failed_index]["kind"] in {
+                "result_contains_text", "result_exact_text"})
+        approved_current_review = (
+            review_is_current and review_status == "approved"
+            and review.get("reviewer_asserted_task_contract_met") is True)
+        if (failed_text_criterion and approved_current_review
+                and decision.get("state") == "result_incomplete"):
+            decision.update({"state": "correction_required",
+                "reason": "predeclared_text_criterion_failed",
+                "completion_allowed": False, "dependents_may_start": False})
         # Internal review can affect whether this result is accepted, but it
         # never holds the worker's next queue claim. External-effect gates
         # remain represented by completion_allowed and the result status.
@@ -514,8 +534,14 @@ def _policy_correction(conn, task, record, observed, now, decision_event,
     summary = summary.strip()[:800] if isinstance(summary, str) else ""
     revision_label = (f"Ergebnisrevision {result_revision}" if result_revision is not None
                       else f"Abgaberevision {record['submission_revision']}")
-    note = (f"Policy-Korrektur ({reason}) für {revision_label}. "
-            + summary).strip()[:1200]
+    if reason == "predeclared_text_criterion_failed":
+        # Do not let an approving model's summary obscure or override the
+        # deterministic failed criterion in the correction task.
+        note = ("Das Ergebnis erfüllt ein vorab festgelegtes Textkriterium nicht. "
+                f"Vergleiche es mit den Kriterien der Aufgabe ({revision_label}).")
+    else:
+        note = (f"Policy-Korrektur ({reason}) für {revision_label}. "
+                + summary).strip()[:1200]
     correction_round = int(conn.execute(
         "SELECT COALESCE(MAX(correction_round),0)+1 FROM task_result_corrections WHERE task_id=?",
         (task_id,)).fetchone()[0])

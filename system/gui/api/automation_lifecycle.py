@@ -131,6 +131,7 @@ async def schedule_lifecycle_entry(entry_id: str, payload: dict[str, Any] = Body
 
 @router.post("/{entry_id}/start")
 async def start_lifecycle_entry(entry_id: str, payload: dict[str, Any] = Body(...)):
+    """Record a lifecycle transition without launching a worker."""
     reg, provider = _get_registry()
     try:
         entry = reg.trigger_start(
@@ -144,11 +145,12 @@ async def start_lifecycle_entry(entry_id: str, payload: dict[str, Any] = Body(..
         raise HTTPException(409, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
-    return {"ok": True, "provider": provider, "entry": entry}
+    return {"ok": True, "provider": provider, "entry": entry, "worker_started": False}
 
 
 @router.post("/{entry_id}/stop")
 async def stop_lifecycle_entry(entry_id: str, payload: dict[str, Any] = Body(...)):
+    """Record a lifecycle transition without stopping a worker process."""
     reg, provider = _get_registry()
     if "expected_fence" not in payload or not isinstance(payload["expected_fence"], int):
         raise HTTPException(400, "expected_fence (int) erforderlich")
@@ -162,7 +164,7 @@ async def stop_lifecycle_entry(entry_id: str, payload: dict[str, Any] = Body(...
         raise HTTPException(404, str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "provider": provider, "entry": entry}
+    return {"ok": True, "provider": provider, "entry": entry, "worker_stopped": False}
 
 
 @router.get("/{entry_id}/calendar")

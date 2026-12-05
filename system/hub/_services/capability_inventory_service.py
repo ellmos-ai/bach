@@ -265,6 +265,29 @@ def mcp_inventory(configs: list[Path] | None = None) -> dict:
     return result
 
 
+def _declared_module_ui(meta: dict) -> dict | None:
+    ui = meta.get("ui")
+    if meta.get("schema") != "ellmos.module.v2" or not isinstance(ui, dict):
+        return None
+    surfaces = ui.get("surfaces", [])
+    agent_only = ui.get("agent_only")
+    if not isinstance(surfaces, list) or len(surfaces) > 100:
+        return None
+    for route in surfaces:
+        if (not isinstance(route, str) or len(route) > 200
+                or not re.fullmatch(r"/[A-Za-z0-9._/?=&-]*", route)
+                or route.startswith("//")
+                or any(part in {".", ".."} for part in route.split("?", 1)[0].split("/"))):
+            return None
+    if type(agent_only) is not bool and agent_only is not None:
+        return None
+    if agent_only is True and surfaces:
+        return None
+    if not surfaces and agent_only is not True:
+        return None
+    return {"agent_only": agent_only, "surfaces": list(dict.fromkeys(surfaces))}
+
+
 def ocean_inventory(roots: list[Path] | None = None) -> dict:
     home = Path.home()
     if "BACH_REPOSITORIES_ROOT" in os.environ and not os.environ["BACH_REPOSITORIES_ROOT"].strip():
@@ -310,6 +333,19 @@ def ocean_inventory(roots: list[Path] | None = None) -> dict:
                     "source_version": revision, "code_present": True, "installed": None,
                     "runtime_active": None, "evidence": "manifest_present" if revision else "repository_present",
                     "path": str(folder)})
+                if meta.get("schema") == "ellmos.module.v2" and meta.get("id") == folder.name:
+                    languages = meta.get("languages")
+                    if isinstance(languages, list) and 0 < len(languages) <= 100:
+                        declared = dict.fromkeys(
+                            language for language in languages
+                            if isinstance(language, str) and len(language) <= 35
+                            and re.fullmatch(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", language)
+                        )
+                        if declared:
+                            result["items"][-1]["declared_languages"] = list(declared)
+                declared_ui = _declared_module_ui(meta)
+                if declared_ui is not None and meta.get("id") == folder.name:
+                    result["items"][-1]["declared_ui"] = declared_ui
         except OSError as exc:
             result["errors"].append({"source": str(root), "reason": type(exc).__name__})
     result["count"] = len(result["items"])

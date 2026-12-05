@@ -180,7 +180,8 @@ def task(tid, **extra):
 def preflight(client, *, with_reviews=True, **extra):
     from hub._services.chat.worker_queue_preflight import preflight_worker_queue
     slot = {"id": "buddha_always_on", "backend": "ollama", "model": "test-model",
-            "allowed_repositories": [], "pickup_filter": {"enabled": False}}
+            "allowed_tools": ["task_manage"], "allowed_repositories": [],
+            "pickup_filter": {"enabled": False}}
     return preflight_worker_queue(client, slot, worker_id="worker@test", host="test",
         generation="test-generation", is_current=lambda: True, stop_event=threading.Event(),
         review_route={"backend_id": "ollama"} if with_reviews else None,
@@ -224,6 +225,50 @@ def test_review_only_queue_requires_native_grant_free_eligibility(candidates):
     candidates.route_allowed = True
     result = preflight(candidates)
     assert result.eligible is True and result.task_id == 2
+
+
+def test_repo_free_review_preflight_requires_readonly_scope_proof(monkeypatch, candidates):
+    from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
+
+    candidates.reviews = [task(2)]
+    eligibility_calls = []
+
+    def eligibility(tid, **kwargs):
+        eligibility_calls.append((tid, kwargs.get("require_repository_free", False),
+                                  kwargs.get("reviewer_slot", {}).get("id")))
+        return candidates.route_allowed
+
+    candidates._review_eligible = eligibility
+    monkeypatch.setattr(WorkerLeaseBinding, "_repository_rejection_reason",
+        classmethod(lambda cls, snapshot, slot, *, review_grant=None: "repository_unverified"))
+
+    candidates.route_allowed = True
+    result = preflight(candidates)
+    assert result.eligible is True and result.task_id == 2
+    assert eligibility_calls == [(2, True, "buddha_always_on")]
+
+    eligibility_calls.clear()
+    candidates.route_allowed = False
+    held = preflight(candidates)
+    assert held.eligible is False
+    assert held.rejected_counts == {"repository_unverified": 1}
+    assert eligibility_calls == [(2, True, "buddha_always_on")]
+
+
+def test_repo_free_review_preflight_keeps_explicit_slot_hold(monkeypatch, candidates):
+    from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
+
+    candidates.reviews = [task(2)]
+    candidates.require_assigned = True
+    calls = []
+    candidates._review_eligible = lambda tid, **kwargs: calls.append(kwargs) or True
+    monkeypatch.setattr(WorkerLeaseBinding, "_repository_rejection_reason",
+        classmethod(lambda cls, snapshot, slot, *, review_grant=None: "repository_unverified"))
+
+    result = preflight(candidates)
+    assert result.eligible is False
+    assert result.rejected_counts == {"explicit_slot_required": 1}
+    assert calls == []
 
 
 def test_exhausted_preflight_releases_only_expired_preparation_skips(candidates):

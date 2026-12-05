@@ -73,27 +73,25 @@ class App:
         """Lazy-Initialisierte Datenbank."""
         if self._db is None:
             from hub.bach_paths import BACH_DB
+            from hub._services.blueprint_service import ensure_default_blueprints
             # Kanonischer Schema-Ort ist data/schema/ (schema.sql + migrations/).
             # Der fruehere Pfad base_path/db hatte kein schema.sql mehr, wodurch
             # init_schema UND run_migrations seit Maerz nie liefen (T-20260901-620606145).
             schema_dir = self.base_path / "data" / "schema"
             self._db = Database(BACH_DB, schema_dir)
             if schema_dir.exists() and (schema_dir / "schema.sql").exists():
-                # Vollschema nur fuer frische DBs — schema.sql ist nicht
-                # idempotent (CREATE ohne IF NOT EXISTS) und wuerde auf
-                # Bestands-DBs abbrechen. Bestands-DBs bekommen nur Migrationen.
+                # Vollschema nur fuer frische DBs — schema.sql ist nicht idempotent (CREATE ohne
+                # IF NOT EXISTS) und wuerde auf Bestands-DBs abbrechen. Bestands-DBs bekommen nur Migrationen.
                 if self._db.is_empty():
-                    # Frische DB: schema.sql ist der Endstand — historische
-                    # Migrationen nur buchen ("fake initial"), nie ausfuehren.
+                    # Frische DB: schema.sql ist der Endstand — historische Migrationen nur buchen ("fake initial").
                     self._db.init_schema()
                     self._db.baseline_migrations()
-                    # Daten-Seeds (z. B. context_triggers) traegt schema.sql
-                    # nicht; baseline bucht sie nur (T-20260926-244294919).
+                    # Daten-Seeds (z. B. context_triggers) traegt schema.sql nicht; baseline bucht sie nur (T-20260926-244294919).
                     self._db.apply_seed_migrations()
+                    ensure_default_blueprints(self._db)  # baseline bucht 056 nur; Blueprint-Seed hier nachholen
                 else:
-                    # Bestands-DB: NIE automatisch einen Alt-Rueckstand scharf
-                    # schalten (Review PR #10 Befund 1; Produktiv-Vorfall
-                    # 2026-09-01). Nur regulaer neue Migrationen laufen selbst.
+                    # Bestands-DB: NIE automatisch einen Alt-Rueckstand scharf schalten (Review PR #10 Befund 1;
+                    # Produktiv-Vorfall 2026-09-01). Nur regulaer neue Migrationen laufen selbst.
                     backlog = self._db.migration_backlog()
                     if backlog:
                         print(
@@ -111,6 +109,8 @@ class App:
                         applied, error = self._db.run_migrations()
                         if error:
                             print(f"[WARNUNG] Migrationslauf unvollstaendig: {error}", file=sys.stderr)
+                        else:  # abgebrochenen Erstinstallations-Seed (056 schon gebucht) nachholen
+                            ensure_default_blueprints(self._db)
         return self._db
 
     @property

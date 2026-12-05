@@ -2,6 +2,10 @@
 
 Stand: 02. November 2026. Dieser Plan beschreibt die laufende Integration und die offiziell gestartete Rückmodularisierung. Laufzustand und Bearbeitung liegen in der TaskDB; dieses Dokument enthält die Architektur, die verbindliche SOLL/IST-Trennung und die Abnahmeregeln.
 
+## Konfigurierte Modulbindungen (2026-12-05)
+
+`CANONICAL_MODULES` in [der Ocean-Stack-Bridge](system/hub/_services/ocean_stack_bridge.py) führt zwölf Module. `agents-heart` ergänzt die elf im November dokumentierten Bindungen. Der Endpunkt `GET /api/ocean/stack-bindings` liefert für jedes konfigurierte Modul den Bindungsstatus der jeweiligen Installation.
+
 ## SOLL/IST-Abgleich des Transferplans (Stand 2026-11-02)
 
 | Bereich | SOLL (Zielbild) | IST (Verifizierter Stand 2026-11-02) |
@@ -17,8 +21,8 @@ Stand: 02. November 2026. Dieser Plan beschreibt die laufende Integration und di
 Ab Commit `0dab1a8fa1` (Tag `v3.15.0-ocean-stack-m1`, ausgebaut am 2026-11-02 auf 11/11 gebundene Module) ist das verbindliche Architekturmuster für die schrittweise Umwandlung von BACH in einen gebrandeten Teil-OS-Stack von Ocean produktiv im Code verankert:
 
 1. **Zentrale Ocean-Consumer-Brücke (`system/hub/_services/ocean_stack_bridge.py`):**
-   - Lädt die kanonischen Ocean-Module (`ocean-resources`, `task-master/taskplan`, `doc-keeper`, `open-ocean/tools/*`) konfliktfrei neben `bach/system/tools` und stellt den Live-Bindungsstatus unter `GET /api/ocean/stack-bindings` (`stack_role: "branded_partial_os_stack_of_ocean"`) bereit.
-   - Aktuell **11 produktiv angebundene Modul-Seams**:
+   - Lädt die kanonischen Ocean-Module (`ocean-resources`, `task-master/taskplan`, `doc-keeper`, `open-ocean/tools/*`) konfliktfrei neben `bach/system/tools` und stellt den Live-Bindungsstatus unter `GET /api/ocean/stack-bindings` (`stack_role: "branded-partial-os-stack-of-ocean"`) bereit.
+   - Zum Meilenstein waren **11 Modulbindungen** aktiv:
      1. `ocean-resources`: `ocean_resources.ram_distributor.RAMDistributor` & `WatchdogHysteresisPolicy` (über `ocean_resources_adapter.evaluate_ocean_ram_admission`)
      2. `task-master`: `taskplan.lease.TaskLeaseManager` (über `taskplan_bridge.execute_taskplan_lease`)
      3. `ellmos-worker`: Multi-Repo-Arbeitsbaum- und Schreibschutzvertrag (`open-ocean/tools/worker_worktree_policy.py`)
@@ -31,7 +35,7 @@ Ab Commit `0dab1a8fa1` (Tag `v3.15.0-ocean-stack-m1`, ausgebaut am 2026-11-02 au
      10. `governance-bridge`: Governance-Audit, Assignees & Task-Result-Projektion (`open-ocean/tools/governance_bridge.py`)
      11. `doc-keeper`: Dokumentations-Qualitätswächter (`doc_keeper`)
 2. **Verbindlicher Deprecation-Mechanismus (`@deprecated_legacy_bach("<canonical-ocean-module>")`):**
-   - Jede durch ein Ocean-Modul abgelöste BACH-Altklasse oder -Altfunktion wird mit `@deprecated_legacy_bach(...)` dekoriert (`__bach_deprecated__ = True`, `__ocean_replacement__ = "<modul>"`, `DeprecationWarning` beim Aufruf) und in [`DEPRICATED.md`](DEPRICATED.md) registriert.
+   - Jede durch ein Ocean-Modul abgelöste BACH-Altklasse oder -Altfunktion wird mit `@deprecated_legacy_bach(...)` dekoriert (`__ocean_deprecated__ = True`, `__ocean_replacement__ = "<modul>"`) und in [`DEPRICATED.md`](DEPRICATED.md) registriert. Beim Aufruf wird `DeprecationWarning` nur mit `BACH_WARN_DEPRECATED=1` ausgelöst.
    - Die verbleibenden 54 `OCEAN-TRANSFER`-Tasks (`#1854`–`#1916`) werden Modul für Modul nach genau diesem 3-Stufen-Verfahren abgearbeitet: **(1) Ocean-Modul über Seam/Adapter anbinden → (2) BACH-Altcode mit `@deprecated_legacy_bach` markieren → (3) Altcode nach Paritätsabnahme entfernen.**
 
 ## Rückmodularisierung: Start und Entwicklungsregel

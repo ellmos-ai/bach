@@ -15,6 +15,7 @@ Implementiert:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -29,9 +30,12 @@ import sys
 import tempfile
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
+
+from filelock import FileLock, Timeout
 
 log = logging.getLogger(__name__)
 
@@ -795,6 +799,15 @@ def is_live_path_blocked(path: str | Path) -> Optional[str]:
     return None
 
 
+def _task_worktree_lifecycle_lock(worktrees_dir: Path, task_id: int | str) -> FileLock:
+    """Serialize provisioning and removal for the same worktree across processes."""
+    key = hashlib.sha256(str(task_id).strip().encode("utf-8")).hexdigest()
+    lock_path = worktrees_dir / f".task-lifecycle-{key}.lock"
+    if lock_path.is_symlink():
+        raise RuntimeError("Worktree-Sperrdatei ist ein Link")
+    return FileLock(str(lock_path))
+
+
 def start_task_worktree(
     task_id: int | str,
     *,
@@ -813,8 +826,33 @@ def start_task_worktree(
     if task_code_capability:
         # Reject aliases before authorization, mkdir, or any Git side effect.
         _public_source_config_key(task_id)
-    task_id_str = str(task_id).strip()
     worktrees_dir = get_worktrees_dir()
+    try:
+        with _task_worktree_lifecycle_lock(worktrees_dir, task_id).acquire(timeout=30):
+            return _start_task_worktree(
+                task_id,
+                worktrees_dir=worktrees_dir,
+                base_branch=base_branch,
+                repo_root=repo_root,
+                worker_task_binding=worker_task_binding,
+                task_code_capability=task_code_capability,
+                expected_repository=expected_repository,
+            )
+    except Timeout as exc:
+        raise RuntimeError("Task-Worktree wird gerade bereitgestellt oder bereinigt") from exc
+
+
+def _start_task_worktree(
+    task_id: int | str,
+    *,
+    worktrees_dir: Path,
+    base_branch: str,
+    repo_root: Path | None,
+    worker_task_binding,
+    task_code_capability: bool,
+    expected_repository: str | None,
+) -> Path:
+    task_id_str = str(task_id).strip()
     target_dir = worktrees_dir / f"task-{task_id_str}"
     branch_name = f"bach-task/{task_id_str}"
     repo = Path(repo_root or get_live_repo_root()).resolve()
@@ -997,22 +1035,230 @@ def changed_worktree_files(worktree_path: Path) -> list[str]:
     return sorted(set(tracked + _untracked_names(root)))
 
 
-def stage_task_changes(worktree_path: Path, run=subprocess.run) -> Optional[str]:
+PROVENANCE_SCHEMA = "ellmos.github-provenance.v1"
+PROVENANCE_TRAILER_KEYS = ("Agent-Actor", "Agent-Model", "Agent-Session", "Agent-Task")
+_FORBIDDEN_WORKER_PUSH_REF_RE = re.compile(
+    r"(?:^|/)(?:refs/(?:tags|heads)/)?(?:archive|rescue)/|^refs/rescue/",
+    re.IGNORECASE,
+)
+
+
+def is_public_or_unknown_visibility(
+    repo_visibility: str | None = None,
+    *,
+    origin_url: str | None = None,
+) -> bool:
+    """Return True if repo visibility is public or unknown (fail-closed)."""
+    vis = str(repo_visibility or "").strip().lower()
+    if vis in {"private", "internal"}:
+        return False
+    return True
+
+
+def _normalize_ref_targets(ref_spec: str) -> tuple[str, ...]:
+    raw = str(ref_spec or "").strip()
+    if not raw:
+        return ()
+    parts = [p.strip().lstrip("+") for p in raw.split(":") if p.strip()]
+    return tuple(parts)
+
+
+def validate_worker_push_target(
+    ref_name: str,
+    *,
+    is_wip: bool = False,
+    repo_visibility: str | None = None,
+    origin_url: str | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed push policy for worker Git operations (SEC-bach-rescue-tag-2026-11-22).
+
+    Blocks:
+      1. Any push targeting ``archive/*``, ``rescue/*`` or ``refs/rescue/*`` refs/tags.
+      2. Any WIP push (``is_wip=True``) when the target repository is public or has
+         unknown visibility (fail-closed).
+    """
+    targets = _normalize_ref_targets(ref_name)
+    if not targets:
+        return False, "Leerer Push-Ref im Worker-Pfad verweigert (fail-closed)"
+    for target in targets:
+        if _FORBIDDEN_WORKER_PUSH_REF_RE.search(target):
+            return (
+                False,
+                f"Verbotener Worker-Push auf archive/*- oder rescue/*-Ref/Tag: {target}",
+            )
+    if is_wip and is_public_or_unknown_visibility(repo_visibility, origin_url=origin_url):
+        return (
+            False,
+            f"Öffentlicher/unbekannter WIP-Push nach origin gesperrt (fail-closed): {ref_name}",
+        )
+    return True, "ok"
+
+
+class PathSafetyFilter:
+    """Deterministic pre-staging filter blocking runtime/data files in public repos."""
+
+    def __init__(self, *, allow_private_data: bool = False) -> None:
+        self.allow_private_data = bool(allow_private_data)
+
+    def evaluate(
+        self,
+        paths: list[str] | tuple[str, ...],
+        *,
+        repo_visibility: str | None = None,
+    ) -> dict[str, Any]:
+        from hub.data_path_guard import is_data_path
+
+        fail_closed_public = is_public_or_unknown_visibility(repo_visibility)
+        enforce = fail_closed_public or not self.allow_private_data
+        safe_paths: list[str] = []
+        blocked_paths: list[str] = []
+        reasons: dict[str, str] = {}
+        for raw_path in paths:
+            p = str(raw_path)
+            if not p:
+                continue
+            if enforce and is_data_path(p):
+                blocked_paths.append(p)
+                reasons[p] = "forbidden_runtime_or_data_path"
+            else:
+                safe_paths.append(p)
+        return {
+            "schema": "ellmos.path-safety-audit.v1",
+            "allowed": len(blocked_paths) == 0,
+            "fail_closed_public": fail_closed_public,
+            "repo_visibility": repo_visibility or "unknown",
+            "safe_paths": safe_paths,
+            "blocked_paths": sorted(set(blocked_paths)),
+            "reasons": reasons,
+        }
+
+
+def resolve_worker_provenance(
+    task_id: int | str | None = None,
+    *,
+    actor: str | None = None,
+    model: str | None = None,
+    session: str | None = None,
+    task: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Resolve canonical ``ellmos.github-provenance.v1`` fields for worker commits."""
+    src = os.environ if env is None else env
+    short_host = socket.gethostname().split(".", 1)[0] or "unknown-host"
+    resolved_actor = (
+        (actor or "").strip()
+        or (src.get("ELLMOS_AGENT_ACTOR") or "").strip()
+        or (src.get("BACH_AGENT_ACTOR") or "").strip()
+        or f"bach-worker@{short_host}"
+    )
+    resolved_model = (
+        (model or "").strip()
+        or (src.get("ELLMOS_AGENT_MODEL") or "").strip()
+        or (src.get("BACH_AGENT_MODEL") or "").strip()
+        or "unknown-model"
+    )
+    resolved_session = (
+        (session or "").strip()
+        or (src.get("ELLMOS_AGENT_SESSION") or "").strip()
+        or (src.get("BACH_AGENT_SESSION") or "").strip()
+        or "unknown-session"
+    )
+    default_task = f"BACH-#{str(task_id).strip()}" if task_id is not None and str(task_id).strip() else "none"
+    resolved_task = (
+        (task or "").strip()
+        or (src.get("ELLMOS_AGENT_TASK") or "").strip()
+        or (src.get("BACH_AGENT_TASK") or "").strip()
+        or default_task
+    )
+    return {
+        "Agent-Actor": resolved_actor,
+        "Agent-Model": resolved_model,
+        "Agent-Session": resolved_session,
+        "Agent-Task": resolved_task,
+    }
+
+
+def _parse_provenance_trailers(commit_message: str) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for line in (commit_message or "").splitlines():
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        k = key.strip()
+        if k in PROVENANCE_TRAILER_KEYS:
+            found[k] = value.strip()
+    return found
+
+
+def validate_commit_provenance(commit_message: str) -> tuple[bool, list[str]]:
+    """Validate that a worker commit carries all four ``ellmos.github-provenance.v1`` trailers."""
+    parsed = _parse_provenance_trailers(commit_message)
+    errors: list[str] = []
+    for key in PROVENANCE_TRAILER_KEYS:
+        val = parsed.get(key, "")
+        if not val:
+            errors.append(f"Pflicht-Trailer fehlt oder leer: {key}")
+    actor = parsed.get("Agent-Actor", "")
+    if actor and ("@" not in actor or actor.startswith("@") or actor.endswith("@")):
+        errors.append(f"Agent-Actor muss das Format '<actor>@<HOST>' haben: {actor!r}")
+    return len(errors) == 0, errors
+
+
+def append_provenance_trailers(
+    message: str,
+    *,
+    task_id: int | str | None = None,
+    actor: str | None = None,
+    model: str | None = None,
+    session: str | None = None,
+    task: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Append missing ``ellmos.github-provenance.v1`` trailers idempotently to a commit message."""
+    base = (message or "").rstrip()
+    existing = _parse_provenance_trailers(base)
+    resolved = resolve_worker_provenance(
+        task_id=task_id,
+        actor=actor,
+        model=model,
+        session=session,
+        task=task,
+        env=env,
+    )
+    missing_lines = [
+        f"{key}: {resolved[key]}"
+        for key in PROVENANCE_TRAILER_KEYS
+        if not existing.get(key)
+    ]
+    if not missing_lines:
+        return base
+    sep = "\n" if existing else "\n\n"
+    return f"{base}{sep}" + "\n".join(missing_lines)
+
+
+def stage_task_changes(
+    worktree_path: Path,
+    run=subprocess.run,
+    *,
+    repo_visibility: str | None = None,
+) -> Optional[str]:
     """Stage exactly the task's changed paths, never the whole tree (no ``git add -A``).
 
-    Refuses runtime data (``hub.data_path_guard``) before and after staging, so a
-    missing ``.gitignore`` entry cannot leak data into a commit or push
+    Runs ``PathSafetyFilter`` (backed by ``hub.data_path_guard``) before and after
+    staging, so a missing ``.gitignore`` entry cannot leak data into a commit or push
     (SEC-bach-rescue-tag-2026-11-22). Returns an error text, or ``None`` on success.
     """
-    from hub.data_path_guard import data_paths, staged_data_paths
+    from hub.data_path_guard import staged_data_paths
     try:
         root = Path(worktree_path).resolve(strict=True)
         changed = changed_worktree_files(root)
     except Exception:
         return "Geänderte Dateien konnten nicht vollständig gelesen werden"
     present = [p for p in changed if os.path.lexists(root / p)]  # deleting a leaked file stays allowed
-    blocked = data_paths(present)
-    if blocked:
+    audit = PathSafetyFilter().evaluate(present, repo_visibility=repo_visibility)
+    if not audit["allowed"]:
+        blocked = audit["blocked_paths"]
+        log.warning("path_safety_filter_blocked count=%d paths=%s", len(blocked), blocked)
         return f"Datenpfade dürfen nicht committet werden: {blocked}"
     if changed:
         res = run(["git", "--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"],
@@ -1198,7 +1444,10 @@ def auto_commit_task_worktree(
     if diff_errs:
         return {"committed": False, "error": f"git diff --check fehlgeschlagen: {diff_errs}"}
 
-    commit_msg = f"[task {task_id_str}] Auto-Commit ungecommitteter Änderungen vor submit_result"
+    commit_msg = append_provenance_trailers(
+        f"[task {task_id_str}] Auto-Commit ungecommitteter Änderungen vor submit_result",
+        task_id=task_id_str,
+    )
     stage_error = stage_task_changes(target_dir, run_checked)
     if stage_error:
         return {"committed": False, "error": stage_error}
@@ -1437,9 +1686,17 @@ def _finish_task(
         }
 
     if is_wip:
-        # WIP-Commit
-        commit_msg = message
-        stage_error = stage_task_changes(target_dir, run_checked)
+        # WIP-Commit (never pushed on public/unknown repos; fail-closed)
+        if push and is_public_or_unknown_visibility(
+            getattr(repo_binding, "visibility", None),
+            origin_url=repo_binding.origin,
+        ):
+            log.warning("wip_push_forced_local_in_finish task_id=%s", task_id_str)
+            push = False
+        commit_msg = append_provenance_trailers(message, task_id=task_id_str)
+        stage_error = stage_task_changes(
+            target_dir, run_checked, repo_visibility=getattr(repo_binding, "visibility", None)
+        )
         if stage_error:
             return {"success": False, "error": stage_error}
         res_commit = run_checked(
@@ -1519,10 +1776,12 @@ def _finish_task(
             test_evidence = f"Gebundener pytest-Lauf: Exitcode 0; {len(test_files)} Testdateien"
 
     # Stage & Commit: only the task's paths, data paths refused (SEC-bach-rescue-tag-2026-11-22)
-    stage_error = stage_task_changes(target_dir, run_checked)
+    repo_visibility = getattr(repo_binding, "visibility", None)
+    stage_error = stage_task_changes(target_dir, run_checked, repo_visibility=repo_visibility)
     if stage_error:
         return {"success": False, "error": stage_error}
-    commit_msg = f"[task {task_id_str}] {message}"
+    pr_title = f"[task {task_id_str}] {message}"
+    commit_msg = append_provenance_trailers(pr_title, task_id=task_id_str)
     res_commit = run_checked(
         ["git", "commit", "-m", commit_msg],
         cwd=str(target_dir),
@@ -1537,7 +1796,15 @@ def _finish_task(
             "error": f"git commit fehlgeschlagen: {res_commit.stderr or res_commit.stdout}",
         }
 
-    # Push
+    # Push (hard-blocks archive/*, rescue/* and public/unknown WIP pushes)
+    push_allowed, push_reason = validate_worker_push_target(
+        branch_name,
+        is_wip=is_wip,
+        repo_visibility=repo_visibility,
+        origin_url=repo_binding.origin,
+    )
+    if not push_allowed:
+        return {"success": False, "error": push_reason}
     res_push = run_checked(
         ["git", "push", "-u", "origin", branch_name],
         cwd=str(target_dir),
@@ -1557,7 +1824,7 @@ def _finish_task(
         "gh", "pr", "create",
         "--head", branch_name,
         "--base", repo_binding.default_branch,
-        "--title", commit_msg,
+        "--title", pr_title,
         "--body", f"Automatisierter PR für Task #{task_id_str}: {message}",
     ]
     res_pr = run_checked(
@@ -1637,10 +1904,6 @@ def _finish_task(
     if confirmed is None:
         raise RuntimeError("Kanonische Ergebnisabgabe nicht bestätigt")
     return confirmed
-
-
-from contextlib import contextmanager
-import hashlib
 
 
 @contextmanager
@@ -1848,6 +2111,84 @@ def _has_unpushed_commits(
         return True, "git_push_check_failed"
 
 
+def _reachable_from_origin_main(repo: Path, head_oid: str) -> bool:
+    """True nur, wenn origin/main existiert und head_oid darin enthalten ist (fail-closed)."""
+    try:
+        main = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}"],
+            cwd=str(repo), capture_output=True, text=True, check=False, timeout=10,
+        )
+        main_oid = (main.stdout or "").strip()
+        if main.returncode != 0 or not _PUBLIC_SHA.fullmatch(main_oid):
+            return False
+        anc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", head_oid, main_oid],
+            cwd=str(repo), capture_output=True, text=True, check=False, timeout=10,
+        )
+        return anc.returncode == 0
+    except Exception:
+        return False
+
+
+# Zurückgegebene/blockierte Tasks behalten sonst ewig ihren Worktree (nur "done" wurde je aufgeräumt).
+_CLEANUP_ABANDONED_STATUSES = frozenset({"blocked", "pending", "open", "cancelled"})
+_CLEANUP_ABANDONED_MIN_IDLE_SECONDS = 3600
+_CLEANUP_CACHE_PARTS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache"})
+
+
+def _task_cleanup_repo(target: Path, live_repo: Path) -> Path:
+    """Repo, in dem der Worktree registriert ist: der gepinnte Task-Quellklon, sonst das Live-Repo.
+
+    Gebundene Worker-Worktrees hängen an ~/.bach/task-repo-sources/<repo>/<sha>, nicht am
+    Live-Repo; die Registrierungsprüfung gegen das Live-Repo lehnte sie bisher alle ab.
+    """
+    try:
+        from hub._services.chat.worker_repo_registry import source_root
+        res = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=str(target), capture_output=True, text=True, check=False, timeout=10,
+        )
+        common = Path((res.stdout or "").strip()).resolve(strict=True)
+        root = source_root().resolve(strict=True)
+        if res.returncode == 0 and common.name == ".git" and root in common.parent.parents:
+            return common.parent
+    except Exception:
+        pass
+    return live_repo
+
+
+def _unexpected_ignored_content(target: Path) -> list[str]:
+    """Ignorierte Dateien außer Caches; `git worktree remove` würde sie still mitlöschen."""
+    res = subprocess.run(
+        ["git", "status", "--porcelain", "--ignored=matching", "--untracked-files=all"],
+        cwd=str(target), capture_output=True, text=True, check=False, timeout=30,
+    )
+    if res.returncode != 0:
+        return ["<git_status_failed>"]
+    found = []
+    for line in (res.stdout or "").splitlines():
+        if line.startswith("!! ") and not (set(Path(line[3:].rstrip("/")).parts) & _CLEANUP_CACHE_PARTS):
+            found.append(line[3:])
+    return found
+
+
+def _worktree_idle_seconds(target: Path) -> float:
+    """Sekunden seit der letzten erkennbaren Aktivität (Arbeitsbaum, HEAD, Index)."""
+    import time
+    stamps = [target.stat().st_mtime]
+    res = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-dir"],
+        cwd=str(target), capture_output=True, text=True, check=False, timeout=10,
+    )
+    gitdir = Path((res.stdout or "").strip())
+    for name in ("HEAD", "index"):
+        try:
+            stamps.append((gitdir / name).stat().st_mtime)
+        except OSError:
+            pass
+    return time.time() - max(stamps)
+
+
 def inspect_task_worktree_cleanup(
     task_id: int | str,
     *,
@@ -1941,7 +2282,8 @@ def inspect_task_worktree_cleanup(
                     "task_status": task_status,
                     "head_oid": None,
                 }
-            if task_status != "done":
+            abandoned = task_status in _CLEANUP_ABANDONED_STATUSES
+            if task_status != "done" and not abandoned:
                 return {
                     "task_id": tid,
                     "worktree_path": str(target_guess),
@@ -1953,9 +2295,13 @@ def inspect_task_worktree_cleanup(
                     "head_oid": None,
                 }
 
-            contract_ok, contract_reason, contract_detail, scope_snapshot = (
-                _verify_accepted_result_and_scope(conn, tid, row_dict)
-            )
+            if abandoned:
+                # Kein Ergebnisvertrag nötig; geschützt durch Git-Gates (sauber, gepusht) und Leerlaufzeit.
+                contract_ok, contract_reason, contract_detail, scope_snapshot = True, "eligible", "abandoned", {}
+            else:
+                contract_ok, contract_reason, contract_detail, scope_snapshot = (
+                    _verify_accepted_result_and_scope(conn, tid, row_dict)
+                )
     except Exception as exc:
         return {
             "task_id": tid,
@@ -1982,6 +2328,7 @@ def inspect_task_worktree_cleanup(
 
     try:
         from hub._services.chat import worker_write_guard as guard
+        repo = _task_cleanup_repo(target_guess, repo)
         _, resolved_wt_root = guard._paths(repo, wt_root)
         target = guard._registered_tree(repo, resolved_wt_root, tid)
         guard._fresh_locks(repo, resolved_wt_root, target)
@@ -2036,6 +2383,29 @@ def inspect_task_worktree_cleanup(
             "task_status": task_status,
             "head_oid": None,
         }
+    ignored = _unexpected_ignored_content(target)
+    if ignored:
+        return {
+            "task_id": tid,
+            "worktree_path": str(target),
+            "branch": branch_name,
+            "eligible": False,
+            "reason": "ignored_content",
+            "detail": f"Ignorierte Nicht-Cache-Dateien würden mitgelöscht: {', '.join(ignored[:3])}",
+            "task_status": task_status,
+            "head_oid": None,
+        }
+    if abandoned and _worktree_idle_seconds(target) < _CLEANUP_ABANDONED_MIN_IDLE_SECONDS:
+        return {
+            "task_id": tid,
+            "worktree_path": str(target),
+            "branch": branch_name,
+            "eligible": False,
+            "reason": "recently_active",
+            "detail": "Arbeitsbaum wurde in der letzten Stunde verändert",
+            "task_status": task_status,
+            "head_oid": None,
+        }
 
     head_res = subprocess.run(
         ["git", "rev-parse", "--verify", "HEAD^{commit}"],
@@ -2079,6 +2449,19 @@ def inspect_task_worktree_cleanup(
             "task_status": task_status,
             "head_oid": head_oid,
         }
+    if abandoned and not _reachable_from_origin_main(repo, head_oid):
+        # Eine erneute Bereitstellung startet immer bei main, nie bei origin/bach-task/<id>:
+        # nur auf dem Task-Branch gepushte Arbeit würde verwaisen. Fail-closed (auch ohne origin/main).
+        return {
+            "task_id": tid,
+            "worktree_path": str(target),
+            "branch": branch_name,
+            "eligible": False,
+            "reason": "pushed_unmerged_work",
+            "detail": "HEAD liegt nicht in origin/main (Arbeit nur auf origin/bach-task gesichert oder origin/main fehlt)",
+            "task_status": task_status,
+            "head_oid": head_oid,
+        }
 
     return {
         "task_id": tid,
@@ -2116,555 +2499,53 @@ def cleanup_task_worktree(
         tid = int(task_id_str)
         if isinstance(task_id, bool) or tid <= 0 or str(tid) != task_id_str:
             return False
-        if enforce_completion_contract or db_path is not None:
-            diag = inspect_task_worktree_cleanup(
-                tid, db_path=db_path, repo_root=repo, worktrees_dir=wt_root,
-            )
-            if not diag.get("eligible"):
-                return False
-        from hub._services.chat import worker_write_guard as guard
-        _, resolved_wt_root = guard._paths(repo, wt_root)
-        target = guard._registered_tree(repo, resolved_wt_root, tid)
-        guard._fresh_locks(repo, resolved_wt_root, target)
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"],
-            cwd=str(target), capture_output=True, text=True, check=False, timeout=15,
-        )
-        if status.returncode != 0 or status.stdout.strip():
-            return False
-        head_res = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD^{commit}"],
-            cwd=str(target), capture_output=True, text=True, check=False, timeout=10,
-        )
-        head_oid = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
-        unpushed, _ = _has_unpushed_commits(repo, target, tid, head_oid)
-        if unpushed:
-            return False
-        guard._fresh_locks(repo, resolved_wt_root, target)
-        removed = subprocess.run(
-            ["git", "worktree", "remove", str(target)],
-            cwd=str(repo), capture_output=True, text=True, check=False, timeout=30,
-        )
-        if removed.returncode != 0:
-            return False
-        if delete_branch:
-            guard._fresh_locks(repo, resolved_wt_root, None)
-            deleted = subprocess.run(
-                ["git", "branch", "-d", f"bach-task/{task_id_str}"],
-                cwd=str(repo), capture_output=True, text=True, check=False, timeout=15,
-            )
-            if deleted.returncode != 0:
-                cas_del = subprocess.run(
-                    ["git", "update-ref", "-d", f"refs/heads/bach-task/{task_id_str}", head_oid],
-                    cwd=str(repo), capture_output=True, text=True, check=False, timeout=15,
+        with _task_worktree_lifecycle_lock(wt_root, tid).acquire(timeout=0):
+            repo = _task_cleanup_repo(wt_root / f"task-{tid}", repo)
+            if enforce_completion_contract or db_path is not None:
+                diag = inspect_task_worktree_cleanup(
+                    tid, db_path=db_path, repo_root=repo, worktrees_dir=wt_root,
                 )
-                if cas_del.returncode != 0:
+                if not diag.get("eligible"):
                     return False
-        return True
-    except Exception:
-        return False
-
-
-def _verify_accepted_result_and_scope(
-    conn: sqlite3.Connection,
-    tid: int,
-    row_dict: Mapping[str, Any],
-) -> tuple[bool, str, str, dict[str, Any]]:
-    """Prüft Ergebnisabnahme und Scope-Evidenz über read_result sowie unveränderte historische Abnahme-Receipts."""
-    from hub._services.task_result_service import read_result
-    from hub._services.worker_scope_evidence import _digest as _scope_digest, _snapshot_valid
-
-    readback = read_result(conn, tid)
-    res_record = readback.get("result") if isinstance(readback, dict) else None
-    if isinstance(res_record, dict) and res_record.get("accepted") is True and res_record.get("reason") == "accepted":
-        scope_record = res_record.get("scope")
-        if isinstance(scope_record, dict) and scope_record.get("availability") in {"recorded", "available"}:
-            snap = scope_record.get("snapshot")
-            return True, "eligible", "accepted", snap if isinstance(snap, dict) else {}
-        scope_reason = (scope_record or {}).get("reason", "no_scope") if isinstance(scope_record, dict) else "no_scope"
-        return (
-            False,
-            "missing_scope_evidence",
-            f"Scope-Evidenz im DB-Vertrag fehlt oder ist ungültig ({scope_reason})",
-            {},
-        )
-
-    if (
-        str(row_dict.get("status") or "").strip().lower() == "done"
-        and (
-            "[MERGE-RECEIPT]" in str(row_dict.get("description") or "")
-            or "[MERGE-RECEIPT]" in str(row_dict.get("result") or "")
-        )
-    ):
-        return True, "eligible", "merge_receipt", {}
-
-    # Falls task_content_version durch ein späteres Schema-Upgrade (z.B. Backfill-Spalten) abweicht,
-    # prüfen wir, ob ein kryptographisch vollständiges, nach Abnahme unverändertes Receipt vorliegt.
-    reason_detail = (res_record or {}).get("reason", "no_result") if isinstance(res_record, dict) else "no_result"
-    if reason_detail == "task_content_changed":
-        try:
-            wtr_row = conn.execute(
-                "SELECT * FROM worker_task_results WHERE task_id = ? ORDER BY id DESC LIMIT 1",
-                (tid,),
-            ).fetchone()
-            if wtr_row is not None:
-                wtr = dict(wtr_row)
-                status_rev_row = conn.execute(
-                    "SELECT MAX(id) FROM task_history WHERE task_id = ? AND field_changed = 'status' AND action = 'status_change'",
-                    (tid,),
-                ).fetchone()
-                status_rev = int((status_rev_row[0] if status_rev_row else 0) or 0)
-                max_hist_row = conn.execute(
-                    "SELECT MAX(id) FROM task_history WHERE task_id = ?",
-                    (tid,),
-                ).fetchone()
-                max_hist = int((max_hist_row[0] if max_hist_row else 0) or 0)
-                acc_event_id = wtr.get("acceptance_event_id")
-                acc_status_id = wtr.get("accepted_status_event_id")
-                same_fence = int(row_dict.get("claim_fence") or 0) == int(wtr.get("fence") or -1)
-                same_digest = (
-                    hashlib.sha256(str(wtr.get("result") or "").encode("utf-8")).hexdigest()
-                    == wtr.get("result_sha256")
-                )
-                if (
-                    same_fence
-                    and same_digest
-                    and bool(wtr.get("accepted_by"))
-                    and type(acc_event_id) is int
-                    and type(acc_status_id) is int
-                    and acc_status_id == status_rev
-                    and max_hist == acc_event_id
-                ):
-                    acc_ev = conn.execute(
-                        "SELECT changed_by, new_value FROM task_history WHERE id = ? AND task_id = ? AND action = 'result_acceptance'",
-                        (acc_event_id, tid),
-                    ).fetchone()
-                    if acc_ev is not None and acc_ev[0] == wtr["accepted_by"]:
-                        acc_payload = json.loads(acc_ev[1])
-                        if acc_payload == {
-                            "result_id": wtr["id"],
-                            "result_sha256": wtr["result_sha256"],
-                            "task_version": wtr["task_version"],
-                            "status_revision": acc_status_id,
-                        }:
-                            wse_table = conn.execute(
-                                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'worker_scope_evidence'"
-                            ).fetchone()
-                            wse_row = (
-                                conn.execute(
-                                    "SELECT * FROM worker_scope_evidence WHERE result_id = ?",
-                                    (wtr["id"],),
-                                ).fetchone()
-                                if wse_table is not None
-                                else None
-                            )
-                            if wse_row is None:
-                                return (
-                                    False,
-                                    "missing_scope_evidence",
-                                    "Scope-Evidenz im DB-Vertrag fehlt (scope_not_recorded)",
-                                    {},
-                                )
-                            wse = dict(wse_row)
-                            receipt = json.loads(wse["receipt"])
-                            if (
-                                wse.get("task_id") == tid
-                                and wse.get("fence") == wtr["fence"]
-                                and wse.get("generation") == wtr["generation"]
-                                and wse.get("task_version") == wtr["task_version"]
-                                and isinstance(receipt, dict)
-                                and _scope_digest(receipt) == wse.get("receipt_sha256")
-                                and _snapshot_valid(receipt.get("snapshot"), tid)
-                            ):
-                                return True, "eligible", "accepted_historical_receipt", receipt["snapshot"]
-                            return (
-                                False,
-                                "missing_scope_evidence",
-                                "Scope-Evidenz im DB-Vertrag ist ungültig (scope_evidence_invalid)",
-                                {},
-                            )
-        except Exception:
-            pass
-
-    return (
-        False,
-        "missing_result_acceptance",
-        f"Keine bestätigte Ergebnisabnahme im DB-Vertrag ({reason_detail})",
-        {},
-    )
-
-
-def _has_unpushed_commits(
-    repo: Path,
-    worktree_path: Path,
-    task_id: int,
-    head_oid: str | None = None,
-) -> tuple[bool, str]:
-    """Prüft fail-closed, ob im Task-Worktree Commits liegen, die noch nicht gepusht/gemergt sind."""
-    try:
-        if not head_oid:
+            from hub._services.chat import worker_write_guard as guard
+            _, resolved_wt_root = guard._paths(repo, wt_root)
+            target = guard._registered_tree(repo, resolved_wt_root, tid)
+            guard._fresh_locks(repo, resolved_wt_root, target)
+            status = subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=all"],
+                cwd=str(target), capture_output=True, text=True, check=False, timeout=15,
+            )
+            if status.returncode != 0 or status.stdout.strip():
+                return False
             head_res = subprocess.run(
                 ["git", "rev-parse", "--verify", "HEAD^{commit}"],
-                cwd=str(worktree_path), capture_output=True, text=True, check=False, timeout=10,
+                cwd=str(target), capture_output=True, text=True, check=False, timeout=10,
             )
-            if head_res.returncode != 0:
-                return True, "head_unverified"
-            head_oid = (head_res.stdout or "").strip()
-        if not _PUBLIC_SHA.fullmatch(head_oid):
-            return True, "head_unverified"
-
-        remote_refs = (
-            f"refs/remotes/origin/bach-task/{task_id}",
-            "refs/remotes/origin/main",
-        )
-        has_remote_refs = False
-        for ref in remote_refs:
-            rev = subprocess.run(
-                ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
-                cwd=str(repo), capture_output=True, text=True, check=False, timeout=10,
-            )
-            if rev.returncode == 0 and _PUBLIC_SHA.fullmatch((rev.stdout or "").strip()):
-                has_remote_refs = True
-                ref_oid = (rev.stdout or "").strip()
-                anc = subprocess.run(
-                    ["git", "merge-base", "--is-ancestor", head_oid, ref_oid],
-                    cwd=str(repo), capture_output=True, text=True, check=False, timeout=10,
-                )
-                if anc.returncode == 0:
-                    return False, f"ancestor_of:{ref}"
-
-        if not has_remote_refs:
-            main_rev = subprocess.run(
-                ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}"],
-                cwd=str(repo), capture_output=True, text=True, check=False, timeout=10,
-            )
-            if main_rev.returncode == 0 and _PUBLIC_SHA.fullmatch((main_rev.stdout or "").strip()):
-                main_oid = (main_rev.stdout or "").strip()
-                anc = subprocess.run(
-                    ["git", "merge-base", "--is-ancestor", head_oid, main_oid],
-                    cwd=str(repo), capture_output=True, text=True, check=False, timeout=10,
-                )
-                if anc.returncode == 0:
-                    return False, "ancestor_of:refs/heads/main"
-
-        return True, "unpushed_commits"
-    except Exception:
-        return True, "git_push_check_failed"
-
-
-def inspect_task_worktree_cleanup(
-    task_id: int | str,
-    *,
-    db_path: sqlite3.Connection | Path | str | None = None,
-    repo_root: Path | None = None,
-    worktrees_dir: Path | None = None,
-    whitelist_task_ids: set[int] | list[int] | tuple[int, ...] | None = None,
-) -> dict[str, Any]:
-    """Prüft alle Vertrags- und Git-Vorbedingungen für das sichere Aufräumen eines Task-Worktrees."""
-    task_id_str = str(task_id).strip()
-    if isinstance(task_id, bool) or not task_id_str.isdecimal() or int(task_id_str) <= 0:
-        return {
-            "task_id": task_id,
-            "worktree_path": None,
-            "branch": None,
-            "eligible": False,
-            "reason": "invalid_task_id",
-            "detail": "Task-ID ist ungültig",
-            "task_status": None,
-            "head_oid": None,
-        }
-    tid = int(task_id_str)
-    repo = (repo_root or get_live_repo_root()).resolve()
-    wt_root = _resolve(worktrees_dir) if worktrees_dir is not None else get_worktrees_dir()
-    target_guess = wt_root / f"task-{tid}"
-    branch_name = f"bach-task/{tid}"
-
-    whitelist = {
-        int(str(x).strip())
-        for x in (whitelist_task_ids or ())
-        if not isinstance(x, bool) and str(x).strip().isdecimal()
-    }
-    if tid in whitelist:
-        return {
-            "task_id": tid,
-            "worktree_path": str(target_guess),
-            "branch": branch_name,
-            "eligible": False,
-            "reason": "whitelisted",
-            "detail": "Task steht auf der Lease-/Schutz-Whitelist",
-            "task_status": None,
-            "head_oid": None,
-        }
-
-    try:
-        with _db_context(db_path) as conn:
-            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
-            if row is None:
-                return {
-                    "task_id": tid,
-                    "worktree_path": str(target_guess),
-                    "branch": branch_name,
-                    "eligible": False,
-                    "reason": "task_not_found",
-                    "detail": "Task existiert nicht in der TaskDB",
-                    "task_status": None,
-                    "head_oid": None,
-                }
-            row_dict = dict(row)
-            task_status = str(row_dict.get("status") or "").strip().lower()
-            if row_dict.get("claim_id") or row_dict.get("claimed_by"):
-                return {
-                    "task_id": tid,
-                    "worktree_path": str(target_guess),
-                    "branch": branch_name,
-                    "eligible": False,
-                    "reason": "active_lease",
-                    "detail": "Task besitzt eine aktive Lease oder Claim-Bindung",
-                    "task_status": task_status,
-                    "head_oid": None,
-                }
-            if task_status == "review":
-                return {
-                    "task_id": tid,
-                    "worktree_path": str(target_guess),
-                    "branch": branch_name,
-                    "eligible": False,
-                    "reason": "status_review",
-                    "detail": "Offenes Review darf nicht aufgeräumt werden",
-                    "task_status": task_status,
-                    "head_oid": None,
-                }
-            if task_status == "in_progress":
-                return {
-                    "task_id": tid,
-                    "worktree_path": str(target_guess),
-                    "branch": branch_name,
-                    "eligible": False,
-                    "reason": "status_in_progress",
-                    "detail": "Aktiver Lauf darf nicht aufgeräumt werden",
-                    "task_status": task_status,
-                    "head_oid": None,
-                }
-            if task_status != "done":
-                return {
-                    "task_id": tid,
-                    "worktree_path": str(target_guess),
-                    "branch": branch_name,
-                    "eligible": False,
-                    "reason": f"status_{task_status or 'unknown'}",
-                    "detail": f"Task-Status ist '{task_status}', erforderlich ist 'done'",
-                    "task_status": task_status,
-                    "head_oid": None,
-                }
-
-            contract_ok, contract_reason, contract_detail, scope_snapshot = (
-                _verify_accepted_result_and_scope(conn, tid, row_dict)
-            )
-    except Exception as exc:
-        return {
-            "task_id": tid,
-            "worktree_path": str(target_guess),
-            "branch": branch_name,
-            "eligible": False,
-            "reason": "db_check_failed",
-            "detail": f"DB-Vertragsprüfung fehlgeschlagen: {exc}",
-            "task_status": None,
-            "head_oid": None,
-        }
-
-    if not contract_ok:
-        return {
-            "task_id": tid,
-            "worktree_path": str(target_guess),
-            "branch": branch_name,
-            "eligible": False,
-            "reason": contract_reason,
-            "detail": contract_detail,
-            "task_status": task_status,
-            "head_oid": None,
-        }
-
-    try:
-        from hub._services.chat import worker_write_guard as guard
-        _, resolved_wt_root = guard._paths(repo, wt_root)
-        target = guard._registered_tree(repo, resolved_wt_root, tid)
-        guard._fresh_locks(repo, resolved_wt_root, target)
-    except Exception as exc:
-        return {
-            "task_id": tid,
-            "worktree_path": str(target_guess),
-            "branch": branch_name,
-            "eligible": False,
-            "reason": "worktree_not_registered_or_locked",
-            "detail": str(exc),
-            "task_status": task_status,
-            "head_oid": None,
-        }
-
-    try:
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"],
-            cwd=str(target), capture_output=True, text=True, check=False, timeout=15,
-        )
-    except Exception as exc:
-        return {
-            "task_id": tid,
-            "worktree_path": str(target),
-            "branch": branch_name,
-            "eligible": False,
-            "reason": "git_status_failed",
-            "detail": str(exc),
-            "task_status": task_status,
-            "head_oid": None,
-        }
-
-    if status.returncode != 0:
-        return {
-            "task_id": tid,
-            "worktree_path": str(target),
-            "branch": branch_name,
-            "eligible": False,
-            "reason": "git_status_failed",
-            "detail": (status.stderr or "").strip() or "git status fehlgeschlagen",
-            "task_status": task_status,
-            "head_oid": None,
-        }
-    if status.stdout.strip():
-        return {
-            "task_id": tid,
-            "worktree_path": str(target),
-            "branch": branch_name,
-            "eligible": False,
-            "reason": "dirty_worktree",
-            "detail": "Arbeitsbaum enthält uncommittete oder ungetrackte Dateien",
-            "task_status": task_status,
-            "head_oid": None,
-        }
-
-    head_res = subprocess.run(
-        ["git", "rev-parse", "--verify", "HEAD^{commit}"],
-        cwd=str(target), capture_output=True, text=True, check=False, timeout=10,
-    )
-    head_oid = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
-    if not _PUBLIC_SHA.fullmatch(head_oid):
-        return {
-            "task_id": tid,
-            "worktree_path": str(target),
-            "branch": branch_name,
-            "eligible": False,
-            "reason": "head_unverified",
-            "detail": "HEAD-Commit im Worktree konnte nicht verifiziert werden",
-            "task_status": task_status,
-            "head_oid": None,
-        }
-
-    recorded_head = scope_snapshot.get("head_oid")
-    if isinstance(recorded_head, str) and recorded_head and recorded_head != head_oid:
-        return {
-            "task_id": tid,
-            "worktree_path": str(target),
-            "branch": branch_name,
-            "eligible": False,
-            "reason": "scope_head_mismatch",
-            "detail": f"Worktree-HEAD ({head_oid[:12]}) weicht vom Scope-Beleg ({recorded_head[:12]}) ab",
-            "task_status": task_status,
-            "head_oid": head_oid,
-        }
-
-    unpushed, push_detail = _has_unpushed_commits(repo, target, tid, head_oid)
-    if unpushed:
-        return {
-            "task_id": tid,
-            "worktree_path": str(target),
-            "branch": branch_name,
-            "eligible": False,
-            "reason": "unpushed_commits",
-            "detail": f"Task-Branch enthält ungepushte Commits ({push_detail})",
-            "task_status": task_status,
-            "head_oid": head_oid,
-        }
-
-    return {
-        "task_id": tid,
-        "worktree_path": str(target),
-        "branch": branch_name,
-        "eligible": True,
-        "reason": "eligible",
-        "detail": f"Worktree erfüllt alle Abschluss-, Scope- und Git-Gates ({push_detail})",
-        "task_status": task_status,
-        "head_oid": head_oid,
-    }
-
-
-def cleanup_task_worktree(
-    task_id: int | str,
-    *,
-    delete_branch: bool = False,
-    repo_root: Path | None = None,
-    worktrees_dir: Path | None = None,
-    db_path: sqlite3.Connection | Path | str | None = None,
-    enforce_completion_contract: bool = False,
-    worker_task_binding=None,
-    require_task_binding: bool = False,
-) -> bool:
-    """Remove only a registered, clean task worktree without unpushed commits; never force-delete files."""
-    if require_task_binding and worker_task_binding is None:
-        return False
-    if worker_task_binding is not None:
-        # A live worker must leave its registered tree for independent review.
-        return False
-    repo = (repo_root or get_live_repo_root()).resolve()
-    wt_root = _resolve(worktrees_dir) if worktrees_dir is not None else get_worktrees_dir()
-    task_id_str = str(task_id).strip()
-    try:
-        tid = int(task_id_str)
-        if isinstance(task_id, bool) or tid <= 0 or str(tid) != task_id_str:
-            return False
-        if enforce_completion_contract or db_path is not None:
-            diag = inspect_task_worktree_cleanup(
-                tid, db_path=db_path, repo_root=repo, worktrees_dir=wt_root,
-            )
-            if not diag.get("eligible"):
+            head_oid = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
+            unpushed, _ = _has_unpushed_commits(repo, target, tid, head_oid)
+            if unpushed:
                 return False
-        from hub._services.chat import worker_write_guard as guard
-        _, resolved_wt_root = guard._paths(repo, wt_root)
-        target = guard._registered_tree(repo, resolved_wt_root, tid)
-        guard._fresh_locks(repo, resolved_wt_root, target)
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"],
-            cwd=str(target), capture_output=True, text=True, check=False, timeout=15,
-        )
-        if status.returncode != 0 or status.stdout.strip():
-            return False
-        head_res = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD^{commit}"],
-            cwd=str(target), capture_output=True, text=True, check=False, timeout=10,
-        )
-        head_oid = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
-        unpushed, _ = _has_unpushed_commits(repo, target, tid, head_oid)
-        if unpushed:
-            return False
-        guard._fresh_locks(repo, resolved_wt_root, target)
-        removed = subprocess.run(
-            ["git", "worktree", "remove", str(target)],
-            cwd=str(repo), capture_output=True, text=True, check=False, timeout=30,
-        )
-        if removed.returncode != 0:
-            return False
-        if delete_branch:
-            guard._fresh_locks(repo, resolved_wt_root, None)
-            deleted = subprocess.run(
-                ["git", "branch", "-d", f"bach-task/{task_id_str}"],
-                cwd=str(repo), capture_output=True, text=True, check=False, timeout=15,
+            guard._fresh_locks(repo, resolved_wt_root, target)
+            removed = subprocess.run(
+                ["git", "worktree", "remove", str(target)],
+                cwd=str(repo), capture_output=True, text=True, check=False, timeout=30,
             )
-            if deleted.returncode != 0:
-                cas_del = subprocess.run(
-                    ["git", "update-ref", "-d", f"refs/heads/bach-task/{task_id_str}", head_oid],
+            if removed.returncode != 0:
+                return False
+            if delete_branch:
+                guard._fresh_locks(repo, resolved_wt_root, None)
+                deleted = subprocess.run(
+                    ["git", "branch", "-d", f"bach-task/{task_id_str}"],
                     cwd=str(repo), capture_output=True, text=True, check=False, timeout=15,
                 )
-                if cas_del.returncode != 0:
-                    return False
-        return True
+                if deleted.returncode != 0:
+                    cas_del = subprocess.run(
+                        ["git", "update-ref", "-d", f"refs/heads/bach-task/{task_id_str}", head_oid],
+                        cwd=str(repo), capture_output=True, text=True, check=False, timeout=15,
+                    )
+                    if cas_del.returncode != 0:
+                        return False
+            return True
     except Exception:
         return False
 
@@ -2693,6 +2574,10 @@ def cleanup_completed_task_worktree(
 
     repo = (repo_root or get_live_repo_root()).resolve()
     wt_root = _resolve(worktrees_dir) if worktrees_dir is not None else get_worktrees_dir()
+    repo = _task_cleanup_repo(wt_root / f"task-{diag['task_id']}", repo)
+    if diag.get("task_status") != "done":
+        # Ein bestehender Task-Branch ohne Worktree blockiert die erneute Provisionierung des Tasks.
+        delete_branch = True
     cleaned = cleanup_task_worktree(
         diag["task_id"],
         delete_branch=delete_branch,
@@ -2775,6 +2660,36 @@ def gc_completed_task_worktrees(
         "skipped_task_ids": [d["task_id"] for d in diagnostics if not d.get("eligible")],
         "diagnostics": diagnostics,
     }
+
+
+_GC_INTERVAL_SECONDS = 1800
+_gc_last_start: float | None = None
+_gc_guard = threading.Lock()
+
+
+def maybe_gc_task_worktrees(*, interval: float = _GC_INTERVAL_SECONDS) -> bool:
+    """Startet höchstens alle `interval` Sekunden einen echten GC-Lauf im Hintergrund.
+
+    Wird beim Worker-Start aufgerufen: bisher rief nichts im Produktivbetrieb
+    `gc_completed_task_worktrees` auf, die Worktrees wuchsen ohne Obergrenze.
+    Fail-closed über die Gates von `inspect_task_worktree_cleanup`; Fehler bleiben folgenlos.
+    """
+    import time
+    global _gc_last_start
+    with _gc_guard:
+        now = time.monotonic()
+        if _gc_last_start is not None and now - _gc_last_start < interval:
+            return False
+        _gc_last_start = now
+
+    def _run() -> None:
+        try:
+            gc_completed_task_worktrees(dry_run=False)
+        except Exception:
+            logging.getLogger(__name__).warning("Task-Worktree-GC fehlgeschlagen", exc_info=True)
+
+    threading.Thread(target=_run, name="task-worktree-gc", daemon=True).start()
+    return True
 
 
 def reconcile_github_pr_task_state(

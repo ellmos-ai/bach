@@ -29,6 +29,8 @@ VERFUEGBARE ARTIKEL
 -------------------
   BASISWISSEN
   -----------
+  json_grundlagen.txt      JSON lesen, schreiben und austauschen
+
   was_ist_bach.txt         Was ist BACH? (Definition & Konzept)
                            - Agentic OS vs. RAG vs. Frameworks
                            - Kernkonzepte (Memory, Partner)

@@ -45,6 +45,7 @@ PAGE_READS = {
     "/skills/software": ["/api/capabilities/software"],
     "/skills/ocean": ["/api/capabilities/ocean"],
     "/user-inbox": ["/api/user-inbox"],
+    "/inbox": [],  # Shared navigation page, rendered without inbox API reads.
     "/memory": ["/api/memory/search"],
     "/domains": ["/api/domains/installed"],
     "/routinen": ["/api/routines"],
@@ -71,8 +72,6 @@ LEGACY_PAGE_FALLBACKS = {
     for path in ("/ati", "/financial", "/gesundheit", "/kontakte",
                  "/persoenlich", "/steuer")
 }
-LEGACY_PAGE_FALLBACKS["/inbox"] = (_NOTICE_ONLY + "; it holds the file inbox including the Förderplaner "
-                                   "quarantine/anonymisation tab")
 
 PAGE_ACTIONS = {
     "/agenten/subscription-agents": ["POST /api/agent-studio/subscription-agents/compose"],

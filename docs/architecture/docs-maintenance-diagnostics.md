@@ -53,6 +53,16 @@ erfolgreich erworbener Prozess-Ownership gesetzt; vor diesem Schritt bleibt der
 Wert null. Es gibt keine Tracebacks, Exception-Texte, Quellpfade,
 Quellzeilen, Task-Inhalte oder Zugangsdaten.
 
+Ein Fehler in `documentation_dispatch` kann zusätzlich `reason_code` enthalten.
+Der Writer übernimmt aus einer nativen `RepositoryBindingError` ausschließlich
+explizit erlaubte Bindungsgründe, etwa `maintenance_binding_conflict` oder
+`maintenance_legacy_enrollment_required`. Der Code erklärt die zurückgewiesene
+Operation und führt keinen Rebind aus. Der lokale Leser akzeptiert ältere
+v1-Belege ohne dieses Feld. Alte Leser verwerfen erweiterte Belege wegen ihrer
+festen Feldliste. Bei getrennten Aktualisierungen muss der
+Statusleser daher vor dem Writer aktualisiert werden. Der reguläre Übergang
+verwendet Writer und Leser aus demselben Checkout.
+
 Der Writer verlangt einen verfügbaren offiziellen Lock-Guard aus einer
 validierten Wartungskonfiguration, den aus der nativen TaskDB abgeleiteten lokalen
 Wartungspfad, eine bereits existierende Runtime und symlinkfreie Pfade. Beim frühen

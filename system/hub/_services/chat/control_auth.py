@@ -20,6 +20,21 @@ CONTROL_API_SECRET = "bach_control_api_token"
 def get_control_api_token() -> str:
     """Return the configured Control-API token without logging its value."""
 
+    # The embedded GUI listener has its own process-local credential. Prefer it
+    # while that listener is alive so trusted in-process callers never consult
+    # the user's OS keyring. Device tokens still use the normal validation path.
+    try:
+        from gui.control_runtime import internal_token
+        from gui.control_runtime import is_required
+
+        managed = internal_token()
+        if managed:
+            return managed
+        if is_required():
+            return ""
+    except (ImportError, RuntimeError):
+        pass
+
     configured = str(os.environ.get(CONTROL_API_TOKEN_ENV) or "").strip()
     if configured:
         return configured

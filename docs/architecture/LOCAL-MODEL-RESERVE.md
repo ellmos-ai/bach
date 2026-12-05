@@ -19,9 +19,23 @@ vorhandenen Abbruchgates. Ein ausgefallener Schreibaufruf wird nicht wiederholt.
 Die private Datei liegt unter dem tatsächlichen `BACH_RUNTIME_DIR`, sonst unter
 `~/.bach/runtime`, in `local-inference/resource-reserve.json`. Ohne Datei gilt das
 vorherige Verhalten; `not_configured` ist kein Nachweis gesicherter Reserve.
-Eine vorhandene ungültige Datei blockiert. Es gibt keine implizite Migration oder
-Schreibwirkung beim Lesen. Die Datei wird nach regulärer Sourceintegration anhand
-der nativen Modell-/Hostmessung vorbereitet, mit Locks und bestehenden Rechten.
+Eine vorhandene ungültige Datei blockiert. Lesen legt keine Konfiguration an.
+In **Einstellungen → Modelle & Ressourcen** lässt sich die Reserve für ein
+installiertes Ollama-Modell ausdrücklich speichern. Die Vorschau liest den
+Modell-Digest, die Mindestgröße und den Kontext des konfigurierten nativen
+Ollama-Anbieters. Die Eingaben
+für Betriebssystem, Speicherplatz, Modellgewichte, KV-Cache und Overhead sind
+Budgetgrenzen. Änderungen am installierten Modell, am Kontext oder an der Policy
+erfordern eine aktuelle Vorschau. Die Einrichtung lädt kein Modell.
+
+Der API-Vertrag ist `GET /api/system/models/resource-reserve?model=<Name>`
+und `PUT /api/system/models/resource-reserve`. Der Schreibaufruf bindet die
+Vorschau über `expected_revision`, `expected_digest` und `expected_num_ctx`.
+Änderungen an der Hostreserve wirken für alle Budgets dieser Installation. Die
+Vorschau nennt auch den im Budget gespeicherten Kontext. Weicht er vom
+Anbieterkontext ab, muss das Budget vor der Ausführung erneut geprüft und
+gespeichert werden. Der Worker prüft sein tatsächlich verwendetes Modell und
+seinen Kontext zusätzlich vor der Inferenz.
 
 Vertrag `bach.local-resource-reserve.v1`, ausschließlich folgende Felder:
 

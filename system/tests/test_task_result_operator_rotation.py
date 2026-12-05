@@ -33,7 +33,7 @@ class RotationTests(unittest.TestCase):
         self.assertTrue(device_auth.revoke_device("ticket-master-review-luna-session01a176e7", connection=self.conn))
         self.expected = owner.rotation_snapshot(self.conn, 47, operator_token=self.actor, expected_actor_device_id=45)
         self.temp = tempfile.TemporaryDirectory(prefix="private-operator-rotation-")
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()  # macOS /tmp is a symlink; _root_fd rejects those
         os.chmod(self.root, 0o700)
         self.credential = self.root / "ticket-master-review-luna-session01a176e7.txt"
         self.credential.write_text(self.old + "\n", encoding="utf-8")

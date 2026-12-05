@@ -2,6 +2,9 @@ name: module-gate
 
 on:
   pull_request:
+    # edited: the bauort is read from the PR title/body, so correcting it must re-run the gate.
+    # A manual re-run replays the original event payload and would keep the stale title.
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   workflow_dispatch:
