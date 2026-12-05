@@ -3853,8 +3853,14 @@ _API_KEY_SOURCES = {
 }
 
 
-# Backend -> service folder in the home credentials folder (one subfolder per service, file `api_key`). Not for openrouter/hermes.
-_CREDENTIALS_SERVICE_DIRS = {"claude-api": "anthropic", "openai": "openai"}
+# Extra key directories a host can configure (no default; the public code names no private storage layout). Each entry is a
+# directory laid out as <dir>/<service>/api_key; entries are separated like PATH (os.pathsep). Only these backends use it.
+API_KEY_DIRS_ENV = "BACH_API_KEY_DIRS"
+_API_KEY_SERVICE_DIRS = {"claude-api": "anthropic", "openai": "openai"}
+
+
+def _extra_key_dirs() -> list[Path]:
+    return [Path(os.path.expanduser(part.strip())) for part in os.environ.get(API_KEY_DIRS_ENV, "").split(os.pathsep) if part.strip()]
 
 
 def _load_api_key(name: str) -> str:
@@ -3875,14 +3881,12 @@ def _load_api_key_with_ref(name: str) -> tuple[str, str | None]:
     if configured:
         return configured, "env:" + env_var
 
-    # Files, first non-empty one wins: the legacy .credentials/<name>_api_key in the home directory, then the
-    # one-folder-per-service credentials folder there (<service>/api_key). Paths are built from parts: the
-    # repository's data gate refuses literal credential-folder paths in committed text.
-    home = Path.home()
-    candidates = [(home / ".credentials" / file_name, "file:" + file_name)]
-    service = _CREDENTIALS_SERVICE_DIRS.get(name)
+    # Files, first non-empty one wins: the legacy ~/.credentials/<name>_api_key, then <dir>/<service>/api_key for every
+    # directory in BACH_API_KEY_DIRS (unset by default).
+    candidates = [(Path(os.path.expanduser(f"~/.credentials/{file_name}")), "file:" + file_name)]
+    service = _API_KEY_SERVICE_DIRS.get(name)
     if service:
-        candidates.append((home / "CREDENTIALS" / service / "api_key", f"file:CREDENTIALS/{service}/api_key"))
+        candidates.extend((directory / service / "api_key", f"dirs:{service}/api_key") for directory in _extra_key_dirs())
     for path, ref in candidates:
         try:
             key = path.read_text(encoding="utf-8").strip()

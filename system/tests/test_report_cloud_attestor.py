@@ -177,57 +177,70 @@ def test_the_key_comes_from_the_existing_bach_lookup_env_then_credentials_file(m
 
 
 def _fresh_home(monkeypatch, tmp_path):
-    for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+    for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "BACH_API_KEY_DIRS"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     return tmp_path
 
 
-def _put(tmp_path, folder, name, text):
-    target = tmp_path / folder
+def _put(base, folder, name, text):
+    target = base / folder
     target.mkdir(parents=True, exist_ok=True)
     (target / name).write_text(text, encoding="utf-8")
 
 
-def test_the_credentials_folder_is_the_last_source_one_subfolder_per_service(monkeypatch, tmp_path):
+def test_extra_key_directories_are_only_read_when_a_host_configures_them(monkeypatch, tmp_path):
     from hub._services.chat import telegram_chat
 
     home = _fresh_home(monkeypatch, tmp_path)
+    keys = home / "host-keys"
+    _put(keys, "openai", "api_key", "sk-dir-openai\n")
+    _put(keys, "anthropic", "api_key", "sk-dir-anthropic\n")
+    # no default: a directory next to the home that nobody configured is never looked at
     assert telegram_chat._load_api_key_with_ref("openai") == ("", None)
-    _put(home, "CREDENTIALS/openai", "api_key", "sk-folder-openai\n")
-    _put(home, "CREDENTIALS/anthropic", "api_key", "sk-folder-anthropic\n")
-    assert telegram_chat._load_api_key_with_ref("openai") == ("sk-folder-openai", "file:CREDENTIALS/openai/api_key")
-    assert telegram_chat._load_api_key_with_ref("claude-api") == ("sk-folder-anthropic", "file:CREDENTIALS/anthropic/api_key")
-    assert cloud_model_dependency("claude-api", "claude-sonnet-4-6")["backend"].api_key == "sk-folder-anthropic"
-    # priority: the legacy file beats the folder, the environment beats both
+    monkeypatch.setenv("BACH_API_KEY_DIRS", str(keys))
+    assert telegram_chat._load_api_key_with_ref("openai") == ("sk-dir-openai", "dirs:openai/api_key")
+    assert telegram_chat._load_api_key_with_ref("claude-api") == ("sk-dir-anthropic", "dirs:anthropic/api_key")
+    assert cloud_model_dependency("claude-api", "claude-sonnet-4-6")["backend"].api_key == "sk-dir-anthropic"
+    # priority: the legacy file beats the directories, the environment beats both
     _put(home, ".credentials", "openai_api_key", "sk-legacy\n")
     assert telegram_chat._load_api_key("openai") == "sk-legacy"
     monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
     assert telegram_chat._load_api_key("openai") == "sk-env"
 
 
-def test_an_empty_or_unusable_earlier_source_falls_through_to_the_folder(monkeypatch, tmp_path):
+def test_several_directories_are_tried_in_order_and_an_empty_source_falls_through(monkeypatch, tmp_path):
+    import os as _os
+
     from hub._services.chat import telegram_chat
 
     home = _fresh_home(monkeypatch, tmp_path)
-    _put(home, ".credentials", "openai_api_key", "  \n")  # empty legacy file does not hide the folder
-    _put(home, "CREDENTIALS/openai", "api_key", "sk-folder\n")
-    assert telegram_chat._load_api_key("openai") == "sk-folder"
+    first, second = home / "first", home / "second"
+    _put(first, "openai", "api_key", "  \n")  # blank: does not hide the next directory
+    _put(second, "openai", "api_key", "sk-second\n")
+    _put(home, ".credentials", "openai_api_key", "   \n")  # an empty legacy file does not hide the directories either
+    monkeypatch.setenv("BACH_API_KEY_DIRS", _os.pathsep.join([str(first), "", str(second)]))
+    assert telegram_chat._load_api_key("openai") == "sk-second"
+    _put(first, "openai", "api_key", "sk-first\n")
+    assert telegram_chat._load_api_key("openai") == "sk-first", "the first non-empty directory wins"
 
 
-def test_blank_directory_or_foreign_service_files_in_the_folder_are_no_key(monkeypatch, tmp_path):
+def test_blank_directory_or_foreign_service_files_in_a_key_directory_are_no_key(monkeypatch, tmp_path):
     from hub._services.chat import telegram_chat
 
     home = _fresh_home(monkeypatch, tmp_path)
-    _put(home, "CREDENTIALS/openai", "api_key", " \n")
+    keys = home / "host-keys"
+    monkeypatch.setenv("BACH_API_KEY_DIRS", str(keys))
+    _put(keys, "openai", "api_key", " \n")
     assert telegram_chat._load_api_key_with_ref("openai") == ("", None)
-    (home / "CREDENTIALS" / "anthropic" / "api_key").mkdir(parents=True)  # a directory where the file should be
+    (keys / "anthropic" / "api_key").mkdir(parents=True)  # a directory where the file should be
     assert telegram_chat._load_api_key_with_ref("claude-api") == ("", None)
     assert cloud_model_dependency("claude-api", "claude-sonnet-4-6") is None
-    _put(home, "CREDENTIALS/anthropic", "other_key", "sk-not-the-agreed-name")  # only the agreed file name counts
-    _put(home, "CREDENTIALS/openai", "api_key", "")
-    assert telegram_chat._load_api_key("openai") == "" and telegram_chat._load_api_key("claude-api") == ""
-    (home / "CREDENTIALS" / "anthropic" / "api_key").rmdir()
-    _put(home, "CREDENTIALS/anthropic", "api_key", "sk-anthropic-only")
-    assert telegram_chat._load_api_key("openai") == "", "the anthropic folder never serves openai"
+    _put(keys, "anthropic", "other_key", "sk-not-the-agreed-name")  # only the agreed file name counts
+    assert telegram_chat._load_api_key("claude-api") == ""
+    (keys / "anthropic" / "api_key").rmdir()
+    _put(keys, "anthropic", "api_key", "sk-anthropic-only")
+    assert telegram_chat._load_api_key("openai") == "", "the anthropic directory never serves openai"
+    monkeypatch.setenv("BACH_API_KEY_DIRS", str(keys / "missing"))  # a configured directory that does not exist
+    assert telegram_chat._load_api_key("claude-api") == ""
