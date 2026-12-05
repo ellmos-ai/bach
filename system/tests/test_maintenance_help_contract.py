@@ -94,6 +94,35 @@ def test_maintenance_help_files_document_real_cli_and_runtime_contract(suffix: s
         assert routine in text, f"{path.name}: missing routine {routine}"
 
 
+# Localized section headings: the body must be translated, not copied from the German file.
+LOCALE_HEADINGS = {
+    "": ("CLI-AKTIONEN (bach scheduler maintenance)", "STATUS- & FEHLERVERTRAG", "WERKZEUGE IN system/tools/maintenance/",
+         "LEGACY-HINWEIS (MaintainHandler)"),
+    "_en": ("CLI ACTIONS (bach scheduler maintenance)", "STATUS AND FAILURE CONTRACT", "TOOLS IN system/tools/maintenance/",
+            "LEGACY NOTE (MaintainHandler)"),
+    "_es": ("ACCIONES CLI (bach scheduler maintenance)", "CONTRATO DE ESTADO Y FALLOS", "HERRAMIENTAS EN system/tools/maintenance/",
+            "NOTA SOBRE LEGACY (MaintainHandler)"),
+    "_ja": ("CLI アクション (bach scheduler maintenance)", "ステータス・障害契約", "system/tools/maintenance/ のツール",
+            "レガシーに関する注意 (MaintainHandler)"),
+    "_ru": ("ДЕЙСТВИЯ CLI (bach scheduler maintenance)", "КОНТРАКТ СОСТОЯНИЯ И СБОЕВ", "ИНСТРУМЕНТЫ В system/tools/maintenance/",
+            "ЗАМЕЧАНИЕ О LEGACY (MaintainHandler)"),
+    "_zh": ("CLI 操作 (bach scheduler maintenance)", "状态与故障契约", "system/tools/maintenance/ 中的工具",
+            "遗留说明 (MaintainHandler)"),
+}
+GERMAN_BODY_MARKERS = ("CLI-AKTIONEN", "FEHLERVERTRAG", "WERKZEUGE IN", "LEGACY-HINWEIS", "Hinweis:", "Optionen (",
+                       "ueberschreibt", "Gueltige", "Ungueltig", "Zuletzt validiert")
+
+
+@pytest.mark.parametrize("suffix", LANG_SUFFIXES)
+def test_maintenance_help_body_is_localized_per_language(suffix: str) -> None:
+    text = (HELP_TOOLS_DIR / f"maintenance{suffix}.txt").read_text(encoding="utf-8")
+    for heading in LOCALE_HEADINGS[suffix]:
+        assert heading in text, f"maintenance{suffix}.txt: missing localized heading {heading!r}"
+    if suffix:
+        for marker in GERMAN_BODY_MARKERS:
+            assert marker not in text, f"maintenance{suffix}.txt still contains German text {marker!r}"
+
+
 def test_tools_index_and_maintenance_readme_and_gap_analysis_exist_and_align() -> None:
     index_text = (HELP_TOOLS_DIR / "_index.txt").read_text(encoding="utf-8")
     assert "maintenance" in index_text

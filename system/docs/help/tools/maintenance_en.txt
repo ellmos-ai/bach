@@ -10,26 +10,26 @@ Documents the production documentation maintenance service (`bach scheduler main
 the status/failure contract in `maintenance_runtime.py`, and all tools under
 `system/tools/maintenance/` (see `system/tools/maintenance/README.md` for details).
 
-CLI-AKTIONEN (bach scheduler maintenance)
------------------------------------------
-  bach scheduler maintenance status [--json] [--runtime-dir PFAD] [--config PFAD]
-  bach scheduler maintenance plan [--lock-tools-root PFAD] [--protected-root PFAD ...]
+CLI ACTIONS (bach scheduler maintenance)
+----------------------------------------
+  bach scheduler maintenance status [--json] [--runtime-dir PATH] [--config PATH]
+  bach scheduler maintenance plan [--lock-tools-root PATH] [--protected-root PATH ...]
                                   [--interval-seconds N] [--poll-seconds N]
-                                  [--assigned-slot SLOT] [--required-model MODELL] [--enable]
+                                  [--assigned-slot SLOT] [--required-model MODEL] [--enable]
   bach scheduler maintenance launch-plan
-  bach scheduler maintenance configure --lock-tools-root PFAD --protected-root PFAD ... [--enable]
+  bach scheduler maintenance configure --lock-tools-root PATH --protected-root PATH ... [--enable]
   bach scheduler maintenance tick
   bach scheduler maintenance serve
   bach scheduler maintenance provider-neutral [--wait-seconds N]
 
-  Optionen (maintenance_cli.py): --json, --config, --runtime-dir, --lock-tools-root,
-  --protected-root, --interval-seconds (Default 300), --poll-seconds (Default 60),
+  Options (maintenance_cli.py): --json, --config, --runtime-dir, --lock-tools-root,
+  --protected-root, --interval-seconds (default 300), --poll-seconds (default 60),
   --assigned-slot, --required-model, --wait-seconds, --enable.
-  Hinweis: add_help=False (kein --help). Kanonische Runtime: ~/.bach/maintenance/config.json.
-  configure ueberschreibt keine bestehende config.json.
+  Note: add_help=False (no --help). Canonical runtime: ~/.bach/maintenance/config.json.
+  configure never overwrites an existing config.json.
 
-STATUS- & FEHLERVERTRAG (maintenance_runtime.py / maintenance_failure.py)
--------------------------------------------------------------------------
+STATUS AND FAILURE CONTRACT (maintenance_runtime.py / maintenance_failure.py)
+-----------------------------------------------------------------------------
   STATUS_SCHEMA:           bach.maintenance-status.v1
   CONFIG_SCHEMA:           bach.maintenance-config.v1
   FAILURE_SCHEMA:          bach.maintenance-failure.v1
@@ -40,37 +40,37 @@ STATUS- & FEHLERVERTRAG (maintenance_runtime.py / maintenance_failure.py)
   JOB_ID:                  bach.docs.delta
   HEARTBEAT_INTERVAL:      15 s | poll_seconds: 5..300 | age_limit: 2 * poll_seconds + 30
   LOCK_SCAN_BUDGET:        20 s | LOCK_WAIT_BUDGET: 1800 s
-  config Defaults:         min_available_mib=512, max_state_db_bytes=67108864
-  Receipt-Grenzen:         status.json <= 65536 B, runs <= 10, jobs <= 5,
+  config defaults:         min_available_mib=512, max_state_db_bytes=67108864
+  Receipt limits:          status.json <= 65536 B, runs <= 10, jobs <= 5,
                            documentation.packages <= 6, documentation.routines <= 6,
-                           semantic_review_completed=false (hart in Public-Projektion)
+                           semantic_review_completed=false (hard-coded in the public projection)
   STATES (7):              running, busy, backoff, storage_budget, storage_reserve,
                            stopped, waiting_for_lock
   TASK_STATES (9):         pending, open, in_progress, review, done, completed,
                            cancelled, blocked, archived
   PACKAGES (5):            workers, scheduler, memory, governance, gui (+ optional root)
   ROUTINES (4):            help_forensic, roadmap_review, doc_freshness, docs_changelog_review
-  Receipt-Pflichtfelder:   schema, service, pid, root_id, poll_seconds, create_time,
+  Required receipt fields: schema, service, pid, root_id, poll_seconds, create_time,
                            state, provider, generation ([a-f0-9]{32}), config_hash, observed_at
-  Public-Projektion:       + running, identity (verified|unverified), age_seconds, reason,
+  Public projection:       + running, identity (verified|unverified), age_seconds, reason,
                            runs[], documentation{packages,routines}, jobs[], last_failure
 
-WERKZEUGE IN system/tools/maintenance/ (23 Python-Skripte)
------------------------------------------------------------
-  Service & Ressourcen:    scheduler_maintenance.py (Serve-Einstiegspunkt), resource_host.py,
+TOOLS IN system/tools/maintenance/ (23 Python scripts)
+------------------------------------------------------
+  Service & resources:     scheduler_maintenance.py (serve entry point), resource_host.py,
                            memory_pressure_unload_guard.py, watchdog_unload_patch.py
-  Doku & Pfade:            doc_path_updater.py, header_migrate.py, path_healer.py,
+  Docs & paths:            doc_path_updater.py, header_migrate.py, path_healer.py,
                            translate_tools_en.py
-  Skills, Registry, Tools: generate_skills_report.py, register_skills.py, registry_watcher.py,
+  Skills, registry, tools: generate_skills_report.py, register_skills.py, registry_watcher.py,
                            skill_health_monitor.py, sync_registry.py, sync_skills.py,
                            sync_utils.py, tool_discovery.py, tool_registry_boot.py, tool_scanner.py
-  Tasks, Boot & Hygiene:   archive_done_tasks.py, create_boot_checks.py, migrate_restructure.py,
+  Tasks, boot & hygiene:   archive_done_tasks.py, create_boot_checks.py, migrate_restructure.py,
                            standard_fixer.py, task_statistics.py (+ ordner_flattening_komplett.sh)
 
-LEGACY-HINWEIS (MaintainHandler)
---------------------------------
-  hub/maintain.py (MaintainHandler) ist @deprecated_legacy_bach("system-gap-master").
-  Gueltige Legacy-Operationen in MaintainHandler.get_operations():
+LEGACY NOTE (MaintainHandler)
+-----------------------------
+  hub/maintain.py (MaintainHandler) is @deprecated_legacy_bach("system-gap-master").
+  Valid legacy operations in MaintainHandler.get_operations():
   docs, duplicates, generate, export, health, pattern, scan, clean, json, heal,
   docs-paths, registry, skills, sync, headers, skill-help, workflows, nul, list.
-  Ungueltig/nicht existent: Subcommands `--tools maintenance`, `maintain services`, `maintain tasks`.
+  Invalid / non-existent: subcommands `--tools maintenance`, `maintain services`, `maintain tasks`.
