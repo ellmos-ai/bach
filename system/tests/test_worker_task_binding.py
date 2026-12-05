@@ -387,6 +387,14 @@ def test_assignment_completion_uses_authority_ack_not_stale_slot_projection(tmp_
     worker = {"id": wid, "name": "Stale view", "type": "once", "sub_mode": "task_worker",
               "status": "running" if case == "actual-ack" else "completed",
               "task_id": 42 if case == "actual-ack" else None}
+    # Admission reads the default slots file and needs this worker in it; the stubbed projection below stays deliberately stale.
+    slots_path = str(tmp_path / "slots.json")
+    initialize_slots_config(slots_path)
+    monkeypatch.setattr(slots_config, "DEFAULT_SLOTS_FILE", slots_path)
+    monkeypatch.setattr(control, "_prepare_bound_task_scope", lambda binding, slot: None)
+    stored = slots_config.load_slots_config(slots_path)
+    stored["dynamic_workers"].append(dict(worker))
+    slots_config.save_slots_config(stored, slots_path)
     if case == "actual-ack":
         worker.update({
             "backend": "ollama-cloud", "model": "kimi-k3:cloud",
