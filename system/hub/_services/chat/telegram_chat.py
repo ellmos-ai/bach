@@ -5540,16 +5540,19 @@ def _local_start_capacity_refusal(worker_id: str, start_request_id: str | None) 
 
     Otherwise the run takes a task lease, waits wait_seconds, aborts and leaves a
     resolver task (T-20261205-614547325). Read-only snapshot like the chat check;
-    the model boundary still rechecks every gate, unknown observations never refuse.
+    the model boundary still rechecks every gate. Anything unexpected fails open,
+    so the existing admission keeps answering unknown or colliding worker IDs.
+    asyncio.run raises inside a running event loop and thus also fails open;
+    today's callers (Control handler, restart resume) run in plain threads.
     """
-    slot = get_worker_slot(worker_id)
-    known = _WORKER_EXECUTIONS.get(worker_id)
-    if (not isinstance(slot, dict) or slot.get("status") == "running"
-            or (known is not None and known.start_request_id == start_request_id)
-            or slot.get("backend") != "ollama"
-            or str(slot.get("model") or "").lower().endswith(":cloud")):
-        return None
     try:
+        slot = get_worker_slot(worker_id)
+        known = _WORKER_EXECUTIONS.get(worker_id)
+        if (not isinstance(slot, dict) or slot.get("status") == "running"
+                or (known is not None and known.start_request_id == start_request_id)
+                or slot.get("backend") != "ollama"
+                or str(slot.get("model") or "").lower().endswith(":cloud")):
+            return None
         from hub._services.chat import local_resource_reserve
         policy, _version = local_resource_reserve.read_policy()
         if not isinstance(policy, dict) or policy.get("enabled") is not True:
@@ -5560,10 +5563,11 @@ def _local_start_capacity_refusal(worker_id: str, start_request_id: str | None) 
             return None
         receipt = asyncio.run(asyncio.wait_for(
             local_resource_reserve.probe(selected, model), timeout=5.0))
+        state = receipt.get("state")
+        if (receipt.get("admitted") is not False or not isinstance(state, str)
+                or state not in _START_CAPACITY_REFUSALS):
+            return None
     except Exception:  # noqa: BLE001 -- no verified refusal: the runtime gate decides
-        return None
-    state = receipt.get("state") if isinstance(receipt, dict) else None
-    if receipt.get("admitted") is not False or state not in _START_CAPACITY_REFUSALS:
         return None
     capacity = {key: receipt.get(key) for key in (
         "model", "memory_required_bytes", "memory_available_bytes", "memory_total_bytes")}

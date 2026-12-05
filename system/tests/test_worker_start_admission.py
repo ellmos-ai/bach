@@ -1616,5 +1616,32 @@ def test_cloud_model_start_skips_local_reserve(admission, monkeypatch):
     monkeypatch.setattr(local_resource_reserve, "read_policy", lambda: pytest.fail("cloud model needs no reserve"))
     monkeypatch.setattr(control, "begin_assignment", lambda **kw: kw)
     monkeypatch.setattr(control, "finish_assignment", lambda *args, **kw: None)
-    result, code = control.start_worker_execution(worker["id"], start_request_id="d" * 32)
+    control.start_worker_execution(worker["id"], start_request_id="d" * 32)
     assert worker["id"] in control._WORKER_EXECUTIONS
+
+
+@pytest.mark.parametrize("receipt", [None, {"state": ["waiting_memory_reserve"], "admitted": False}, "ready"])
+def test_local_start_admission_fails_open_on_malformed_receipt(admission, monkeypatch, receipt):
+    """#869 F2: a malformed probe result never aborts the start; the runtime gate decides."""
+    from hub._services.chat import local_resource_reserve
+    control, worker = admission
+    update_slot(worker["id"], {"backend": "ollama", "model": "inkling-2-mini"})
+    monkeypatch.setattr(local_resource_reserve, "read_policy", lambda: ({"enabled": True}, "v" * 64))
+    monkeypatch.setattr(control.ChatRuntime, "_uses_local_compute", staticmethod(lambda _backend: True))
+    async def probe(*_args, **_kw):
+        return receipt
+    monkeypatch.setattr(local_resource_reserve, "probe", probe)
+    monkeypatch.setattr(control, "begin_assignment", lambda **kw: kw)
+    monkeypatch.setattr(control, "finish_assignment", lambda *args, **kw: None)
+    assert control._local_start_capacity_refusal(worker["id"], "e" * 32) is None
+    control.start_worker_execution(worker["id"], start_request_id="e" * 32)
+    assert worker["id"] in control._WORKER_EXECUTIONS
+
+
+def test_local_start_admission_fails_open_on_unresolvable_worker(admission, monkeypatch):
+    """#869 F1: slot resolution errors stay with the existing admission answer."""
+    control, worker = admission
+    def broken(_ident):
+        raise ValueError("synthetic missing worker registry")
+    monkeypatch.setattr(control, "get_worker_slot", broken)
+    assert control._local_start_capacity_refusal(worker["id"], "f" * 32) is None
