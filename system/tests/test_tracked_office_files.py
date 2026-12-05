@@ -52,11 +52,14 @@ def test_no_tracked_office_or_mail_files_outside_the_allowlist():
     )
 
 
-def test_allowlist_entries_are_tracked_and_justified():
+def test_allowlist_entries_are_tracked_justified_and_not_ignored():
+    allowed = _allowlist()
     tracked = set(_tracked())
-    for path, reason in _allowlist().items():
+    for path, reason in allowed.items():
         assert reason, f"{path}: Begründung nach '|' fehlt"
         assert path in tracked, f"{path}: steht auf der Liste, ist aber nicht getrackt"
+    if allowed:  # jede Ausnahme braucht ein !-Muster in .gitignore
+        assert not _git("check-ignore", "--no-index", *allowed).strip()
 
 
 def test_gitignore_blocks_every_office_and_mail_extension():
