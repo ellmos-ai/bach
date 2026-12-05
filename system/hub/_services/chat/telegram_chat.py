@@ -9046,7 +9046,10 @@ class ControlHandler(BaseHTTPRequestHandler):
                         self._json({"error": "Dauerbetriebsfreigabe konnte nicht widerrufen werden"}, 503)
                         return
                     updated = update_slot(slot_id, updates)
-                record_activity(slot_id, f"Slot {slot_id} aktualisiert", "ok")
+                # The cold-start opt-in widens who may use the reviewed gate: name it in the history.
+                record_activity(slot_id, f"Slot {slot_id} aktualisiert" + (
+                    f" (cold_start_opt_in={updates['cold_start_opt_in']!r})"
+                    if "cold_start_opt_in" in updates else ""), "ok")
                 self._json({"ok": True, "slot": _without_private_model_request_runs(updated)})
             except KeyError as e:
                 self._json({"error": str(e)}, 404)
