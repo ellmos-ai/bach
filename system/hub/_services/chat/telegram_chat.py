@@ -7506,8 +7506,12 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                         return
                     # A run that ended without any submission (a partial one closes the
                     # binding) gets one reminder turn in the same lease, never more
-                    # (T-20261205-605772858). Reviews keep their own fixed prompt.
+                    # (T-20261205-605772858). Reviews keep their own fixed prompt; a
+                    # profile without task_manage cannot submit, so it gets none.
+                    allowed = current_slot.get("allowed_tools")
                     if (not task_completed and not control.task_binding.closed
+                            and current_slot.get("allow_tools", True) is not False
+                            and (allowed is None or "task_manage" in allowed)
                             and not control.task_binding.has_result_receipt
                             and getattr(control.task_binding, "_review_grant", None) is None
                             and control.delivery_nudge_task_id != control.task_binding.task_id):
@@ -7517,7 +7521,10 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                                      "einmalige Nachforderung", "pending")
                         prompt_to_run = _DELIVERY_NUDGE_PROMPT
                         continue
-                    assigned_task_id = current_slot.get("task_id")
+                    # The reminder turn re-reads the slot; the bound task stays the run's task.
+                    assigned_task_id = current_slot.get("task_id") or (
+                        control.task_binding.task_id
+                        if control.delivery_nudge_task_id == control.task_binding.task_id else None)
                     if assigned_task_id not in (None, "", 0, "0") and not task_completed:
                         _update_worker_slot(control, {
                             "status": "idle",
