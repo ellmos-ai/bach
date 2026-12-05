@@ -1,96 +1,56 @@
-# Wiki-Autorenbericht – persoenlicher-assistent
+# Wiki-Autorenbericht: persoenlicher-assistent
 
-Datum: 2026-11-10
+Datum des Laufs: 2026-11-10 · Fassung korrigiert: 2026-12-05 (Review von PR #759)
 Auftrag: Task #2110 (Korrekturrunde, review_findings_contract_not_met)
 
-## Ausgangslage / Korrekturhinweis
+## Ausgangslage
 
-Eine fruehere Korrekturrunde hatte nur die Pflege-Dateien SKILL.md,
-manifest.json, wiki/_index.txt und wiki/wiki_konventionen.txt angepasst,
-ohne einen echten Beitrag zum Wiki-Bestand (Review-Befund: Vertrag nicht
-erfuellt). Dieser Bericht begleitet die nachgeholte Lieferung: ein
-echter Wiki-Artikel wurde erstellt und der Wiki-Index bereinigt.
+Eine frühere Korrekturrunde hatte nur Pflegedateien angepasst, ohne einen Beitrag zum Wiki-Bestand (Review-Befund:
+Vertrag nicht erfüllt). Der nachgelieferte Beitrag ist der Artikel **JSON-Grundlagen**. Er liegt im kanonischen Wiki unter
+`system/wiki/json_grundlagen.txt` und ist in `system/wiki/_index.txt` aufgeführt (aufgenommen mit PR #831). Die
+ursprünglich unter `wiki/` im Repository-Wurzelverzeichnis angelegten Dateien waren falsch platziert und sind entfernt.
 
-## Agentenauswahl (Kriterium: aelteste_pflege)
+## Agentenauswahl (Kriterium: ältester Pflegestand)
 
-Kriterium: von den waehlbaren Agenten wird derjenige gewaehlt, dessen
-SKILL.md den aeltesten Pflegestand (updated-Datum) hat – der Wiki-
-Beitrag dient damit dem am laengsten ungepflegten Agenten als
-Wissenszuwachs.
+Gewählt wird der Agent, dessen `SKILL.md` das älteste `updated`-Datum trägt. Gemessen am 2026-12-05 an
+`system/agents/persoenlicher-assistent/SKILL.md` (Kopf, Zeilen 5 und 6): `created: 2026-01-23`, `updated: 2026-02-04`.
+Die Vergleichswerte der übrigen Agenten in der ersten Fassung (Stand des Laufs vom 2026-11-10) wurden hier nicht erneut
+erhoben und sind deshalb nicht übernommen; das Auswahlergebnis beruht auf dem belegten Wert oben.
 
-| Agent | created (SKILL.md) | updated (SKILL.md) | Anmerkung |
-|---|---|---|---|
-| bueroassistent / gesundheitsassistent | – | 2026-03-12 | |
-| ati / _experts | – | 2026-09-18 | |
-| entwickler | – | 2026-09-17 | |
-| persoenlicher-assistent | 2026-01-23 | 2026-02-04 | GEWAEHLT (aeltester Pflegestand) |
-| personas | – | 2026-03-12 | |
-| queue-maintainer | – | 2026-10-16 | |
-| reflection | – | 2026-09-18 | |
-| research | – | 2026-09-17 | |
-| test-agent | – | 2026-09-18 | |
-| versicherungen | – | 2026-09-18 | |
-| wiki-author | – | 2026-10-30 | |
-| zuordnungsregler | – | 2026-10-16 | |
+## Lückenanalyse
 
-Beleg: system/agents/persoenlicher-assistent/SKILL.md, Zeilen 6–7
-(created 2026-01-23, updated 2026-02-04). Alle aufgefuhrten Werte
-wurden aus den jeweiligen SKILL.md-Dateien gelesen (Kontroll-Lese-
-vorgaben ueber alle elf Agenten im selben Lauf).
+| Wissensbereich | Im Wiki? | Priorität |
+|---|---|---|
+| JSON-Datenformat | nein (im Index standen nur Einträge ohne Datei) | hoch |
+| Wissenschaftliche Recherche | nein | mittel, Folgedurchlauf |
 
-## Luecken-Tabelle
+Ein Thema pro Durchlauf. JSON wurde gewählt, weil mehrere BACH-Agenten strukturierte Schlüssel/Wert-Daten verarbeiten.
 
-| Wissensbereich | Im Wiki? | Aktuell? | Prioritaet |
-|---|---|---|---|
-| JSON-Datenformat | Nein ( zuvor nur Phantom-Eintragungen in _index.txt) | – | Hoch |
-| Wissenschaftliche Recherche (research) | Nein | – | Mittel (Folgezeitraum) |
+## Herkunft der Aussagen (getrennt nach Klasse)
 
-Notiz: EIN Thema pro Autorendurchlauf. JSON wurde gewählt wegen
-universeller Relevanz: zahlreiche BACH-Agenten verarbeiten strukturierte
-Schluessel/Wert-Daten. Das Thema Recherche wurde fuer einen spaeteren
-Durchlauf vermerkt.
+**Primärquellen, die der veröffentlichte Artikel angibt** (Kopfzeile `Quellen:` in `system/wiki/json_grundlagen.txt`):
+1. RFC 8259, https://www.rfc-editor.org/rfc/rfc8259.html (Standard des Formats)
+2. Python-Dokumentation zum Modul `json`, https://docs.python.org/3/library/json.html
 
-## Recherche-Block
+**Sekundärquellen:** keine zugesichert. Die in der ersten Fassung als „offiziell“ aufgeführte Wikipedia-Seite ist keine
+Primärquelle und wird nicht als Beleg angegeben.
 
-Thema: JSON-Datenformat – Grundlagen
+**Referenzwissen ohne Abruf:** In dem Lauf vom 2026-11-10 wurde kein Webwerkzeug benutzt. Die Aussagen entstanden aus
+dem Referenzwissen des Autoren-Agenten; die oben genannten URLs wurden in jenem Lauf **nicht abgerufen**. Die
+Korrekturrunde (PR #831) hat den Artikel gegen die beiden Primärquellen geprüft.
 
-Quellen (offiziell, langlebig stabil):
-1. https://www.json.org/json-de.html
-2. https://docs.python.org/3/library/json.html
-3. https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON
-4. https://de.wikipedia.org/wiki/JavaScript_Object_Notation
-
-Kernaussagen (im Artikel enthalten):
-- JSON = JavaScript Object Notation; textbasiert; Anfang der 2000er
-  von Douglas Crockford etabliert; Standardisierung RFC 8259 (2017)
-  und ECMA-404.
-- Sechs Werttypen: null, true/false, Zahl, Zeichenkette, Array, Objekt.
-- Objekt-Schluessel immer in doppelten Anfuehrungszeichen; Kommentare
-  nicht vorgesehen.
-- Kein eigener Datumstyp -> Konvention ISO-8601-Zeichenkette
-  ("JJJJ-MM-TT", z. B. "2026-11-10").
-- Standardkodierung UTF-8.
-- Python: Standardmodul json mit json.loads() / json.dumps(), ueblich
-  indent=2 und ensure_ascii=False.
-- Browser: JSON.parse() / JSON.stringify() im JSON-Objekt (MDN).
+**Nachgeprüft am 2026-12-05 (Ausführung):** `json.dumps({"k": "Schlüssel"}, ensure_ascii=False)` liefert
+`{"k": "Schlüssel"}`; ohne `ensure_ascii=False` entsteht `{"k": "Schl\u00fcssel"}`. `ensure_ascii=False` gibt
+Nicht-ASCII-Zeichen also direkt aus; es erzeugt keine Umschrift wie `ae`, `oe`, `ue`. Die frühere Fassung dieses Berichts
+und des Artikels enthielt die gegenteilige Behauptung; sie ist falsch und wurde korrigiert.
 
 ## BACH-Relevanz
 
-- system/agents/research/SKILL.md (Zeilen 1–80): strukturierte
-  Wissensschaetze sind Arbeitsmaterial der Recherche; JSON ist das
-  uebliche Austauschformat fuer solche Strukturen.
-- system/agents/queue-maintainer/SKILL.md (Zeilen 1–14): Task-Verwaltung
-  arbeitet mit strukturierten Feldlisten (Schluessel/Wert).
-- system/agents/gesundheitsassistent/SKILL.md: gesundheitsbezogene
-  Datenbestaete; strukturierte Formate wie JSON sind Basis fuer
-  Metadaten.
-- wiki/wiki_konventionen.txt (Zeilen 1–35): Format- und Indexregeln;
-  die Frontmatter-Felder created/updated folgen derselben
-  Schluessel/Wert-Logik wie JSON.
+- `system/agents/research/SKILL.md`: strukturierte Wissensbestände sind Arbeitsmaterial der Recherche.
+- `system/agents/queue-maintainer/SKILL.md`: die Task-Verwaltung arbeitet mit strukturierten Feldlisten.
+- `system/wiki/wiki_konventionen.txt`: Format- und Indexregeln der Wiki-Artikel.
 
-## Ehrliche Recherche-Herkunft
+## Workflow-Quelle
 
-Es wurde kein Webtool genutzt – weder fuer diesen Bericht noch fuer den
-erstellten Artikel. Die Inhalte stammen aus dem Referenzwissen des
-Autoren-Agenten; die vier genannten URLs werden als offizielle,
-langlebig stabile Dauerreferenzen angegeben.
+Der Ablauf des Wiki-Autors steht kanonisch in `system/skills/workflows/wiki-author.md`. `system/wiki/wiki_author_workflow.txt`
+ist die Hilfeansicht dazu; `system/agents/wiki-author/SKILL.md` verweist auf beide, statt den Ablauf zu wiederholen.
