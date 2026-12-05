@@ -113,7 +113,7 @@ async def cloud_attestor(backend: Any, model: Any) -> dict[str, Any]:
 
 def _load_key(backend_id: str) -> str:
     """The existing BACH credential lookup (environment variable, else ``~/.credentials/<name>_api_key``, else
-    the credentials folder in the home directory: ``<anthropic|openai>/api_key``)."""
+    ``<dir>/<anthropic|openai>/api_key`` for each directory in ``BACH_API_KEY_DIRS``, which a host sets and which has no default)."""
     from hub._services.chat.telegram_chat import _load_api_key
 
     return _load_api_key(backend_id)

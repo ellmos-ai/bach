@@ -13,8 +13,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 _SEAL = object()
 _CREDENTIAL_REFS = {
-    "openai": {"env:OPENAI_API_KEY", "file:openai_api_key", "file:CREDENTIALS/openai/api_key"},
-    "claude-api": {"env:ANTHROPIC_API_KEY", "file:anthropic_api_key", "file:CREDENTIALS/anthropic/api_key"},
+    "openai": {"env:OPENAI_API_KEY", "file:openai_api_key", "dirs:openai/api_key"},
+    "claude-api": {"env:ANTHROPIC_API_KEY", "file:anthropic_api_key", "dirs:anthropic/api_key"},
     "hermes": {"env:OPENROUTER_API_KEY", "file:openrouter_api_key", "credentials_dir:openrouter.env:OPENROUTER_API_KEY"},
     "openrouter": {"env:OPENROUTER_API_KEY", "file:openrouter_api_key", "credentials_dir:openrouter.env:OPENROUTER_API_KEY"},
 }
