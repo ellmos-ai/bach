@@ -5527,6 +5527,69 @@ def _chat_resource_readiness(selected_backend, model: str, *, chat_id=None,
             "retryable": receipt.get("retryable") is True, "status": reasons[state]}
 
 
+# Reserve states a task worker cannot outwait: it never cold-starts (only Buddha's chat
+# warmup may) and the budget/host states do not change by waiting.
+_START_CAPACITY_REFUSALS = frozenset({
+    "waiting_memory_reserve", "waiting_disk_reserve", "budget_exceeds_host",
+    "missing_model_budget", "model_budget_conflict",
+})
+
+
+def _local_start_capacity_refusal(worker_id: str, start_request_id: str | None) -> dict | None:
+    """Refuse a dynamic local-model start whose reserve does not fit right now.
+
+    Otherwise the run takes a task lease, waits wait_seconds, aborts and leaves a
+    resolver task (T-20261205-614547325). Read-only snapshot like the chat check;
+    the model boundary still rechecks every gate. Anything unexpected fails open,
+    so the existing admission keeps answering unknown or colliding worker IDs.
+    asyncio.run raises inside a running event loop and thus also fails open;
+    today's callers (Control handler, restart resume) run in plain threads.
+    """
+    try:
+        slot = get_worker_slot(worker_id)
+        known = _WORKER_EXECUTIONS.get(worker_id)
+        if (not isinstance(slot, dict) or slot.get("status") == "running"
+                or (known is not None and known.start_request_id == start_request_id)
+                or slot.get("backend") != "ollama"
+                or str(slot.get("model") or "").lower().endswith(":cloud")):
+            return None
+        from hub._services.chat import local_resource_reserve
+        policy, _version = local_resource_reserve.read_policy()
+        if not isinstance(policy, dict) or policy.get("enabled") is not True:
+            return None
+        selected, model = _snapshot_chat_backend(
+            worker_id, worker_slot=_execution_worker_slot(worker_id), read_only=True)
+        if not ChatRuntime._uses_local_compute(selected):
+            return None
+        receipt = asyncio.run(asyncio.wait_for(
+            local_resource_reserve.probe(selected, model), timeout=5.0))
+        state = receipt.get("state")
+        if (receipt.get("admitted") is not False or not isinstance(state, str)
+                or state not in _START_CAPACITY_REFUSALS):
+            return None
+    except Exception:  # noqa: BLE001 -- no verified refusal: the runtime gate decides
+        return None
+    capacity = {key: receipt.get(key) for key in (
+        "model", "memory_required_bytes", "memory_available_bytes", "memory_total_bytes")}
+
+    def gb(key):
+        value = capacity.get(key)
+        return f"{value / 1e9:.1f} GB" if type(value) is int else "unbekannt"
+
+    reason = {
+        "waiting_memory_reserve": (f"braucht ca. {gb('memory_required_bytes')} Arbeitsspeicher, frei sind "
+                                   f"{gb('memory_available_bytes')}; Task-Worker lösen keinen Kaltstart aus"),
+        "waiting_disk_reserve": "die Datenträgerreserve ist unterschritten",
+        "budget_exceeds_host": (f"das Ressourcenbudget ({gb('memory_required_bytes')}) übersteigt den "
+                                f"Arbeitsspeicher des Hosts ({gb('memory_total_bytes')})"),
+        "missing_model_budget": "für dieses Modell fehlt ein bestätigtes Ressourcenbudget",
+        "model_budget_conflict": "Modell und bestätigtes Ressourcenbudget stimmen nicht überein",
+    }[state]
+    return {"ok": False, "error_code": "local_reserve_" + state, "capacity": capacity,
+            "error": f"Start abgelehnt: {model} passt gerade nicht auf diesen Rechner, {reason}. "
+                     "Wähle ein kleineres lokales Modell oder ein Cloudmodell, oder starte später."}
+
+
 _BACKEND_INVENTORY_TTL_SECONDS = 30.0
 _backend_inventory_lock = threading.Lock()
 _backend_inventory_cache = {
@@ -5846,6 +5909,11 @@ def start_worker_execution(worker_id: str, *, custom_prompt: str | None = None,
                            expected_service_instance: str | None = None,
                            expected_configuration_version: str | None = None) -> tuple[dict, int]:
     """Public admission never accepts creator authority from content or request fields."""
+    refusal = (_local_start_capacity_refusal(worker_id, start_request_id)
+               if isinstance(worker_id, str) and worker_id else None)
+    if refusal is not None:
+        return {**refusal, "admission": {"admitted": False, "worker_id": worker_id,
+            "start_request_id": start_request_id, "service_instance": _WORKER_SERVICE_INSTANCE}}, 409
     response, status = _start_worker_execution(worker_id, custom_prompt=custom_prompt,
         start_request_id=start_request_id,
         expected_service_instance=expected_service_instance,
