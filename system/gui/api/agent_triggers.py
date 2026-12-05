@@ -116,7 +116,9 @@ def _reject_transport_credentials(request: Request, payload, *, response=False):
 
 
 async def _checked_response(request: Request, *args, **kwargs):
-    result = await asyncio.to_thread(_execute, *args, **kwargs)
+    result = await asyncio.to_thread(
+        _execute, *args, credentials=_transport_credentials(request), **kwargs
+    )
     _reject_transport_credentials(request, result, response=True)
     return result
 
@@ -197,7 +199,7 @@ def _config(value, module):
     return value
 
 
-def _execute(operation, identifier=None, payload=None, agent_id=None):
+def _execute(operation, identifier=None, payload=None, agent_id=None, credentials=()):
     module = None
     try:
         module, store, triggers = _provider()
@@ -261,6 +263,10 @@ def _execute(operation, identifier=None, payload=None, agent_id=None):
             before = _snapshot(triggers.get(identifier))
             if before["id"] != identifier:
                 _error(503, "unavailable", "readback_unverified")
+            # The stored definition is copied into the job by triggers.deliver. Refuse before
+            # the provider commits job/delivery rows if it carries the active credential.
+            if _contains_transport_credential(before, credentials):
+                _error(503, "unavailable", "credential_in_response")
             delivery = triggers.deliver(identifier, **payload)
             after = _snapshot(triggers.get(identifier))
             if (

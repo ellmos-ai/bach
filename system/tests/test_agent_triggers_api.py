@@ -666,3 +666,50 @@ def test_preexisting_native_snapshot_cannot_echo_auth_secret_or_success_ack(auth
         assert secret not in response.text
         assert "ack" not in response.json()
     assert store.recent_runs() == []
+
+
+@pytest.mark.parametrize("as_key", [False, True])
+@pytest.mark.parametrize("transport", ["bearer", "cookie"])
+def test_stored_trigger_with_auth_secret_is_refused_before_delivery_materializes(
+    authenticated_native, transport, as_key
+):
+    """Review PR #640/#643/#646: the stored definition must be checked BEFORE deliver.
+
+    The request body of /deliver is clean, so the body check passes; only the persisted
+    payload carries the active credential. No ack, no job, no delivery record may result.
+    """
+    module, store, client = authenticated_native
+    secret = "synthetic-device-secret"
+    leaked = {secret: "note"} if as_key else {"note": secret}
+    module.AgentTriggers(store).create(
+        "existing", agent_id="worker",
+        schedule={"kind": "event", "event_type": "task.accepted"},
+        executor="noop", payload={"nested": [leaked]},
+    )
+    headers = (
+        {"Authorization": f"Bearer  {secret} "} if transport == "bearer"
+        else {"Cookie": f'bach_device_token=" {secret} "'}
+    )
+    jobs_before = store.list_jobs()
+    response = client.post(
+        "/api/agent-triggers/existing/deliver", headers=headers,
+        json={"expected_version": 1, "event_id": "event-1", "event_type": "task.accepted", "source": "test"},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"]["reason_code"] == "credential_in_response"
+    assert secret not in response.text
+    assert "delivery" not in response.json() and "ack" not in response.json()
+    assert store.list_jobs() == jobs_before == []
+    assert store.recent_runs() == []
+    # positive control: a clean trigger is still delivered with the very same credentials
+    module.AgentTriggers(store).create(
+        "clean", agent_id="worker",
+        schedule={"kind": "event", "event_type": "task.accepted"},
+        executor="noop", payload={"message": "synthetic"},
+    )
+    ok = client.post(
+        "/api/agent-triggers/clean/deliver", headers=headers,
+        json={"expected_version": 1, "event_id": "event-2", "event_type": "task.accepted", "source": "test"},
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["delivery"]["state"] == "materialized"
