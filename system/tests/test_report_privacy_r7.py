@@ -26,7 +26,7 @@ from hub._services.document.foerderbericht_pipeline import FoerderberichtPipelin
 
 CLIENT, DOB = "Annika Berghofer", "03.07.2014"
 PARENTS = ["Mara Berghofer", "Wolfgang Hauser"]
-ADDRESS = "Lindenweg 12, 12345 Musterstadt"
+ADDRESS = "Musterweg 12, 12345 Musterstadt"
 TERMS = ["Kirchzarten"]
 
 
@@ -263,7 +263,7 @@ def test_replacement_never_splits_a_compound_of_a_common_word_name(service):
 
 
 COUNTERCHECK = ("Fortschritte in der Feinmotorik und Wahrnehmung, Hausaufgaben, Bergwanderung, Annahme, "
-                "Lindenblüte, Wolfsburg-Ausflug, Marathonlauf, Freizeit am Bergsee.")
+                "Musterlösung, Wolfsburg-Ausflug, Marathonlauf, Freizeit am Bergsee.")
 
 
 def test_counterchecks_keep_technical_terms_and_pass_the_gate(service):
@@ -288,31 +288,31 @@ def test_compound_false_positive_can_be_released_by_the_whitelist(service):
 
 # --- F4: Strassenname ohne gleiche Hausnummer -----------------------------------------------------
 
-@pytest.mark.parametrize("leak", ["Treffpunkt Lindenweg.", "Lindenweg Nr. 12", "Lindenweg 12a", "Lindenstr. 12",
-                                  "Lindenstraße 12", "LINDENWEG 12"])
+@pytest.mark.parametrize("leak", ["Treffpunkt Musterweg.", "Musterweg Nr. 12", "Musterweg 12a", "Musterstr. 12",
+                                  "Musterstraße 12", "MUSTERWEG 12"])
 def test_street_name_is_replaced_without_the_same_house_number(service, leak):
     session, profile = _profile(service)
     replaced = _replace(profile, leak)
-    assert "linden" not in _fold(replaced), replaced
+    assert "muster" not in _fold(replaced), replaced
     _prompt(service, session, replaced)  # keine Sperre
 
 
-@pytest.mark.parametrize("leak", ["Hauptstr. 5", "Hauptstrasse 5", "Hauptstraße", "Hauptstr 7"])
+@pytest.mark.parametrize("leak", ["Musterstr. 5", "Musterstrasse 5", "Musterstraße", "Musterstr 7"])
 def test_street_type_abbreviations_are_replaced(service, leak):
-    session, profile = _profile(service, client_address="Hauptstraße 5, 12345 Musterstadt")
+    session, profile = _profile(service, client_address="Musterstraße 5, 12345 Musterstadt")
     replaced = _replace(profile, leak)
-    assert "hauptstr" not in _fold(replaced), replaced
+    assert "musterstr" not in _fold(replaced), replaced
     _prompt(service, session, replaced)  # keine Sperre
 
 
 def test_gate_blocks_the_street_name_alone(service):
     session, _ = _profile(service)
-    _assert_blocked(service, session, "Treffpunkt Lindenweg.")
+    _assert_blocked(service, session, "Treffpunkt Musterweg.")
 
 
 def test_street_without_postcode_is_still_split(service):
-    session, profile = _profile(service, client_address="Lindenweg 12")
-    assert "linden" not in _fold(_replace(profile, "Am Lindenweg 14 gespielt."))
+    session, profile = _profile(service, client_address="Musterweg 12")
+    assert "muster" not in _fold(_replace(profile, "Am Musterweg 14 gespielt."))
 
 
 # --- F5: Import nach dem Profil ------------------------------------------------------------------

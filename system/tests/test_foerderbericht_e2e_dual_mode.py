@@ -63,7 +63,7 @@ def _create_synthetic_case(base_path: Path) -> dict:
     (client_dir / "Aktendeckblatt.txt").write_text(
         "Name: Jonas Leonhardt\n"
         "Geboren am 14.05.2017\n"
-        "Adresse: Gartenstraße 18, 12345 Musterstadt\n"
+        "Adresse: Musterstraße 18, 12345 Musterstadt\n"
         "Eltern: Sabine Leonhardt, Markus Leonhardt\n"
         "Telefon: 0761-5550100\n"
         "E-Mail: sabine.leonhardt@example.org\n"
@@ -74,15 +74,15 @@ def _create_synthetic_case(base_path: Path) -> dict:
         "Im Berichtszeitraum zeigte Jonas Leonhardt deutliche Fortschritte in der Feinmotorik "
         "und im Sozialverhalten. Mutter Sabine Leonhardt und Vater Markus Leonhardt berichteten "
         "im Elterngespraech mit Frau Bergmann ueber entspanntere Hausaufgabensituationen in "
-        "der Gartenstraße 18 in Musterstadt.\n",
+        "der Musterstraße 18 in Musterstadt.\n",
         encoding="utf-8",
     )
     return {
         "client_name": "Jonas Leonhardt",
         "geburtsdatum": "14.05.2017",
         "parent_names": ["Sabine Leonhardt", "Markus Leonhardt"],
-        "client_address": "Gartenstraße 18, 12345 Musterstadt",
-        "additional_terms": ["Frau Bergmann", "Gartenstraße"],
+        "client_address": "Musterstraße 18, 12345 Musterstadt",
+        "additional_terms": ["Frau Bergmann", "Musterstraße"],
         "forbidden_in_cloud_prompt": [
             "Jonas",
             "Leonhardt",
@@ -90,8 +90,8 @@ def _create_synthetic_case(base_path: Path) -> dict:
             "Markus",
             "Bergmann",
             "14.05.2017",
-            "Gartenstraße",
-            "Gartenstrasse",
+            "Musterstraße",
+            "Musterstrasse",
             "Musterstadt",
             "12345",
             "0761-5550100",
@@ -102,6 +102,21 @@ def _create_synthetic_case(base_path: Path) -> dict:
             "Fortschritte", "Feinmotorik", "Sozialverhalten", "Elterngespraech", "Hausaufgabensituationen",
         ],
     }
+
+
+def _leaks(text: str, forbidden) -> list:
+    """Verbotene Falldaten im Text, Gross-/Kleinschreibung egal."""
+    low = text.lower()
+    return [f for f in forbidden if f.lower() in low]
+
+
+def test_forbidden_list_still_catches_the_case_address(tmp_path):
+    """Negativkontrolle: Strasse, PLZ und Ort der Akte stehen auf der Verbotsliste und fielen im Prompt auf."""
+    meta = _create_synthetic_case(tmp_path)
+    akte = "\n".join(p.read_text(encoding="utf-8") for p in (tmp_path / "data_roh").rglob("*.txt"))
+    for token in ("Musterstraße", "12345", "Musterstadt"):
+        assert token in akte
+        assert _leaks(f"Bericht ueber den Termin in {token}.", meta["forbidden_in_cloud_prompt"]) == [token]
 
 
 def _read_docx_full_text(docx_path: Path) -> str:
@@ -235,8 +250,8 @@ def test_e2e_cloud_mode_with_pseudonymization_and_deanonymization_produces_docx(
     prompt = captured_cloud_prompt["prompt"]
     # Gesamter Prompt (nicht nur das Bundle), Gross-/Kleinschreibung egal
     lowered = prompt.lower()
-    for forbidden in meta["forbidden_in_cloud_prompt"]:
-        assert forbidden.lower() not in lowered, f"PII-Leck im Cloud-Prompt gefunden: {forbidden!r}"
+    leaks = _leaks(prompt, meta["forbidden_in_cloud_prompt"])
+    assert not leaks, f"PII-Leck im Cloud-Prompt gefunden: {leaks!r}"
     assert not re.search(r"stra(ß|ss)e\s*18", lowered), "Strasse mit Hausnummer im Cloud-Prompt"
     for term in meta["required_in_cloud_prompt"]:
         assert term in prompt, f"Fachbegriff wurde mitpseudonymisiert: {term!r}"

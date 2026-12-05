@@ -35,14 +35,14 @@ def _case(base: Path) -> dict:
     client = base / "data_roh" / "Leonhardt, Jonas"
     client.mkdir(parents=True, exist_ok=True)
     (client / "Aktendeckblatt.txt").write_text(
-        "Name: Jonas Leonhardt\nGeboren am 14.05.2017\nAdresse: Gartenstraße 18, 12345 Musterstadt\n"
+        "Name: Jonas Leonhardt\nGeboren am 14.05.2017\nAdresse: Musterstraße 18, 12345 Musterstadt\n"
         "Eltern: Sabine Leonhardt, Markus Leonhardt\n", encoding="utf-8")
     (client / "Verlaufsprotokoll_2025.txt").write_text(
         "Jonas Leonhardt (geb. 14.5.2017, laut Arztbrief 14. Mai 2017, im Formular 2017-05-14) "
         "zeigte Fortschritte in der Feinmotorik.\n", encoding="utf-8")
     return dict(client_name="Jonas Leonhardt", geburtsdatum="14.05.2017",
                 parent_names=["Sabine Leonhardt", "Markus Leonhardt"],
-                client_address="Gartenstraße 18, 12345 Musterstadt", additional_terms=["Gartenstraße"])
+                client_address="Musterstraße 18, 12345 Musterstadt", additional_terms=["Musterstraße"])
 
 
 @pytest.fixture
@@ -134,15 +134,15 @@ def test_case_town_never_survives_as_pseudonym(tmp_path, monkeypatch):
     """Frueher: Tarnort zufaellig gleich dem echten Ort (Landkreis Waldshut) -> Ort blieb stehen."""
     rnd = random.SystemRandom()
     monkeypatch.setattr(anonymizer_service.secrets, "choice",
-                        lambda seq: next((s for s in seq if "Waldshut" in str(s)), None) or rnd.choice(seq))
+                        lambda seq: next((s for s in seq if "Musterstadt" in str(s)), None) or rnd.choice(seq))
     service = rws.ReportWorkflowService(base_path=tmp_path)
     session = service.start_session()
     profile = service.create_temp_profile(
-        session, "Jonas Leonhardt", "14.05.2017", client_address="Lindenstr. 4, 79761 Waldshut")
+        session, "Jonas Leonhardt", "14.05.2017", client_address="Musterstr. 4, 12345 Musterstadt")
 
-    text = "Familie in Waldshut (Lindenstr. 4, 79761 Waldshut); Schule ebenfalls in Waldshut."
+    text = "Familie in Musterstadt (Musterstr. 4, 12345 Musterstadt); Schule ebenfalls in Musterstadt."
     out, _ = _apply_replacements(text, DocumentAnonymizer._sorted_replacements(profile.to_anonym_profile()))
-    for real in ("waldshut", "79761", "lindenstr"):
+    for real in ("musterstadt", "12345", "musterstr"):
         assert real not in out.lower(), f"echter Ort im Ergebnis: {real}"
         assert not any(real in v.lower() for v in profile.mappings["addresses"].values())
 

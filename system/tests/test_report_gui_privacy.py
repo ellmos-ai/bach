@@ -26,16 +26,22 @@ from hub._services.document import report_workflow_service as rws  # noqa: E402
 THIRD_PARTY = "Mirko Tannhäuser"  # nur ueber die Namenserkennung auffindbar
 PHONE = "0000 1234 567"  # eindeutig fiktiv, nur ueber den Akten-Scan auffindbar
 FORBIDDEN = [
-    "jonas", "leonhardt", "sabine", "markus", "mirko", "tannhäuser", "gartenstraße", "12345",
+    "jonas", "leonhardt", "sabine", "markus", "mirko", "tannhäuser", "musterstraße", "12345",
     "musterstadt", PHONE, "14.05.2017", "14.5.2017", "14. mai 2017", "2017-05-14",
 ]
+
+
+def _leaks(text: str) -> list:
+    """Verbotene Falldaten im Text, Gross-/Kleinschreibung egal."""
+    low = text.lower()
+    return [f for f in FORBIDDEN if f in low]
 
 
 def _akte(root: Path) -> Path:
     akte = root / "akte"
     akte.mkdir(parents=True)
     (akte / "Aktendeckblatt.txt").write_text(
-        "Name: Jonas Leonhardt\nGeboren am 14.05.2017\nAdresse: Gartenstraße 18, 12345 Musterstadt\n"
+        "Name: Jonas Leonhardt\nGeboren am 14.05.2017\nAdresse: Musterstraße 18, 12345 Musterstadt\n"
         "Eltern: Sabine Leonhardt, Markus Leonhardt\n", encoding="utf-8")
     (akte / "Verlaufsprotokoll_2025.txt").write_text(
         "Jonas Leonhardt (geb. 14.5.2017, laut Arztbrief 14. Mai 2017, im Formular 2017-05-14) "
@@ -75,7 +81,7 @@ def _session(client) -> str:
 PROFILE = {
     "client_name": "Jonas Leonhardt", "geburtsdatum": "14.05.2017",
     "parent_names": ["Sabine Leonhardt", "Markus Leonhardt"],
-    "client_address": "Gartenstraße 18, 12345 Musterstadt", "additional_terms": ["Gartenstraße"],
+    "client_address": "Musterstraße 18, 12345 Musterstadt", "additional_terms": ["Musterstraße"],
 }
 
 
@@ -91,9 +97,17 @@ def test_api_cloud_prompt_contains_no_case_data(api):
 
     assert res["success"], res
     low = res["prompt"].lower()
-    for forbidden in FORBIDDEN:
-        assert forbidden.lower() not in low, f"Falldatum im Cloud-Prompt: {forbidden!r}"
+    leaks = _leaks(low)
+    assert not leaks, f"Falldatum im Cloud-Prompt: {leaks!r}"
     assert "fortschritte" in low and "feinmotorik" in low  # Inhalt bleibt, nur die Identitaet faellt
+
+
+def test_forbidden_list_still_catches_the_case_address(tmp_path):
+    """Negativkontrolle: Strasse, PLZ und Ort der Akte stehen auf der Verbotsliste und fielen im Prompt auf."""
+    akte = (_akte(tmp_path) / "Aktendeckblatt.txt").read_text(encoding="utf-8")
+    for token in ("Musterstraße", "12345", "Musterstadt"):
+        assert token in akte
+        assert _leaks(f"Bericht ueber den Termin in {token}.") == [token.lower()]
 
 
 def test_api_keeps_report_workspaces_separate_across_case_changes(api, tmp_path):
@@ -266,8 +280,8 @@ def test_api_new_profile_after_a_block_rebuilds_the_bundle(api, tmp_path):
 
     assert res["success"], res
     low = res["prompt"].lower()
-    for forbidden in FORBIDDEN:
-        assert forbidden.lower() not in low, f"Falldatum im Cloud-Prompt: {forbidden!r}"
+    leaks = _leaks(low)
+    assert not leaks, f"Falldatum im Cloud-Prompt: {leaks!r}"
 
 
 def _session_with_three_files(client) -> str:
