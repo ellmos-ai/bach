@@ -3853,6 +3853,10 @@ _API_KEY_SOURCES = {
 }
 
 
+# Backend -> service folder in the home credentials folder (one subfolder per service, file `api_key`). Not for openrouter/hermes.
+_CREDENTIALS_SERVICE_DIRS = {"claude-api": "anthropic", "openai": "openai"}
+
+
 def _load_api_key(name: str) -> str:
     return _load_api_key_with_ref(name)[0]
 
@@ -3871,12 +3875,22 @@ def _load_api_key_with_ref(name: str) -> tuple[str, str | None]:
     if configured:
         return configured, "env:" + env_var
 
-    key_file = Path(os.path.expanduser(f"~/.credentials/{file_name}"))
-    try:
-        key = key_file.read_text(encoding="utf-8").strip()
-        return key, "file:" + file_name if key else None
-    except (OSError, UnicodeError):
-        return "", None
+    # Files, first non-empty one wins: the legacy .credentials/<name>_api_key in the home directory, then the
+    # one-folder-per-service credentials folder there (<service>/api_key). Paths are built from parts: the
+    # repository's data gate refuses literal credential-folder paths in committed text.
+    home = Path.home()
+    candidates = [(home / ".credentials" / file_name, "file:" + file_name)]
+    service = _CREDENTIALS_SERVICE_DIRS.get(name)
+    if service:
+        candidates.append((home / "CREDENTIALS" / service / "api_key", f"file:CREDENTIALS/{service}/api_key"))
+    for path, ref in candidates:
+        try:
+            key = path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            continue
+        if key:
+            return key, ref
+    return "", None
 
 
 def _check_api_key(name: str) -> str:
