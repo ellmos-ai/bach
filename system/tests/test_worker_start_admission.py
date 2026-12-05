@@ -1685,3 +1685,96 @@ def test_once_run_without_submission_gets_exactly_one_reminder(admission, leased
     else:
         assert len(prompts) == 2 and prompts[1].startswith(control._DELIVERY_NUDGE_PROMPT)
         assert control._DELIVERY_NUDGE_PROMPT not in prompts[0]
+
+
+def _cold_reserve(monkeypatch, control, *, cold_admitted, cold_calls):
+    from hub._services.chat import local_resource_reserve
+    monkeypatch.setattr(local_resource_reserve, "read_policy", lambda: ({"enabled": True}, "v" * 64))
+    monkeypatch.setattr(control, "_snapshot_chat_backend", lambda *_a, **_kw: (object(), "qwen3.8:27b-mlx"))
+    monkeypatch.setattr(control.ChatRuntime, "_uses_local_compute", staticmethod(lambda _backend: True))
+
+    async def probe(_backend, model, **kw):
+        if kw.get("cold_start"):
+            cold_calls.append(kw)
+            if cold_admitted:
+                return {"state": "ready", "admitted": True, "retryable": False, "model": model,
+                        "capacity_basis": "cold_start_monitored", "cold_start": {}}
+        return {"state": "waiting_memory_reserve", "admitted": False, "retryable": True, "model": model,
+                "memory_required_bytes": 21_900_000_000, "memory_available_bytes": 16_100_000_000,
+                "memory_total_bytes": 34_359_738_368}
+    monkeypatch.setattr(local_resource_reserve, "probe", probe)
+    monkeypatch.setattr(control, "begin_assignment", lambda **kw: kw)
+    monkeypatch.setattr(control, "finish_assignment", lambda *args, **kw: None)
+
+
+@pytest.mark.parametrize("opt_in, cold_admitted, started", [
+    (True, True, True),     # marked profile, reviewed gate admits now
+    (True, False, False),   # marked, but another model loaded / pressure / cooldown: #869 refusal stays
+    (None, True, False),    # unmarked: unchanged, the cold gate is never asked
+    (False, True, False),
+])
+def test_cold_start_opt_in_start_admission(admission, monkeypatch, opt_in, cold_admitted, started):
+    """T-20261205-942166132: only an explicitly marked profile may start through the cold-start gate."""
+    control, worker = admission
+    update_slot(worker["id"], {"backend": "ollama", "model": "qwen3.8:27b-mlx", "cold_start_opt_in": opt_in})
+    cold_calls = []
+    _cold_reserve(monkeypatch, control, cold_admitted=cold_admitted, cold_calls=cold_calls)
+    from hub._services.chat.worker_queue_preflight import QueuePreflight
+    monkeypatch.setattr(control, "_preflight_worker_queue", lambda *_: QueuePreflight(eligible=False))
+    loads = []
+    async def warmup(*_a, **_kw):
+        loads.append("warmup")  # an empty queue ends a one-shot worker without a model load
+        return {"state": "loaded"}
+    monkeypatch.setattr(control.runtime, "warm_worker_ollama_model", warmup)
+
+    result, code = control.start_worker_execution(worker["id"], start_request_id="9" * 32)
+    assert cold_calls == ([{"cold_start": True, "exclusive_cold_start": True}] if opt_in is True else [])
+    if started:
+        assert worker["id"] in control._WORKER_EXECUTIONS
+        execution = control._WORKER_EXECUTIONS[worker["id"]]
+        execution.thread.join(5)
+        assert not execution.thread.is_alive() and loads == []
+    else:
+        assert code == 409 and result["error_code"] == "local_reserve_waiting_memory_reserve"
+        assert worker["id"] not in control._WORKER_EXECUTIONS
+        assert ("Kaltstart ist gerade nicht zulässig" in result["error"]) is (opt_in is True)
+
+
+@pytest.mark.parametrize("opt_in, expected", [
+    (True, ["preflight", "warmup", "claim"]),
+    (None, ["claim"]),
+])
+def test_opted_in_task_worker_loads_before_its_task_lease(admission, monkeypatch, opt_in, expected):
+    """The marked task worker waits for the supervised load without a lease; others are unchanged."""
+    from hub._services.chat import local_resource_reserve
+    from hub._services.chat.worker_queue_preflight import QueuePreflight
+    control, worker = admission
+    update_slot(worker["id"], {"backend": "ollama", "model": "qwen3.8:27b-mlx", "cold_start_opt_in": opt_in})
+    monkeypatch.setattr(local_resource_reserve, "read_policy", lambda: (None, None))
+    observed = []
+
+    async def warmup(_backend, _model, *, worker_id, slot_reader, stop_event):
+        observed.append(("warmup", worker_id, slot_reader().get("cold_start_opt_in"), stop_event.is_set()))
+        return {"state": "loaded"}
+
+    async def forbidden(*_a, **_kw):
+        pytest.fail("a dynamic worker never uses Buddha's warmup entry")
+
+    def preflight(*_args):
+        observed.append(("preflight",))
+        return QueuePreflight(eligible=True, state="eligible")
+
+    monkeypatch.setattr(control, "_preflight_worker_queue", preflight)
+    monkeypatch.setattr(control.runtime, "warm_worker_ollama_model", warmup)
+    monkeypatch.setattr(control.runtime, "warm_buddha_ollama_model", forbidden)
+    monkeypatch.setattr(control, "_acquire_worker_task", lambda *_a: observed.append(("claim",)))
+    monkeypatch.setattr(control, "begin_assignment", lambda **kw: kw)
+    monkeypatch.setattr(control, "finish_assignment", lambda *args, **kw: None)
+
+    control.start_worker_execution(worker["id"], start_request_id="8" * 32)
+    execution = control._WORKER_EXECUTIONS[worker["id"]]
+    execution.thread.join(5)
+    assert not execution.thread.is_alive()
+    assert [item[0] for item in observed] == expected
+    if opt_in:
+        assert observed[1][1:] == (worker["id"], True, False)

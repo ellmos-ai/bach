@@ -1973,6 +1973,8 @@ class ChatRuntime(_ModuleChatRuntime):
             if problem:
                 raise RuntimeError(problem)
         extra = {"cold_start": True} if warmup is not None and warmup["allow_cold"] else {}
+        if extra and warmup.get("exclusive"):
+            extra["exclusive_cold_start"] = True
         receipt = (await probe(backend, model, reuse_running_server=True, **extra)
                    if reuse_running_server else await probe(backend, model, **extra))
         try:
@@ -2139,12 +2141,13 @@ class ChatRuntime(_ModuleChatRuntime):
                 self._leave_chat_turn(gate)
             self._chat_warmup_lock.release()
 
-    async def _warm_ollama_model(self, backend, model, *, chat_id, check, deadline=None):
+    async def _warm_ollama_model(self, backend, model, *, chat_id, check, deadline=None,
+                                 exclusive=False):
         """Common supervised loader for native Always-On and interactive wrappers."""
         began = time.monotonic()
         grant = {"task": asyncio.current_task(), "backend": backend, "model": model,
                  "chat_id": str(chat_id), "allow_cold": True, "started": False,
-                 "result": None, "deadline": deadline}
+                 "result": None, "deadline": deadline, "exclusive": exclusive is True}
         def bounded_check():
             if deadline is not None and time.monotonic() >= deadline:
                 return "warmup_timeout"
@@ -2340,9 +2343,31 @@ class ChatRuntime(_ModuleChatRuntime):
         It uses the same task-slot, reserve, model-socket, Fackel, and host
         inference gates as a normal worker call.
         """
+        return await self._warm_background_ollama_model(
+            backend, model, worker_id="buddha_always_on", slot_reader=slot_reader,
+            stop_event=stop_event, slot_matches=lambda slot: (
+                slot.get("type") == "continuous" and slot.get("enabled") is True
+                and slot.get("status") == "running"))
+
+    async def warm_worker_ollama_model(self, backend, model, *, worker_id, slot_reader,
+                                       stop_event=None):
+        """Same supervised cold start for a dynamic worker marked cold_start_opt_in.
+
+        T-20261205-942166132: the worker loads before its task lease, under the
+        reviewed cold-start gate, and only while no other Ollama model is loaded.
+        Without the explicit marking nothing is loaded (slot_changed).
+        """
+        if worker_id == "buddha_always_on":
+            return {"state": "not_applicable"}
+        return await self._warm_background_ollama_model(
+            backend, model, worker_id=worker_id, slot_reader=slot_reader,
+            stop_event=stop_event, exclusive=True, slot_matches=lambda slot: (
+                slot.get("cold_start_opt_in") is True and slot.get("enabled") is not False))
+
+    async def _warm_background_ollama_model(self, backend, model, *, worker_id, slot_reader,
+                                            stop_event, slot_matches, exclusive=False):
         from hub._services.llm.model_backend import OllamaBackend, backend_identifier
 
-        worker_id = "buddha_always_on"
         if (not isinstance(backend, OllamaBackend)
                 or backend_identifier(backend) != "ollama"
                 or not isinstance(model, str) or not model.strip()
@@ -2384,9 +2409,7 @@ class ChatRuntime(_ModuleChatRuntime):
                         or slot.get("id") != worker_id
                         or slot.get("backend") != "ollama"
                         or slot.get("model") != model
-                        or slot.get("type") != "continuous"
-                        or slot.get("enabled") is not True
-                        or slot.get("status") != "running"):
+                        or not slot_matches(slot)):
                     return "slot_changed"
                 if (getattr(session, "worker_task_binding", None) is not None
                         or getattr(session, "require_task_binding", False) is not False):
@@ -2405,7 +2428,8 @@ class ChatRuntime(_ModuleChatRuntime):
             session._buddha_warmup_guard = check_warmup_binding
             context_token = self._compute_turn_context.set((worker_id, "background"))
             return await self._warm_ollama_model(
-                backend, model, chat_id=worker_id, check=check_warmup_binding)
+                backend, model, chat_id=worker_id, check=check_warmup_binding,
+                exclusive=exclusive)
         finally:
             if context_token is not None:
                 self._compute_turn_context.reset(context_token)

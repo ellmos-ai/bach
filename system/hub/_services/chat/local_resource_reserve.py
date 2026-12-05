@@ -89,7 +89,8 @@ def _integer(raw, low, high):
 
 
 def _validate_cold_start(raw, memory_reserve):
-    """Opt-in monitored load for Buddha only; the static budget stays the default."""
+    """Opt-in monitored load for Buddha and workers marked cold_start_opt_in; the
+    static budget stays the default."""
     fields = {"enabled", "min_available_bytes", "max_load_seconds",
               "max_swap_growth_bytes", "max_pressure_level"}
     if not isinstance(raw, dict) or set(raw) != fields or type(raw["enabled"]) is not bool:
@@ -341,7 +342,7 @@ async def observe_ollama(backend, name):
     context = resident[0].get("context_length") if resident else None
     return {"external": False, "digest": digest, "weight_floor_bytes": weight_floor,
             "resident_context": context if type(context) is int and context > 0 else None,
-            "server_responded": True}
+            "other_models_loaded": len(loaded) - len(resident), "server_responded": True}
 
 
 EXTERNAL_CONTEXT_FACTOR = 0.8
@@ -352,8 +353,14 @@ def _decision(state, *, admitted=False, enforced=True, retryable=False, **fields
             "retryable": retryable, "checked_at": datetime.now(timezone.utc).isoformat(), **fields}
 
 
-async def probe(backend, model, *, reuse_running_server=False, cold_start=False):
-    """A budget/observation receipt, never a model capacity certification."""
+async def probe(backend, model, *, reuse_running_server=False, cold_start=False,
+                exclusive_cold_start=False):
+    """A budget/observation receipt, never a model capacity certification.
+
+    exclusive_cold_start (opted-in task workers, T-20261205-942166132): the
+    monitored cold start is only offered while no other Ollama model is loaded;
+    a missing observation counts as loaded.
+    """
     try:
         policy, version = read_policy()
     except (OSError, ValueError, TypeError, UnicodeError):
@@ -422,6 +429,8 @@ async def probe(backend, model, *, reuse_running_server=False, cold_start=False)
     if any(value < policy["disk_reserve_bytes"] for value in free.values()):
         return _decision("waiting_disk_reserve", retryable=True, **common)
     if available < required:
+        if exclusive_cold_start and observed.get("other_models_loaded") != 0:
+            cold_start = False
         gate = _cold_start_gate(policy, cold_start, resident, host_resources, available,
                                 observed["digest"])
         if gate is None:
