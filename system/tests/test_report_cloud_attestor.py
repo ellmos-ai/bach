@@ -244,3 +244,26 @@ def test_blank_directory_or_foreign_service_files_in_a_key_directory_are_no_key(
     assert telegram_chat._load_api_key("openai") == "", "the anthropic directory never serves openai"
     monkeypatch.setenv("BACH_API_KEY_DIRS", str(keys / "missing"))  # a configured directory that does not exist
     assert telegram_chat._load_api_key("claude-api") == ""
+
+
+def test_a_key_from_a_configured_directory_gets_the_controller_route_stamp(monkeypatch, tmp_path):
+    from hub._services.chat import telegram_chat
+    from hub._services.llm.controller_route import route_snapshot
+
+    home = _fresh_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(telegram_chat, "_backends_pool", {})
+    # no key anywhere: the factory still builds a backend, but it carries no controller route stamp
+    for backend_id in ("openai", "claude-api"):
+        assert route_snapshot(telegram_chat._get_or_create_backend(backend_id)) is None
+    telegram_chat._backends_pool.clear()
+    keys = home / "host-keys"
+    _put(keys, "openai", "api_key", "sk-dir-openai\n")
+    _put(keys, "anthropic", "api_key", "sk-dir-anthropic\n")
+    monkeypatch.setenv("BACH_API_KEY_DIRS", str(keys))
+    snapshots = {}
+    for backend_id in ("openai", "claude-api"):
+        snapshot = route_snapshot(telegram_chat._get_or_create_backend(backend_id))
+        assert snapshot is not None and snapshot["backend_id"] == backend_id, backend_id
+        snapshots[backend_id] = snapshot
+    assert snapshots["openai"]["route_sha256"] != snapshots["claude-api"]["route_sha256"]
+    assert "sk-dir" not in repr(snapshots), "the key never appears in the public snapshot"
