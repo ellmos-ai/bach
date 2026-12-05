@@ -552,7 +552,7 @@ def _ocean_receipt_workspace(config, sources):
     generation = binding.get("generation_id")
     receipt_workspace = install.get("workspace")
     host_id = binding.get("host_id")
-    actual_host = platform.node().strip()
+    actual_host = os_host_id()
     try:
         generation_ok = isinstance(generation, str) and str(uuid.UUID(generation)) == generation
     except (ValueError, AttributeError):
@@ -566,7 +566,7 @@ def _ocean_receipt_workspace(config, sources):
         install.get("schema") != "ellmos.open-ocean-install-state.v1"
         or binding.get("schema") != "ellmos.open-ocean-install-binding.v1"
         or binding.get("host_id_source") != "os_hostname"
-        or not actual_host or not SAFE_HOST_ID.fullmatch(actual_host)
+        or not actual_host
         or host_id != actual_host or not generation_ok or not workspace_ok
     ):
         src.fail("install_binding_unverified")
@@ -581,6 +581,19 @@ def _ocean_receipt_workspace(config, sources):
 
 
 SAFE_HOST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+
+
+def os_host_id() -> str | None:
+    """OS hostname as Open Ocean's install binding records it.
+
+    Same rule as open-ocean tools/install_binding.validated_host_id (no shared
+    package between the repos yet): only a trailing macOS mDNS ``.local`` is
+    dropped, case-insensitively; FQDNs and other names stay invalid (None).
+    """
+    host = platform.node().strip()
+    if host.lower().endswith(".local"):
+        host = host[:-len(".local")]
+    return host if SAFE_HOST_ID.fullmatch(host) else None
 
 
 def _ocean_module_path(workspace: Path, module_id: str) -> tuple[bool | None, Path | None, str]:

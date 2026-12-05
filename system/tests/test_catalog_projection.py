@@ -977,3 +977,26 @@ def test_route_requires_device_token_and_serves_projection(tmp_path, monkeypatch
         broken = client.get("/api/capabilities/catalog", headers=good)
         assert broken.status_code == 200
         assert any(s["id"] == "modules_catalog" and s["availability"] == "error" for s in broken.json()["sources"])
+
+
+@pytest.mark.parametrize("os_node, accepted", [
+    ("Name.local", True),
+    ("Name.LOCAL", True),
+    ("Name", True),
+    ("host.example.com", False),
+    ("Name.example.local", False),
+    (".local", False),
+])
+def test_ocean_receipt_host_binding_drops_only_mdns_local_suffix(tmp_path, monkeypatch, os_node, accepted):
+    # Same rule as open-ocean install_binding.validated_host_id: the receipt records "Name".
+    config = build_sources(tmp_path)
+    workspace, _ = _write_ocean_install_workspace(tmp_path, config, host="Name")
+    config = cp.CatalogConfig(
+        ai_root=config.ai_root, skills_registry=config.skills_registry, githubbot_config=config.githubbot_config,
+        sync_root=config.sync_root, ocean_install_workspace=workspace,
+    )
+    monkeypatch.setattr(cp.platform, "node", lambda: os_node)
+    sources = []
+    loaded = cp._ocean_receipt_workspace(config, sources)
+    assert (loaded is not None) is accepted
+    assert cp.os_host_id() == ("Name" if accepted else None)
