@@ -304,6 +304,11 @@ class TestWorkflowHookerProbe:
     def test_probe_on_when_installed(self, clean_env):
         assert wfp.external_workflowhooker_available() is True
 
+    def test_package_pin_uses_workflowhooker_with_hook_master_dependency(self):
+        requirements = (SYSTEM_DIR.parent / "requirements.txt").read_text(encoding="utf-8")
+        pin = next(line for line in requirements.splitlines() if line.startswith("workflowhooker @ "))
+        assert pin.endswith("@6e14743b2a6ea96fbb7e8850ad5917b3788d1a35")
+
 
 class TestExternalWorkflowInterceptor:
 
@@ -320,6 +325,50 @@ class TestExternalWorkflowInterceptor:
         out = iceptor("after_command", {"handler": "x"})
         assert out and "Abschluss-Gate" in out[0]
         assert "uncommittete" in out[0]
+
+    def test_legacy_cli_fallback_uses_current_checkrunner_contract(
+        self, clean_env, dirty_git_repo, tmp_path, monkeypatch
+    ):
+        cli_mod = wfp.importlib.import_module("workflowhooker.cli")
+        monkeypatch.delattr(cli_mod, "_run_active_checks")
+        iceptor = self._make(dirty_git_repo, tmp_path)
+        out = iceptor("after_command", {"handler": "x"})
+        assert out and "Abschluss-Gate" in out[0]
+        assert "uncommittete" in out[0]
+
+    def test_legacy_cli_fallback_keeps_zero_budget_and_fails_closed_for_null(
+        self, clean_env, dirty_git_repo, tmp_path, monkeypatch, caplog
+    ):
+        cli_mod = wfp.importlib.import_module("workflowhooker.cli")
+        monkeypatch.delattr(cli_mod, "_run_active_checks")
+        iceptor = self._make(dirty_git_repo, tmp_path)
+        iceptor._config.mode.max_messages_per_session = 0
+        assert iceptor("after_command", {}) is None
+        assert iceptor._state.messages_sent == 0
+
+        iceptor._config.mode.max_messages_per_session = None
+        assert iceptor("after_command", {}) is None
+        assert iceptor._state.messages_sent == 0
+        assert "workflowhooker-Interceptor fehlgeschlagen" in caplog.text
+
+    def test_missing_cli_dependency_fails_closed_instead_of_falling_back(
+        self, clean_env, dirty_git_repo, tmp_path, monkeypatch
+    ):
+        real_import = wfp.importlib.import_module
+        fallback_calls = []
+
+        def missing_cli_dependency(name):
+            if name == "workflowhooker.cli":
+                raise ModuleNotFoundError("No module named 'hook_master'", name="hook_master")
+            return real_import(name)
+
+        monkeypatch.setattr(wfp.importlib, "import_module", missing_cli_dependency)
+        monkeypatch.setattr(
+            wfp, "_fallback_run_active_checks", lambda *args: fallback_calls.append(args)
+        )
+        with pytest.raises(RuntimeError, match=r"workflowhooker\.cli.*hook_master"):
+            self._make(dirty_git_repo, tmp_path)
+        assert fallback_calls == []
 
     def test_event_filter(self, clean_env, dirty_git_repo, tmp_path):
         iceptor = self._make(dirty_git_repo, tmp_path)
