@@ -1016,18 +1016,17 @@ def run_shell_restricted(cmd: str, timeout: int = CMD_TIMEOUT,
         return _tool_effect_unconfirmed()
 
 
-def run_argv(argv: list, timeout: int = CMD_TIMEOUT) -> str:
-    """Fuehrt ein FERTIGES argv aus - immer shell=False, kein Tokenisieren.
+def _run_ollama_show(model: str, timeout: int = CMD_TIMEOUT) -> str:
+    """Read model metadata using a fixed command and one positional name."""
+    if not isinstance(model, str) or not re.fullmatch(
+        r"[A-Za-z0-9_][A-Za-z0-9._:/@-]{0,1023}", model
+    ):
+        return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Ungültiger Ollama-Modellname.")
 
-    Fuer Faelle wie 'ollama show <modell>': genau EIN Argument kommt aus
-    einem LLM-Tool-Aufruf, der Rest ist fest. Da nie eine Shell beteiligt
-    ist, kann das Argument nicht ausbrechen - unabhaengig davon, was es
-    enthaelt (kein shlex.quote()-Escaping noetig, das unter Windows ohnehin
-    nicht griff, siehe Befund D)."""
     timeout = min(max(timeout, 5), 120)
     try:
         r = subprocess.run(
-            argv, shell=False, capture_output=True, text=True,
+            ["ollama", "show", "--", model], shell=False, capture_output=True, text=True,
             encoding='utf-8', errors='replace',
             timeout=timeout, stdin=subprocess.DEVNULL,
             env={**os.environ, "PYTHONIOENCODING": "utf-8"},
@@ -1944,13 +1943,7 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             if act == "running":
                 return run_shell("ollama ps")
             if act == "show":
-                # "model" kommt aus einem LLM-Tool-Argument, nicht aus einer
-                # festen Vorlage - deshalb NICHT run_shell() (shell=True):
-                # argv-Liste + shell=False, das Argument wird nie von einer
-                # Shell interpretiert (kein shlex.quote()-Escaping noetig
-                # oder moeglich Windows-Umgehung, siehe Befund D).
-                m = args.get("model", default_model)
-                return run_argv(["ollama", "show", m])
+                return _run_ollama_show(args.get("model", default_model))
             return _tool_policy_denial("unsupported_action", "BLOCKIERT: Ollama-Aktion ist nicht verfügbar.")
 
         if name == "bach_command":

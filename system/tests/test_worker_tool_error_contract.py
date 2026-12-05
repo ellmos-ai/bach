@@ -531,7 +531,7 @@ def test_envelope_rejects_non_string_effect_state_as_contract_error(bad_state):
         validate_envelope(envelope)
 
 
-@pytest.mark.parametrize("helper_name", ["run_shell", "run_shell_restricted", "run_argv"])
+@pytest.mark.parametrize("helper_name", ["run_shell", "run_shell_restricted", "_run_ollama_show"])
 @pytest.mark.parametrize("failure_kind", ["timeout", "exception"])
 def test_post_dispatch_shell_helper_failures_are_unknown_and_redacted(
         monkeypatch, helper_name, failure_kind):
@@ -549,7 +549,7 @@ def test_post_dispatch_shell_helper_failures_are_unknown_and_redacted(
         monkeypatch.setattr(bach_tools.safe_exec, "resolve_executable", lambda *_args: ["synthetic"])
         result = bach_tools.run_shell_restricted("synthetic command")
     else:
-        result = bach_tools.run_argv(["synthetic", "argument"])
+        result = bach_tools._run_ollama_show("synthetic-model")
 
     assert type(result) is ToolErrorText
     assert str(result) == "Werkzeugausführung nicht bestätigt; Wirkung unbekannt."
@@ -561,7 +561,7 @@ def test_post_dispatch_shell_helper_failures_are_unknown_and_redacted(
     assert secret not in str(result) and secret not in json.dumps(envelope)
 
 
-@pytest.mark.parametrize("helper_name", ["run_shell", "run_shell_restricted", "run_argv"])
+@pytest.mark.parametrize("helper_name", ["run_shell", "run_shell_restricted", "_run_ollama_show"])
 def test_nonzero_subprocess_exit_is_unknown_and_redacted_at_each_helper(
         monkeypatch, helper_name):
     stdout_secret = "PRIVATE_SUBPROCESS_STDOUT"
@@ -581,7 +581,7 @@ def test_nonzero_subprocess_exit_is_unknown_and_redacted_at_each_helper(
         )
         result = bach_tools.run_shell_restricted("synthetic command")
     else:
-        result = bach_tools.run_argv(["synthetic", "argument"])
+        result = bach_tools._run_ollama_show("synthetic-model")
 
     assert type(result) is ToolErrorText
     assert str(result) == "Werkzeugausf\u00fchrung nicht best\u00e4tigt; Wirkung unbekannt."
