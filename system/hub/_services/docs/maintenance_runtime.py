@@ -414,7 +414,14 @@ def _write_status(path: Path, value: dict, guard, *, clock=None, verify_owner=No
                     # Keep the old receipt. The next regular heartbeat starts
                     # a new guarded attempt; never refresh unsynced bytes.
                     return False
-            temporary.replace(path)
+            for attempt in range(3):
+                try:
+                    temporary.replace(path)
+                    break
+                except OSError as exc:
+                    if sys.platform != "win32" or attempt == 2 or ("WinError 32" not in str(exc) and "WinError 5" not in str(exc)):
+                        raise
+                    time.sleep(0.05)
             return True
     finally:
         # Clean only our exact entry, and only while its native authority remains.
