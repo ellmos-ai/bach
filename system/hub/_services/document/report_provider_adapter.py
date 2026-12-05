@@ -37,6 +37,7 @@ from .report_provider_contract import (
     _wire,
     is_neutral_reason_code,
 )
+from .report_template_fill import REPORT_SCHEMA_V2, ReportFillError, fill_report_template
 
 
 ENTRY_POINT_GROUP = "ellmos.report_providers"
@@ -385,6 +386,12 @@ class BachWordTemplatePort:
                 output_path = Path(directory) / "draft.docx"
                 template_copy.write_bytes(content)
                 document = self._service.load_template(str(template_copy))
+                if schema_version == REPORT_SCHEMA_V2:
+                    # Code-bound goal rows, section fields, check boxes and the new-goals table of the template.
+                    try:
+                        fill_report_template(self._service, document, report)
+                    except ReportFillError as exc:
+                        raise ReportHostPortError(str(exc)) from None
                 self._service.replace_placeholders(document, placeholders)
                 self._service.save(document, str(output_path))
                 output = output_path.read_bytes()
