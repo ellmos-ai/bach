@@ -195,3 +195,25 @@ def test_a_template_path_without_the_template_ending_is_refused(world, tmp_path,
     argv = ["--device-token-file", str(token), "--config", str(world.config), "--template-path", str(tmp_path / name)]
     with pytest.raises(SystemExit, match="must end in .template"):
         switch.main(argv)
+
+
+def test_a_second_apply_after_a_failed_one_keeps_the_backup_and_rollback_cleans_up(world):
+    before = world.config.read_bytes()
+    world.site.rmdir()
+    world.site.write_text("not a directory", encoding="utf-8")  # the entry point step fails after the configuration was written
+    with pytest.raises(OSError):
+        switch.apply(world.args, world.api, world.config)
+    assert world.config.read_bytes() != before
+    with pytest.raises(SystemExit, match="rollback"):
+        switch.apply(world.args, world.api, world.config)
+    assert (world.tmp / "state" / "chat-config.before").read_bytes() == before, "the retry must not overwrite the backup"
+    world.args.site_packages = None
+    switch.rollback(world.args, world.api)
+    assert world.config.read_bytes() == before
+    assert world.api.blueprints == {} and world.api.slots == {}
+
+
+def test_the_plan_says_that_apply_refuses_an_existing_blueprint(world):
+    rows = {"berichts-agent-test": {"id": 1}}
+    text = "\n".join(switch.plan_text(world.args, world.api, rows, json.loads(world.config.read_text(encoding="utf-8"))))
+    assert "berichts-agent-test: EXISTS" in text and "reused" not in text

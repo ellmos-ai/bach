@@ -102,7 +102,7 @@ def plan_text(args: argparse.Namespace, api: Api, rows: dict, config: dict) -> l
     lines = [(f"chat configuration: reports.enabled={reports.get('enabled')} provider={reports.get('provider_name')} "
               f"agent_id={reports.get('agent_id')}")]
     for name in (args.name + "-basis", args.name):
-        lines.append(f"blueprint {name}: " + ("exists (reused)" if name in rows else "to create"))
+        lines.append(f"blueprint {name}: " + ("EXISTS: --apply will refuse, choose another --name" if name in rows else "to create"))
     lines.append(f"materialize slot with backend={args.backend} model={args.model} mode=safe think=false")
     lines.append(f"set reports.agent_id -> the new slot (backup of the configuration first) in {args.config}")
     lines.append(f"write placeholder template {args.template_path} (never the live file {Path(args.template_path).with_suffix('')})")
