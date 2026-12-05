@@ -1,0 +1,62 @@
+JSON-Grundlagen
+================
+# Portabilitaet: UNIVERSAL
+# Zuletzt validiert: 2026-12-01
+# Naechste Pruefung: 2027-12-01
+# Quellen: https://www.rfc-editor.org/rfc/rfc8259.html, https://docs.python.org/3/library/json.html
+
+JSON steht für JavaScript Object Notation. Das Textformat beschreibt Daten
+und wird unter anderem für API-Antworten, Konfigurationen und den Austausch
+zwischen Programmen verwendet. Es lässt sich unabhängig von JavaScript lesen
+und erzeugen.
+
+Datentypen
+----------
+
+JSON kennt Zeichenketten, Zahlen, die Wahrheitswerte true und false, den
+Wert null, Arrays und Objekte. Arrays enthalten Werte in einer bestimmten
+Reihenfolge. Objekte ordnen Zeichenketten Werte zu. Verwende pro Objekt
+eindeutige Schlüssel, damit verschiedene Programme dieselben Werte lesen.
+
+Beispiel für einen gespeicherten Auftrag
+
+{
+  "titel": "Größe prüfen",
+  "versuche": 2,
+  "erledigt": false,
+  "frist": null,
+  "schritte": ["messen", "dokumentieren"]
+}
+
+Zeichenketten und Objektschlüssel stehen in doppelten Anführungszeichen.
+Auf das letzte Element folgt kein Komma. JSON kennt weder Kommentare noch
+einen eigenen Datumstyp. Wenn eine Schnittstelle Datumsangaben als Zeichenketten
+überträgt, legt sie deren Format fest. Für den Austausch zwischen unabhängigen
+Systemen schreibt RFC 8259 UTF-8 vor.
+
+Lesen und schreiben mit Python
+------------------------------
+
+    import json
+    from pathlib import Path
+
+    datei = Path("auftrag.json")
+    auftrag = {"titel": "Größe prüfen", "erledigt": False}
+    datei.write_text(
+        json.dumps(auftrag, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    geladen = json.loads(datei.read_text(encoding="utf-8"))
+
+Mit ensure_ascii=False bleiben Umlaute im erzeugten JSON-Text sichtbar.
+Standardmäßig erzeugt json.dumps für diese Zeichen Unicode-Escapes.
+Beide Darstellungen ergeben beim Einlesen dieselben Zeichenketten.
+encoding="utf-8" legt beim Schreiben die Kodierung der Datei fest.
+
+JSON und YAML
+-------------
+
+Wähle das von der jeweiligen Anwendung erwartete Format. JSON eignet sich
+für Schnittstellen, die es als Austauschformat vorgeben. YAML wird häufig
+für von Menschen gepflegte Konfigurationen verwendet und erlaubt Kommentare.
+Dateiendung, Inhalt und Parser müssen zusammenpassen.
