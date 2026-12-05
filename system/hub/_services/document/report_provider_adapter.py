@@ -1008,6 +1008,15 @@ class BachModelRoutePort:
         except (KeyError, TypeError, ValueError, OSError):
             return None
 
+    async def _structured_server_confirmed(self, target):
+        """Same server version and digest check as the dispatch (A13 05.12.: Ollama 0.40.17 vs. pin 0.33.3)."""
+        try:
+            metadata = await self._backend.structured_metadata(self._model)
+        except Exception:  # noqa: BLE001 -- unverifiable server: no announcement, the plain route stays
+            return False
+        return (metadata.get("server_version") == "0.33.3"
+                and metadata.get("digest") == target["model_digest"])
+
     def _signature(self) -> tuple[str, str, str]:
         from hub._services.llm.model_backend import backend_identifier
 
@@ -1022,6 +1031,8 @@ class BachModelRoutePort:
             snapshot = self._local_route_snapshot()
             local = snapshot is not None
             target = self._structured_target(snapshot) if local else None
+            if target is not None and not await self._structured_server_confirmed(target):
+                target = None  # announce only what the dispatch check will accept
             return {
                 "available": local,
                 "mode": "local",
@@ -1208,10 +1219,12 @@ class BachModelRoutePort:
             raise ReportHostPortError("structured_route_unverified")
         key = (_opaque(run_id, "run_id"), self._mode, request_mode)
         pin = self._pins.get(key)
+        # Pin checks first: route_status now asks the server, a wrong pin must fail before network.
+        if (self._mode != "local" or pin is None or len(pin) != 5
+                or pin[:3] != (route_id, route_ref, self._signature()[2])):
+            raise ReportHostPortError("structured_route_unverified")
         status = await self.route_status()
-        if (self._mode != "local" or request_mode != "local" or pin is None
-                or len(pin) != 5 or pin[:3] != (route_id, route_ref, self._signature()[2])
-                or status.get("available") is not True
+        if (status.get("available") is not True
                 or status.get("structured_contract") != "bach.report-structured-local.v1"
                 or status.get("target") != pin[4] or status.get("route_id") != route_id
                 or pin[4]["model_digest"] != expected_model_digest
