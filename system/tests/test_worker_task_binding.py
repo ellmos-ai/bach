@@ -34,6 +34,8 @@ def test_continuous_worker_advances_task_binding_and_assignment(tmp_path, monkey
     session.messages = [{"role": "user", "content": "Vorheriger Taskkontext"}]
     context_resets = []
     calls, starts, ends, pauses = [], [], [], []
+    # A blocked task makes the resolver (source resolver:task:<id>) creates "Sperre von #42 auflösen" as task 44; the worker takes it next.
+    second_task = 44 if receipt_kind == "blocked" else 43
     mem_db.executemany("INSERT INTO tasks (id, title, status, priority) VALUES (?, ?, 'pending', ?)",
                       [(42, "First canonical task", "P1"), (43, "Second canonical task", "P2")])
     mem_db.execute("UPDATE tasks SET assigned_to='BACH'")
@@ -70,7 +72,7 @@ def test_continuous_worker_advances_task_binding_and_assignment(tmp_path, monkey
         assert all(message.get("content") != "Vorheriger Taskkontext" for message in session.messages)
         binding = session.worker_task_binding
         assert binding is not None
-        assert binding.task_id == (42 if len(calls) == 1 or receipt_kind in {"foreign", "review-text"} else 43)
+        assert binding.task_id == (42 if len(calls) == 1 or receipt_kind in {"foreign", "review-text"} else second_task)
         assert binding.task_snapshot()["title"] in prompt
         assert binding._ack.lease_id not in prompt
         binding.assert_active()
@@ -87,7 +89,7 @@ def test_continuous_worker_advances_task_binding_and_assignment(tmp_path, monkey
     monkeypatch.setattr(control.runtime, "process", process)
     monkeypatch.setattr(control.runtime, "consume_task_completion_receipts",
                         lambda ident: ((99,) if receipt_kind == "foreign" else (42,))
-                        if len(calls) == 1 else (43,))
+                        if len(calls) == 1 else (second_task,))
 
     def pause(ctrl, *, event_type):
         pauses.append(event_type)
@@ -128,7 +130,7 @@ def test_continuous_worker_advances_task_binding_and_assignment(tmp_path, monkey
     if receipt_kind in {"blocked", "returned"}:
         assert get_worker_slot(wid, path=path)["task_id"] is None
         assert len(calls) == len(ends) == 2
-        assert [assignment["task_id"] for assignment in starts] == [42, 43]
+        assert [assignment["task_id"] for assignment in starts] == [42, second_task]
         assert ends[0][1]["result"] == "task_returned"
         assert ends[1][1]["result"] == "task_review"
         assert pauses == ["runs", "tasks"]
