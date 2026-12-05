@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1687,3 +1689,39 @@ async def test_local_report_counts_system_prompt_against_context_window(tmp_path
         )
     assert exc.value.reason_code == "source_extraction_incomplete"
     assert delegated == []
+
+
+# Contract with foerderplaner_reports.provider: FoerderplanerReportProvider checks route_status before prepare
+# and pin_route in _route() at finish. Both repositories tested against their own fake ports, so BACH's
+# pin_route answered without "available" and every local finish failed (A13, 2026-12-05). The first test
+# pins the provider's conditions against BACH's real local route; the second runs the provider's own
+# _route() where foerderplaner_reports is installed (the Mac BACH venv, not hosted CI).
+_FOERDERPLANER_OPAQUE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+@pytest.mark.asyncio
+async def test_real_local_route_satisfies_the_foerderplaner_provider_contract(tmp_path, monkeypatch):
+    local, *_ = _local_report_runtime(tmp_path, monkeypatch)
+    status = await local.route_status()
+    assert (status["available"], status["mode"], status["verified_local"], status["cloud_route"],
+            status["local_only"], status["fallback_disabled"]) == (True, "local", True, False, True, True)
+    assert _FOERDERPLANER_OPAQUE.fullmatch(status["route_id"])
+    pin = await local.pin_route(
+        "run-contract", expected_mode="local", request_mode="local", allow_fallback=False, local_only=True,
+    )
+    assert (pin["available"], pin["run_id"], pin["mode"], pin["request_mode"], pin["fallback_disabled"],
+            pin["verified_local"], pin["cloud_route"], pin["local_only"]) == (
+        True, "run-contract", "local", "local", True, True, False, True)
+    assert _FOERDERPLANER_OPAQUE.fullmatch(pin["route_id"]) and _FOERDERPLANER_OPAQUE.fullmatch(pin["route_ref"])
+
+
+@pytest.mark.asyncio
+async def test_real_local_route_passes_the_installed_foerderplaner_route_check(tmp_path, monkeypatch):
+    provider = pytest.importorskip("foerderplaner_reports.provider")
+    local, *_ = _local_report_runtime(tmp_path, monkeypatch)
+    host = SimpleNamespace(_host={"local_model": local})
+    route = await provider.FoerderplanerReportProvider._route(
+        host, "local_model", expected="local", request_mode="local", run_id="run-contract",
+    )
+    assert route["mode"] == "local" and route["request_mode"] == "local"
+    assert route["route_ref"] and route["route_id"]
