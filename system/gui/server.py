@@ -1907,10 +1907,12 @@ class DeviceAuthMiddleware(BaseHTTPMiddleware):
                 or path == "/api/mounts" or path.startswith("/api/mounts/")
                 or path == "/api/artifacts" or path.startswith("/api/artifacts/")
                 or path == "/api/artefakte"
-                or path in {"/api/system/cluster-cockpit", "/api/system/fackel", "/api/system/models/tuning"}
+                or path in {"/api/system/cluster-cockpit", "/api/system/fackel",
+                            "/api/system/models/tuning", "/api/system/models/resource-reserve"}
                 or path == "/api/agent-triggers" or path.startswith("/api/agent-triggers/")
                 or path == "/api/system/core-agents" or path.startswith("/api/system/core-agents/")
                 or path == "/api/system/core-prompts" or path.startswith("/api/system/core-prompts/")
+                or path == "/api/system/worker-queue"
                 or path == "/api/system/worker-policy"
                 or path == "/api/system/task-lease-settings"
                 or path == "/api/system/task-resolver-settings"
@@ -2580,6 +2582,21 @@ async def api_tasks_meta():
         }
     except Exception as e:
         return {"success": False, "error": public_error_message()}
+
+
+@app.get("/api/system/worker-queue")
+def api_worker_queue_summary():
+    """Authenticated body-free inventory from the local canonical task selector."""
+    from hub._services.task_lease_client import LeaseProtocolError, TaskLeaseClient
+
+    try:
+        client = TaskLeaseClient(db_path=BACH_DB)
+        return client.task_inventory_summary()
+    except (LeaseProtocolError, sqlite3.Error, OSError):
+        raise HTTPException(
+            status_code=503,
+            detail="Der lokale Aufgabenbestand kann derzeit nicht verlässlich gelesen werden.",
+        ) from None
 
 @app.get("/api/tasks")
 async def api_get_tasks(

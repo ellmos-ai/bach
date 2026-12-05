@@ -205,50 +205,21 @@ class OllamaHandler(BaseHandler):
         
         return True, "\n".join(results)
     
-    def _load_num_ctx_config(self) -> dict:
-        """Laedt die num_ctx-Konfiguration (ollama_config.json)."""
-        try:
-            with open(self.target_file, "r", encoding="utf-8") as file:
-                config = json.load(file)
-        except (OSError, ValueError):
-            return {}
-        if not isinstance(config, dict):
-            return {}
-        return config
-
     def set_num_ctx(self, model: str, num_ctx: int = None, num_ctx_recommended: int = None) -> tuple:
         """Setzt num_ctx / num_ctx_recommended fuer ein Modell in der Config (inkl. Reserve-Sync)."""
         if not model:
             return False, "Fehler: Ollama set_num_ctx benoetigt ein Modell"
-        reserve_path = None
+        from hub._services.llm.model_tuning_resolver import update_model_num_ctx_settings
+
         try:
-            from hub._services.chat.local_resource_reserve import policy_path
-
-            candidate = policy_path()
-            if candidate.is_file():
-                reserve_path = candidate
-        except Exception:
-            reserve_path = None
-
-        if num_ctx is not None:
-            from hub._services.llm.model_tuning_resolver import apply_model_num_ctx_change
-
-            apply_model_num_ctx_change(
+            update_model_num_ctx_settings(
                 model,
                 num_ctx,
                 ollama_config_path=self.target_file,
-                reserve_policy_path=reserve_path,
                 num_ctx_recommended=num_ctx_recommended,
             )
-        else:
-            config = self._load_num_ctx_config()
-            models = config.setdefault("models", {})
-            entry = models.setdefault(model, {})
-            if num_ctx_recommended is not None:
-                entry["num_ctx_recommended"] = num_ctx_recommended
-            self.target_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.target_file, "w", encoding="utf-8") as file:
-                json.dump(config, file, indent=2, ensure_ascii=False)
+        except (OSError, ValueError) as exc:
+            return False, f"Ollama-Kontext konnte nicht gespeichert werden: {exc}"
         details = []
         if num_ctx is not None:
             details.append(f"num_ctx={num_ctx}")
