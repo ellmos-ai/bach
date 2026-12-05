@@ -444,3 +444,40 @@ def test_original_git_environment_sanitizer_strips_host_git_vars_and_keeps_bach(
     assert {key: value for key, value in sanitized.items()
             if key.startswith("GIT_")} == safe_git
     assert sanitized["BACH_SCOPE_TEST_PRESERVED"] == "bach-value"
+
+
+def _tree_diff(tree, limit=100_000):
+    return guard.task_tree_diff(
+        TASK_ID, limit=limit, repo_root=tree["repo"], worktrees_dir=tree["worktrees"],
+    )
+
+
+@pytest.mark.parametrize("dirty_kind", ["unstaged", "staged", "untracked"])
+def test_tree_diff_identity_changes_when_dirty_content_changes_with_same_status(scope_repo, dirty_kind):
+    """Review PR #737: the reviewed package must carry the CONTENT of local changes.
+
+    The porcelain status of an already dirty file stays identical when only its content
+    changes; the diff text and its sha256 (the tree fingerprint input) must still differ.
+    """
+    target = scope_repo["target"]
+    path = target / ("untracked.txt" if dirty_kind == "untracked" else "README.md")
+
+    def write(text):
+        path.write_text(text + "\n", encoding="utf-8")
+        if dirty_kind == "staged":
+            _git(["add", path.name], target)
+
+    write("changed by the worker")
+    status_first = _git(["status", "--porcelain=v1"], target).stdout
+    first = _tree_diff(scope_repo)
+    assert "+changed by the worker" in first["diff"]
+
+    write("changed again, same size.")
+    assert _git(["status", "--porcelain=v1"], target).stdout == status_first
+    second = _tree_diff(scope_repo)
+    assert "+changed again, same size." in second["diff"]
+    assert first["diff_sha256"] != second["diff_sha256"]
+    assert first["head_oid"] == second["head_oid"]
+
+    # identical content -> identical identity (the fingerprint is deterministic, not noise)
+    assert _tree_diff(scope_repo)["diff_sha256"] == second["diff_sha256"]
