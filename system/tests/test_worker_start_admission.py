@@ -64,14 +64,16 @@ def test_explicit_once_scope_precedes_model_dispatch(
     run = control._WORKER_EXECUTIONS[worker["id"]]
     run.thread.join(5)
     assert not run.thread.is_alive()
-    assert [item[0] for item in observed] == ["start", "scope", "model"]
+    # The run ends without submission: one reminder turn in the same lease (T-20261205-605772858).
+    assert [item[0] for item in observed] == ["start", "scope", "model", "model"]
+    assert observed[3][1].startswith(control._DELIVERY_NUDGE_PROMPT)
     assert observed[0][1] == leased_binding.task_id
     assert observed[0][2]["base_branch"] == "main"
     assert observed[0][2]["worker_task_binding"] is leased_binding
     assert observed[0][2]["require_task_binding"] is True
     assert observed[0][2]["task_code_capability"] is code_capability
     assert leased_binding._client.task_result_snapshot(leased_binding.task_id)["result"] is None
-    _, model_prompt, system_prompt = observed[-1]
+    _, model_prompt, system_prompt = observed[2]
     if custom_prompt:
         assert custom_prompt in model_prompt
         assert custom_prompt not in system_prompt
@@ -1645,3 +1647,41 @@ def test_local_start_admission_fails_open_on_unresolvable_worker(admission, monk
         raise ValueError("synthetic missing worker registry")
     monkeypatch.setattr(control, "get_worker_slot", broken)
     assert control._local_start_capacity_refusal(worker["id"], "f" * 32) is None
+
+
+@pytest.mark.parametrize("partial_return", [False, True])
+def test_once_run_without_submission_gets_exactly_one_reminder(admission, leased_binding, monkeypatch, partial_return):
+    """T-20261205-605772858: one reminder turn in the same lease; a partial return (closed binding) gets none."""
+    from hub import worker_git
+    from hub._services.chat import worker_write_guard
+    control, worker = admission
+    update_slot(worker["id"], {"task_id": leased_binding.task_id, "allowed_tools": ["task_manage"], "allow_tools": True})
+    session = ChatSession()
+    prompts = []
+    monkeypatch.setattr(control.runtime, "get_session", lambda *_args: session)
+    monkeypatch.setattr(control, "_acquire_worker_task", lambda *_args: leased_binding)
+    monkeypatch.setattr(control, "begin_assignment", lambda **kwargs: kwargs)
+    monkeypatch.setattr(control, "finish_assignment", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(control.runtime, "session_store", object())
+    monkeypatch.setattr(control.runtime, "clear_session", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker_git, "start_task_worktree", lambda *_a, **_kw: object())
+    monkeypatch.setattr(worker_write_guard, "snapshot_task_start_scope", lambda binding, **_kw: {
+        "availability": "available", "task_id": binding.task_id,
+        "branch": f"refs/heads/bach-task/{binding.task_id}", "source_pin": None})
+    async def process(prompt, *_args, **_kwargs):
+        prompts.append(prompt)
+        if partial_return:
+            leased_binding.return_lease(note="worker_returned_open")
+        return "Lauf ohne Ergebnisabgabe"
+    monkeypatch.setattr(control.runtime, "process", process)
+
+    code = control.start_worker_execution(worker["id"], start_request_id="8" * 32)[1]
+    assert code in {200, 202}
+    run = control._WORKER_EXECUTIONS[worker["id"]]
+    run.thread.join(5)
+    assert not run.thread.is_alive()
+    if partial_return:
+        assert len(prompts) == 1
+    else:
+        assert len(prompts) == 2 and prompts[1].startswith(control._DELIVERY_NUDGE_PROMPT)
+        assert control._DELIVERY_NUDGE_PROMPT not in prompts[0]
