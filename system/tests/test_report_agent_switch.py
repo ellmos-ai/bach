@@ -144,8 +144,54 @@ def test_rollback_refuses_when_the_config_changed_since_apply_unless_forced(worl
 
 def test_apply_refuses_to_run_twice_and_never_reuses_existing_blueprints(world):
     switch.apply(world.args, world.api, world.config)
-    with pytest.raises(SystemExit, match="already applied"):
+    with pytest.raises(SystemExit, match="state file exists"):
         switch.apply(world.args, world.api, world.config)
     world2 = argparse.Namespace(**{**vars(world.args), "state_dir": str(world.tmp / "state2")})
     with pytest.raises(SystemExit, match="already exists"):
         switch.apply(world2, world.api, world.config)
+
+
+def test_a_second_apply_after_a_midway_abort_is_refused_and_rollback_still_cleans_up(world):
+    before = sha(world.config)
+    real_call = world.api.call
+
+    def failing(method, path, body=None):
+        if path.endswith("/materialize"):
+            raise RuntimeError("connection lost")
+        return real_call(method, path, body)
+
+    world.api.call = failing
+    with pytest.raises(RuntimeError):
+        switch.apply(world.args, world.api, world.config)
+    state_file = Path(world.args.state_dir) / switch.STATE_NAME
+    backup = Path(world.args.state_dir) / "chat-config.before"
+    state_after_abort = state_file.read_bytes()
+    assert world.api.blueprints, "the abort left blueprints behind"
+
+    world.api.call = real_call
+    with pytest.raises(SystemExit, match="state file exists"):
+        switch.apply(world.args, world.api, world.config)
+    assert state_file.read_bytes() == state_after_abort, "the state is not replaced by created={}"
+    assert sha(backup) == before, "the backup of the original configuration survives"
+
+    switch.rollback(world.args, world.api)
+    assert not world.api.blueprints and not world.api.slots
+    assert sha(world.config) == before
+    assert not state_file.exists()
+
+
+def test_a_blueprint_name_clash_stops_before_anything_is_written(world):
+    switch.apply(world.args, world.api, world.config)
+    world2 = argparse.Namespace(**{**vars(world.args), "state_dir": str(world.tmp / "state2")})
+    with pytest.raises(SystemExit, match="already exists"):
+        switch.apply(world2, world.api, world.config)
+    assert not (world.tmp / "state2").exists(), "no state and no backup for a run that stopped at the name check"
+
+
+@pytest.mark.parametrize("name", ["report-provider.json", "report-provider.json.template.bak", "x", ""])
+def test_a_template_path_without_the_template_ending_is_refused(world, tmp_path, name):
+    token = tmp_path / "token"
+    token.write_text("t", encoding="utf-8")
+    argv = ["--device-token-file", str(token), "--config", str(world.config), "--template-path", str(tmp_path / name)]
+    with pytest.raises(SystemExit, match="must end in .template"):
+        switch.main(argv)

@@ -119,8 +119,14 @@ def apply(args: argparse.Namespace, api: Api, config_path: Path) -> None:
 
     state_dir = Path(args.state_dir)
     state = load_state(state_dir)
-    if state.get("applied"):
-        raise SystemExit("already applied (state file exists); run --rollback first")
+    if state:
+        # Also a half-finished earlier apply: a second one would replace the state by created={} and the backup by the
+        # already changed configuration, and the blueprints made so far could no longer be rolled back.
+        raise SystemExit("a state file exists (applied, or an earlier apply stopped midway); run --rollback first")
+    rows = blueprint_rows(api)
+    for name in (args.name + "-basis", args.name):
+        if name in rows:
+            raise SystemExit(f"blueprint {name} already exists; choose another --name (this script owns what it creates)")
     config = json.loads(config_path.read_text(encoding="utf-8"))
     state = {"config_before_sha256": sha256(config_path), "config_path": str(config_path), "applied": False, "created": {}}
     backup = state_dir / "chat-config.before"
@@ -129,10 +135,6 @@ def apply(args: argparse.Namespace, api: Api, config_path: Path) -> None:
     os.chmod(backup, 0o600)
     save_state(state_dir, state)
 
-    rows = blueprint_rows(api)
-    for name in (args.name + "-basis", args.name):
-        if name in rows:
-            raise SystemExit(f"blueprint {name} already exists; choose another --name (this script owns what it creates)")
     api.call("POST", "/api/agent-studio/blueprints", {
         "name": args.name + "-basis", "title": "Berichtsroute Basis", "persona_role": "task_worker",
         "persona_prompt": "Gemeinsame Grundlage der Berichtsroute.", "modus": "casualis",
@@ -259,6 +261,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     api = Api(args.base_url, Path(args.device_token_file).read_text(encoding="utf-8").strip())
     config_path = Path(args.config)
+    if not args.template_path.endswith(".template"):
+        raise SystemExit("--template-path must end in .template (the live file next to it is never written)")
     if args.rollback:
         rollback(args, api)
         return 0
