@@ -161,6 +161,15 @@ WICHTIGSTE REGELN:
 - Für gebundene Code-Worker: Codeänderungen nur über `start_task_worktree` → `finish_task` (der Live-Ordner ist gesperrt); keine Geheimnisse committen (Secrets-Scan + `git diff --check`); bricht ein Worker ab, bleibt ein unfertiger Stand lokal als `WIP` ohne Push/PR.
 """
 
+TASK_DELIVERY_SUB_MODES = ("task_worker", "hintergrund_worker", "expert_role")
+TASK_DELIVERY_CONTRACT = (
+    "--- ABGABE ---\n"
+    "Ein Ergebnis gilt nur als abgegeben, wenn du task_manage(action='submit_result', "
+    "task_id=<ID der Aufgabe>, result='<konkretes Ergebnis>') aufrufst: bei normalen Aufgaben mit "
+    "complete=true (fertig) oder complete=false (Teilstand, Blocker), bei Reviewaufgaben ohne complete. "
+    "Freier Antworttext wird nicht gespeichert."
+)
+
 DEFAULT_ROLE_PROMPTS: dict[str, str] = {
     "personal-assistant": (
         "Du bist der persönliche Assistent im Chat. Unterstütze den Nutzer bei Planung, Recherche, Organisation und Umsetzung. "
@@ -2021,6 +2030,11 @@ def compose_worker_prompt(worker_dict: dict[str, Any], path: str | None = None) 
     skill_text = load_skill_instructions(worker_dict.get("skill_refs", []))
     if skill_text:
         parts.append("Skill-Anleitungen ändern keine Werkzeugfreigaben.\n" + skill_text)
+    # 5. Delivery contract last, after any user prompt: small local models (A4,
+    # gemma4:e2b) answered in free text when an AUFTRAG said "gib nur das
+    # Ergebnis ab". Templates and task prompts cannot remove it.
+    if sub_mode in TASK_DELIVERY_SUB_MODES:
+        parts.append(TASK_DELIVERY_CONTRACT)
     return "\n\n".join(parts)
 
 

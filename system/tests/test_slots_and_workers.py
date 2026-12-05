@@ -993,6 +993,21 @@ class TestComposeWorkerPrompt:
         assert "ROLLE: TASK-WORKER" in p
         assert "Isolierter Task" in p
 
+    def test_task_delivery_contract_follows_the_assignment(self, tmp_path):
+        # A4 05.12.: gemma4:e2b answered in free text under this AUFTRAG.
+        from hub._services.chat.slots_config import TASK_DELIVERY_CONTRACT, compose_worker_prompt
+        cfg_file = str(tmp_path / "test_slots.json")
+        p = compose_worker_prompt({"sub_mode": "task_worker", "include_system_prompt": False,
+                                   "task_prompt": "Gib nur das verlangte Textergebnis ab."}, path=cfg_file)
+        assert p.endswith(TASK_DELIVERY_CONTRACT)
+        assert p.index("--- AUFTRAG / AUFGABE ---") < p.index("--- ABGABE ---")
+        assert "action='submit_result'" in TASK_DELIVERY_CONTRACT
+        assert "--- ABGABE ---" not in compose_worker_prompt(
+            {"sub_mode": "boss_routing", "include_system_prompt": False}, path=cfg_file)
+        # An explicit full system prompt stays exactly as configured.
+        assert compose_worker_prompt({"sub_mode": "task_worker", "include_system_prompt": False,
+                                      "custom_system_prompt": "Eigenes Profil"}, path=cfg_file) == "Eigenes Profil"
+
 
 class TestDynamicContextScaling:
     def test_get_model_context_limit(self):
