@@ -8,6 +8,12 @@
 - Tests in `system/tests/test_native_lease_content.py` (lokal und remote).
 - Die Neustart-Reconciliation persistenter Worker (`_persistent_worker_reconciliation_scan`) liest ihr Inventar mit `task_candidates(include_ticket_lease_markers=True)` und sieht Marker damit wieder. Lease oder Trace einer alten Worker-Generation auf einem Marker blockiert die Freigabe wie bei jeder anderen Task; bisher galt die Generation dann als `settled`. Die normale Abholung schließt Marker weiter aus. Der Quelltext von `task_candidates` gehört zum Tracevertrag, ältere Checkpoints enden deshalb fail-closed in `checkpoint_contract_mismatch`. Tests in `system/tests/test_persistent_worker_recovery.py` (T-20261129-247807941, F2).
 
+## Unreleased — Migrationsbackup: Symmetrische Prüfung leerer WAL-Dateien
+
+- `system/core/db.py`: `_same_source_state_with_empty_wal_transition()` akzeptiert nun symmetrisch zu `_same_source_state_for_backup_reuse()` auch den Übergang von einer leeren `0`-Byte-`-wal`-Sidecar-Datei zu `absent` bei unveränderter Datenbank-Identität, wie er nach `_mark_applied([])` auf WAL-Datenbanken beim Schließen des Read-Only-Backup-Handles auftreten kann. Nicht-leere WAL-Änderungen und ausgetauschte leere WAL-Inodes bleiben weiterhin strikt blockiert.
+- Tests `system/tests/test_migration_backup.py`: Regressionstests für `empty -> absent`-WAL-Übergänge und `UpdateHandler._run_migrations` auf WAL-Datenbanken ergänzt.
+- `system/hub/db_sync_readiness.py` (und die Standalone-Kopie `.MODULES/db_sync_readiness`): Quell-Pin `CORE_DB_SHA256` auf den geänderten Stand von `system/core/db.py` nachgezogen; ohne Nachpinnen lehnte `validate_native_db()` jede native DB mit `core-source-pin-mismatch` ab.
+
 ## Unreleased — Kredite und Umschuldung über credits-core
 
 - Neuer Handler `bach kredit` (`import`, `list`, `ueberblick`, `vergleich --angebot ZINS/MONATE`) als dünner Adapter auf das Ocean-Modul `credits-core` (Finanzbündel `ellmos-finance-assist-bundle`). Fachlogik und Speicher liegen im Modul, BACH übersetzt nur das Format `umschuldung-state/1` und formatiert die Ausgabe.

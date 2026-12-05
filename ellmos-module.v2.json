@@ -1,0 +1,40 @@
+{
+  "schema": "ellmos.module.v2",
+  "id": "bach",
+  "display_name": "BACH Runtime Host",
+  "version": "0.1.0",
+  "category": "runtime",
+  "kind": "runtime",
+  "status": "staging",
+  "visibility": "public",
+  "provides": [
+    "runtime.host",
+    "bach.control.local"
+  ],
+  "requires": [],
+  "optional": [],
+  "conflicts": [],
+  "surfaces": [
+    "http",
+    "runtime"
+  ],
+  "state": {
+    "ownership": "external",
+    "location": "workspace"
+  },
+  "boundaries": {
+    "network": "loopback-only",
+    "data": "workspace-isolated",
+    "platforms": [
+      "windows",
+      "macos",
+      "linux"
+    ]
+  },
+  "source_of_truth": {
+    "type": "git-repository",
+    "path": ".",
+    "repository": "https://github.com/ellmos-ai/bach"
+  },
+  "adapters": []
+}

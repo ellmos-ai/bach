@@ -60,6 +60,7 @@ class ReviewGrant:
                  "target_revision", "target_kind", "target_tree", "worker_id", "host",
                  "generation", "slot_id", "route",
                  "requested_model", "principal_id", "policy_version", "identity_version",
+                 "_repo_free",
                  "_is_current", "_stop_event", "_last_answer", "_last_answer_sha256")
 
     def __init__(self, *, _seal=None, **values):
@@ -267,6 +268,14 @@ def _review_pin(record):
 def _tree_state_valid(state):
     if state == {"availability": "absent"}:
         return True
+    if (type(state) is dict and set(state) == {
+            "availability", "preflight_event_id", "preflight_sha256"}
+            and state.get("availability") == "result_only"
+            and type(state.get("preflight_event_id")) is int
+            and state["preflight_event_id"] > 0
+            and type(state.get("preflight_sha256")) is str
+            and _HEX.fullmatch(state["preflight_sha256"])):
+        return True
     return (type(state) is dict
             and set(state) == {"availability", "base_oid", "head_oid", "diff", "diff_sha256",
                                "diff_chars", "truncated"}
@@ -289,18 +298,163 @@ def submission_bound_revision(record, tree_state):
                     "tree_sha256": _digest(tree_state)})
 
 
-def _tree_state(task_id, *, repo_root=None, worktrees_dir=None):
-    """Observe the task tree once, before an intent exists; None if unproven."""
+def _verified_result_only_author(conn, task_id, record):
+    """Revalidate the current author profile and task registry without Git roots."""
+    from .chat.worker_queue_status import worker_selection_policy
+    from .chat.worker_repo_registry import is_verified_result_only_task
+
+    task = _row(conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)))
+    slot_id = author_slot(record)
+    if task is None or type(slot_id) is not str or not slot_id:
+        return None
+    profile = _configured_slot(slot_id)
+    if profile is None:
+        return None
+    slot = {**profile, "id": slot_id}
+    allowed_repositories = worker_selection_policy(slot)["allowed_repositories"]
+    if not is_verified_result_only_task(task, slot, allowed_repositories):
+        return False
+    return True
+
+
+def _result_only_repo_scope(conn, task_id, record, *, repo_root=None, worktrees_dir=None):
+    """Resolve canonical Git roots only for a currently verified task_manage-only task."""
+    from pathlib import Path
+    from hub import worker_git
+    if not _verified_result_only_author(conn, task_id, record):
+        return None
+    canonical_repo = Path(worker_git.get_live_repo_root()).expanduser().resolve(strict=True)
+    canonical_worktrees = Path(worker_git.get_worktrees_dir()).expanduser().resolve(strict=True)
+    selected_repo = Path(repo_root or canonical_repo).expanduser().resolve(strict=True)
+    selected_worktrees = Path(worktrees_dir or canonical_worktrees).expanduser().resolve(strict=True)
+    if selected_repo != canonical_repo or selected_worktrees != canonical_worktrees:
+        return None
+    return canonical_repo, canonical_worktrees
+
+
+def _configured_slot(slot_id):
+    """Resolve one unambiguous current local slot profile."""
+    from .chat.slots_config import load_slots_config
+    if type(slot_id) is not str or not slot_id or slot_id.strip() != slot_id:
+        return None
+    config = load_slots_config(strict=True)
+    matches = []
+    for key, profile in config.get("slots", {}).items():
+        if isinstance(profile, dict) and (profile.get("id") == slot_id or key == slot_id):
+            matches.append(profile)
+    for profile in config.get("dynamic_workers", []):
+        if isinstance(profile, dict) and profile.get("id") == slot_id:
+            matches.append(profile)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _registry_task_states(task_ids):
+    """Read target and child repository state from one strict registry snapshot."""
+    from .chat.worker_repo_registry import canonical_task_id, load_registry, registry_path
+    registry = load_registry(registry_path())
+    tasks = registry["tasks"]
+    return tuple("registered" if str(canonical_task_id(task_id)) in tasks else "unregistered"
+                 for task_id in task_ids)
+
+
+def _repo_free_reviewer_slot(slot_id):
+    """Reviewer profile is local, task-manage-only, and has no repo allowlist."""
+    from .chat.worker_queue_status import worker_selection_policy
+    profile = _configured_slot(slot_id)
+    if profile is None:
+        return False
+    tools = profile.get("allowed_tools")
+    if not isinstance(tools, (list, tuple)) or list(tools) != ["task_manage"]:
+        return False
+    return worker_selection_policy({**profile, "id": slot_id})["allowed_repositories"] == []
+
+
+def _review_slot_is_repo_free(slot, slot_id):
+    if (not isinstance(slot, dict) or slot.get("id") != slot_id
+            or list(slot.get("allowed_tools", [])) != ["task_manage"]):
+        return False
+    from .chat.worker_queue_status import worker_selection_policy
+    try:
+        return worker_selection_policy(slot)["allowed_repositories"] == []
+    except Exception:
+        return False
+
+
+def _repo_free_review_target(conn, found, target, slot_id, *, reviewer_slot=None):
+    """Seal only a current, registry-unbound result-only or verified-absent target."""
+    try:
+        receipt = found["receipt"]
+        tree = receipt.get("tree_state")
+        if (receipt.get("schema") != _UNSCOPED_INTENT_SCHEMA
+                or not _tree_state_valid(tree)
+                or tree.get("availability") not in {"absent", "result_only"}
+                or target.get("tree_state") != tree
+                or (reviewer_slot is not None
+                    and not _review_slot_is_repo_free(reviewer_slot, slot_id))):
+            return False
+        if tree.get("availability") == "absent":
+            if (not _repo_free_reviewer_slot(slot_id)
+                    or _result_only_repo_scope(conn, receipt["target_task_id"], target) is None):
+                return False
+        return _registry_task_states((receipt["target_task_id"], found["task"]["id"])) == (
+            "unregistered", "unregistered")
+    except Exception:
+        return False
+
+
+def review_grant_allows_repo_free_task(grant, task_id, slot_id, *, reviewer_slot=None):
+    """Recheck the sealed repo-free grant and both current registry bindings."""
+    if (not _grant_valid(grant) or getattr(grant, "_repo_free", False) is not True
+            or getattr(grant, "task_id", None) != task_id
+            or getattr(grant, "slot_id", None) != slot_id
+            or getattr(grant, "target_kind", None) != "submission"
+            or not isinstance(getattr(grant, "target_tree", None), dict)
+            or grant.target_tree.get("availability") not in {"absent", "result_only"}):
+        return False
+    try:
+        target_state = grant.target_tree["availability"]
+        slot_ok = (_repo_free_reviewer_slot(slot_id) if target_state == "absent"
+                   else _review_slot_is_repo_free(reviewer_slot, slot_id))
+        return (slot_ok and _registry_task_states((grant.target_task_id, task_id))
+                == ("unregistered", "unregistered"))
+    except Exception:
+        return False
+
+
+def _tree_state(task_id, *, repo_root=None, worktrees_dir=None, conn=None, record=None):
+    """Observe a task tree; RuntimeError may use only a verified repo-free absence proof."""
     from .chat.worker_write_guard import WorkerWriteGuardError, task_tree_diff
     from .worker_completion_policy import _definitely_missing_task_tree
+
     try:
         return task_tree_diff(task_id, limit=_TREE_DIFF_LIMIT, repo_root=repo_root,
                               worktrees_dir=worktrees_dir)
     except (WorkerWriteGuardError, OSError, ValueError):
-        pass
-    if _definitely_missing_task_tree(task_id, repo_root=repo_root, worktrees_dir=worktrees_dir):
-        return {"availability": "absent"}
-    return None
+        if conn is not None and isinstance(record, dict):
+            from .worker_scope_evidence import result_only_witness_history_exists
+            if result_only_witness_history_exists(conn, task_id) is not False:
+                return None
+        if _definitely_missing_task_tree(task_id, repo_root=repo_root,
+                                         worktrees_dir=worktrees_dir):
+            return {"availability": "absent"}
+        return None
+    except RuntimeError:
+        if conn is None or not isinstance(record, dict):
+            return None
+        from .worker_scope_evidence import result_only_witness_history_exists
+        if result_only_witness_history_exists(conn, task_id) is not False:
+            return None
+        try:
+            roots = _result_only_repo_scope(
+                conn, task_id, record, repo_root=repo_root,
+                worktrees_dir=worktrees_dir)
+        except Exception:
+            return None
+        if roots is None:
+            return None
+        if _definitely_missing_task_tree(task_id, repo_root=roots[0], worktrees_dir=roots[1]):
+            return {"availability": "absent"}
+        return None
 
 
 def _unscoped_guard(conn, record):
@@ -327,14 +481,31 @@ def tree_fingerprint(state):
         return None
     if state["availability"] == "absent":
         return {"availability": "absent"}
+    if state["availability"] == "result_only":
+        return {key: state[key] for key in (
+            "availability", "preflight_event_id", "preflight_sha256")}
     return {key: state[key] for key in ("availability", "base_oid", "head_oid",
                                         "diff_sha256", "diff_chars")}
 
 
-def _tree_unchanged(task_id, fingerprint, *, repo_root=None, worktrees_dir=None):
+def _tree_unchanged(task_id, fingerprint, *, repo_root=None, worktrees_dir=None,
+                    conn=None, record=None):
     """Fresh Git observation: the task tree still equals the stored package."""
-    observed = tree_fingerprint(_tree_state(task_id, repo_root=repo_root,
-                                            worktrees_dir=worktrees_dir))
+    if (type(fingerprint) is dict and fingerprint.get("availability") == "result_only"
+            and _tree_state_valid(fingerprint)):
+        try:
+            from .chat.worker_repo_registry import load_registry, registry_path
+            return (registry_path().exists()
+                    and str(task_id) not in load_registry()["tasks"])
+        except Exception:
+            return False
+    if fingerprint == {"availability": "absent"} and conn is not None:
+        from .worker_scope_evidence import result_only_witness_history_exists
+        if result_only_witness_history_exists(conn, task_id) is not False:
+            return False
+    observed = tree_fingerprint(_tree_state(
+        task_id, repo_root=repo_root, worktrees_dir=worktrees_dir, conn=conn,
+        record=record))
     return observed is not None and observed == fingerprint
 
 
@@ -360,10 +531,22 @@ def _unscoped_target_record(conn, task_id, *, tree_state=None, check_tree=False,
                 or not _unscoped_guard(conn, record)):
             return None
         if tree_state is None:
-            tree_state = _tree_state(task_id, repo_root=repo_root, worktrees_dir=worktrees_dir)
-        elif check_tree and not _tree_unchanged(task_id, tree_fingerprint(tree_state),
-                                                repo_root=repo_root, worktrees_dir=worktrees_dir):
-            return None
+            from .worker_scope_evidence import read_result_only_scope
+            tree_state = read_result_only_scope(conn, record)
+            if tree_state is None:
+                tree_state = _tree_state(task_id, repo_root=repo_root,
+                                         worktrees_dir=worktrees_dir, conn=conn,
+                                         record=record)
+        elif check_tree:
+            if tree_state.get("availability") == "result_only":
+                from .worker_scope_evidence import read_result_only_scope
+                current = read_result_only_scope(conn, record)
+                if current != tree_state:
+                    return None
+            elif not _tree_unchanged(task_id, tree_fingerprint(tree_state),
+                                     repo_root=repo_root, worktrees_dir=worktrees_dir,
+                                     conn=conn, record=record):
+                return None
         revision = submission_bound_revision(record, tree_state)
         if revision is None:
             return None
@@ -637,8 +820,17 @@ def submission_bound_tree(conn, record):
 def submission_bound_tree_current(conn, record, *, repo_root=None, worktrees_dir=None):
     """Git bracket before Done: the task tree still equals the reviewed package."""
     stored = submission_bound_tree(conn, record)
-    return stored is not None and _tree_unchanged(record["task_id"], tree_fingerprint(stored),
-                                                  repo_root=repo_root, worktrees_dir=worktrees_dir)
+    if isinstance(stored, dict) and stored.get("availability") == "result_only":
+        try:
+            from .worker_scope_evidence import read_result_only_scope
+            observed = read_result(conn, record["task_id"])
+            current = read_result_only_scope(conn, observed.get("result"))
+            return current == stored
+        except Exception:
+            return False
+    return stored is not None and _tree_unchanged(
+        record["task_id"], tree_fingerprint(stored), repo_root=repo_root,
+        worktrees_dir=worktrees_dir, conn=conn, record=record)
 
 
 def review_author_id(conn, record):
@@ -985,13 +1177,15 @@ def _grant_valid(grant):
 
 def _review_eligibility(conn, task_id, *, worker_id, host, generation, slot_id, route,
                        requested_model, is_current, stop_event, clock,
-                       repo_root=None, worktrees_dir=None):
+                       repo_root=None, worktrees_dir=None,
+                       require_repository_free=False, reviewer_slot=None):
     """Read the same private review authority without constructing a grant."""
     if (conn.in_transaction or type(task_id) is not int or task_id <= 0
             or not all(type(value) is str and value and value == value.strip()
                        for value in (worker_id, host, generation, slot_id, requested_model))
             or not callable(is_current) or not callable(clock)
             or not callable(getattr(stop_event, "is_set", None))
+            or type(require_repository_free) is not bool
             or is_current() is not True or stop_event.is_set()):
         return None
     route = _route(route)
@@ -1006,6 +1200,10 @@ def _review_eligibility(conn, task_id, *, worker_id, host, generation, slot_id, 
         if target_pair is None:
             return None
         target, authority = target_pair
+        if (require_repository_free
+                and not _repo_free_review_target(
+                    conn, found, target, slot_id, reviewer_slot=reviewer_slot)):
+            return None
         principal = identity.principal_for_route(authority["identity"],
             backend_id=route["backend_id"], route_sha256=route["route_sha256"],
             requested_model=requested_model)
@@ -1037,6 +1235,7 @@ def issue_review_grant(conn, task_id, *, worker_id, host, generation, slot_id, r
     found, target, authority, principal, route = checked
     task = found["task"]
     try:
+        repo_free = _repo_free_review_target(conn, found, target, slot_id)
         return ReviewGrant(_seal=_SEAL, task_id=task_id,
             task_version=task_content_version(task),
             target_task_id=target["task_id"], target_result_id=target["result_id"],
@@ -1051,6 +1250,7 @@ def issue_review_grant(conn, task_id, *, worker_id, host, generation, slot_id, r
             requested_model=requested_model, principal_id=principal,
             policy_version=authority["policy_version"],
             identity_version=authority["identity_version"],
+            _repo_free=repo_free,
             _is_current=is_current, _stop_event=stop_event)
     except (ValueError, TypeError, KeyError):
         return None

@@ -34,6 +34,7 @@ import importlib
 import importlib.util
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -72,23 +73,29 @@ _REQUIRED_SYMBOLS = {
 }
 
 
-def _fallback_run_active_checks(resolved: dict):
-    """Kompatibilitäts-Runner, falls workflowhooker.cli noch kein _run_active_checks exportiert."""
-    def _runner(config, project_dir: Path, state):
-        max_msgs = getattr(config.mode, "max_messages_per_session", 0) or 0
-        if max_msgs > 0 and getattr(state, "messages_sent", 0) >= max_msgs:
+def _fallback_run_active_checks(resolved: dict, build_state_source):
+    """Mirror the supported CheckRunner contract when the CLI helper is absent."""
+    def _runner(config, project_dir: Path, state, *, now: float | None = None):
+        now = time.time() if now is None else now
+        if state.messages_sent >= config.mode.max_messages_per_session:
             return None
-        source = resolved["CompositeStateSource"](
-            [resolved["FilesStateSource"](project_dir), resolved["GitStateSource"](project_dir)]
-        )
+        if (
+            state.last_message_ts is not None
+            and (now - state.last_message_ts) < config.mode.cooldown_minutes * 60
+        ):
+            return None
+
+        project_state = build_state_source(config, project_dir).snapshot()
         runner = resolved["CheckRunner"](resolved["CHECK_REGISTRY"])
-        results = runner.run(list(config.mode.checks), source)
-        messages = [getattr(r, "message", str(r)) for r in (results or []) if getattr(r, "triggered", True) and getattr(r, "message", str(r))]
-        if not messages:
-            return None
-        if hasattr(state, "messages_sent"):
-            state.messages_sent = int(getattr(state, "messages_sent", 0)) + 1
-        return "\n".join(messages)
+        for check_name in config.mode.checks:
+            message = runner.run(
+                check_name, project_state, config, state.runtime_for(check_name)
+            )
+            if message is not None:
+                state.messages_sent += 1
+                state.last_message_ts = now
+                return message
+        return None
 
     return _runner
 
@@ -137,9 +144,25 @@ class ExternalWorkflowInterceptor:
             )
         try:
             cli_mod = importlib.import_module(f"{WORKFLOWHOOKER_MODULE}.cli")
-            resolved["_run_active_checks"] = getattr(cli_mod, "_run_active_checks")
-        except (ImportError, AttributeError):
-            resolved["_run_active_checks"] = _fallback_run_active_checks(resolved)
+        except ImportError as exc:
+            raise RuntimeError(
+                "workflowhooker.cli konnte nicht importiert werden "
+                f"(Abhängigkeit fehlt oder Paket inkompatibel): {exc}"
+            ) from exc
+
+        active_checks = getattr(cli_mod, "_run_active_checks", None)
+        if callable(active_checks):
+            resolved["_run_active_checks"] = active_checks
+        else:
+            build_state_source = getattr(cli_mod, "_build_state_source", None)
+            if not callable(build_state_source):
+                raise RuntimeError(
+                    "workflowhooker.cli verletzt den Contract: "
+                    "_run_active_checks und _build_state_source fehlen"
+                )
+            resolved["_run_active_checks"] = _fallback_run_active_checks(
+                resolved, build_state_source
+            )
         self._mod = resolved
         self._runner = resolved["_run_active_checks"]
 

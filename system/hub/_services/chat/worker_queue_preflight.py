@@ -174,10 +174,16 @@ def preflight_worker_queue(client, slot, *, worker_id, host, generation, is_curr
         candidates += 1
         pin = WorkerLeaseBinding._effective_selection_policy_snapshot(
             client, task, profile, _read_only=True)
+        require_repository_free = False
         reason = ("selection_policy_unavailable" if pin is None else
                   WorkerLeaseBinding._selection_rejection_reason(
                       task, {**slot, "pickup_filter": {"enabled": False}} if review else slot,
                       selection_policy=pin["policy"]))
+        if review and reason == "repository_unverified":
+            # Defer only this rejection until the private read-only review
+            # authority proves the exact current repo-free target.
+            require_repository_free = True
+            reason = None
         if reason is None and deferred.get(task["id"]) == task["task_version"]:
             reason = "deferred_version"
         if reason is None:
@@ -188,11 +194,13 @@ def preflight_worker_queue(client, slot, *, worker_id, host, generation, is_curr
                 review_match = client._review_eligible(task["id"], worker_id=worker_id, host=host,
                     generation=generation, slot_id=slot["id"], route=review_route,
                     requested_model=review_requested_model, is_current=is_current,
-                    stop_event=stop_event)
+                    stop_event=stop_event,
+                    require_repository_free=require_repository_free,
+                    reviewer_slot=slot if require_repository_free else None)
             except Exception:
                 review_match = False  # Same per-review denial behavior as native grant pickup.
             if review_match is not True:
-                reason = "ownership"
+                reason = "repository_unverified" if require_repository_free else "ownership"
         current()
         if reason is not None:
             reject(reason)

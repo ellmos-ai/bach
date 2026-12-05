@@ -475,7 +475,6 @@ from hub._services.chat.bach_tools import (
     is_safe_write_path,
     run_shell,
     run_shell_restricted,
-    run_argv,
     BLOCKED_PATTERNS,
     SAFE_BASES,
     CMD_TIMEOUT,

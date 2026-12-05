@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -131,3 +132,164 @@ def test_get_and_put_local_model_tuning_roundtrip_and_reset(monkeypatch, tmp_pat
         "inkling-2-mini:latest": existing_model_settings,
     }
     assert json.loads(reserve_path.read_text(encoding="utf-8"))["models"]["inkling-2-mini:latest"]["num_ctx"] == 12288
+
+
+def _reserve_client(monkeypatch, tmp_path):
+    from hub._services.chat import local_resource_reserve
+    from hub._services.llm import resource_reserve_settings
+
+    runtime = tmp_path / "runtime"
+    monkeypatch.setenv("BACH_RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(unified_api, "_ollama_config_path", lambda: tmp_path / "ollama_config.json")
+    provider = {"type": "ollama", "base_url": "http://127.0.0.1:11435", "num_ctx": 4608}
+    monkeypatch.setattr(resource_reserve_settings, "local_backend_configs", lambda config: {"ollama": provider})
+    observation = {"external": False, "digest": "a" * 64, "weight_floor_bytes": 100 * 1024**2}
+    calls = []
+
+    async def observe(backend, model):
+        assert backend.base_url == "http://127.0.0.1:11435"
+        calls.append(model)
+        return observation.copy()
+
+    monkeypatch.setattr(local_resource_reserve, "observe_ollama", observe)
+    app = FastAPI()
+    app.include_router(unified_api.router)
+    client = TestClient(app)
+    return client, runtime, observation, calls
+
+
+RESERVE_ROUTE = "/api/system/models/resource-reserve"
+LOCAL_MODEL = "fixture:latest"
+
+
+def _reserve_payload(preview):
+    return {
+        "model": LOCAL_MODEL,
+        "expected_revision": preview["revision"],
+        "expected_num_ctx": preview["num_ctx"],
+        "expected_digest": preview["digest"],
+        "enabled": True,
+        "memory_reserve_bytes": 512 * 1024**2,
+        "disk_reserve_bytes": 512 * 1024**2,
+        "kv_headroom_bytes": 256 * 1024**2,
+        "overhead_bytes": 256 * 1024**2,
+        "weight_budget_bytes": preview["weight_floor_bytes"],
+        "wait_seconds": 30,
+        "poll_seconds": 2,
+    }
+
+
+def test_resource_reserve_requires_a_device_before_observation(monkeypatch, tmp_path):
+    client, runtime, _, observation_calls = _reserve_client(monkeypatch, tmp_path)
+    assert client.get(RESERVE_ROUTE, params={"model": LOCAL_MODEL}).status_code == 401
+    assert client.put(RESERVE_ROUTE, json={"model": LOCAL_MODEL}).status_code == 401
+    assert observation_calls == []
+    assert not runtime.exists()
+
+
+def test_resource_reserve_create_and_tuning_invalidate_stale_preview(monkeypatch, tmp_path):
+    from hub._services.chat import local_resource_reserve
+
+    client, runtime, _, _ = _reserve_client(monkeypatch, tmp_path)
+    monkeypatch.setattr(unified_api, "_require_memory_device", lambda _: 1)
+
+    preview = client.get(RESERVE_ROUTE, params={"model": LOCAL_MODEL}).json()
+    assert preview["revision"] is None
+    assert preview["weight_budget_bytes"] is None
+    assert preview["num_ctx"] == 4608
+    assert preview["budget_num_ctx"] is None
+    assert not runtime.exists()
+
+    payload = _reserve_payload(preview)
+    response = client.put(RESERVE_ROUTE, json=payload)
+    assert response.status_code == 200
+    first = response.json()
+    policy, revision = local_resource_reserve.read_policy()
+    assert revision == first["revision"]
+    assert policy["models"][LOCAL_MODEL]["digest"] == first["digest"]
+    assert policy["models"][LOCAL_MODEL]["num_ctx"] == first["num_ctx"]
+    assert first["budget_num_ctx"] == first["num_ctx"]
+    assert client.put(RESERVE_ROUTE, json=payload).status_code == 409
+
+    response = client.put("/api/system/models/tuning", json={"model": LOCAL_MODEL, "num_ctx": 6144})
+    assert response.status_code == 200
+    assert response.json()["reserve_policy_synced"] is True
+    assert client.put(RESERVE_ROUTE, json=_reserve_payload(first)).status_code == 409
+    second = client.get(RESERVE_ROUTE, params={"model": LOCAL_MODEL}).json()
+    assert second["revision"] != first["revision"]
+    assert second["num_ctx"] == 4608
+    assert second["budget_num_ctx"] == 6144
+    assert second["overhead_bytes"] == first["overhead_bytes"]
+
+
+def test_resource_reserve_rejects_replaced_or_cloud_model_and_underbudget(monkeypatch, tmp_path):
+    from hub._services.chat import local_resource_reserve
+
+    client, _, observation, _ = _reserve_client(monkeypatch, tmp_path)
+    monkeypatch.setattr(unified_api, "_require_memory_device", lambda _: 1)
+    preview = client.get(RESERVE_ROUTE, params={"model": LOCAL_MODEL}).json()
+    payload = _reserve_payload(preview)
+
+    assert client.put(RESERVE_ROUTE, json={**payload, "weight_budget_bytes": 1}).status_code == 400
+    observation["digest"] = "b" * 64
+    assert client.put(RESERVE_ROUTE, json=payload).status_code == 409
+    observation["external"] = True
+    assert client.get(RESERVE_ROUTE, params={"model": LOCAL_MODEL}).status_code == 400
+    assert local_resource_reserve.read_policy() == (None, None)
+
+
+def test_resource_reserve_only_one_concurrent_first_writer(monkeypatch, tmp_path):
+    client, _, _, _ = _reserve_client(monkeypatch, tmp_path)
+    monkeypatch.setattr(unified_api, "_require_memory_device", lambda _: 1)
+    preview = client.get(RESERVE_ROUTE, params={"model": LOCAL_MODEL}).json()
+    payload = _reserve_payload(preview)
+
+    def save(wait):
+        return client.put(RESERVE_ROUTE, json={**payload, "wait_seconds": wait})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(save, (17, 29)))
+
+    assert sorted(response.status_code for response in replies) == [200, 409]
+    saved = next(response.json() for response in replies if response.status_code == 200)
+    assert saved == client.get(RESERVE_ROUTE, params={"model": LOCAL_MODEL}).json()
+
+
+def test_resource_reserve_refuses_unbound_managed_runtime(monkeypatch, tmp_path):
+    client, runtime, _, _ = _reserve_client(monkeypatch, tmp_path)
+    monkeypatch.setattr(unified_api, "_require_memory_device", lambda _: 1)
+    preview = client.get(RESERVE_ROUTE, params={"model": LOCAL_MODEL}).json()
+    monkeypatch.setenv("BACH_OCEAN_INSTALL_WORKSPACE", str(tmp_path / "unbound"))
+
+    assert client.put(RESERVE_ROUTE, json=_reserve_payload(preview)).status_code == 503
+    assert not runtime.exists()
+
+
+def test_tuning_rolls_back_policy_on_config_write_failure(monkeypatch, tmp_path):
+    from hub._services.chat import local_resource_reserve
+
+    client, _, _ = _make_client(monkeypatch, tmp_path)
+    original_write = local_resource_reserve.write_atomic
+    original_reserve = local_resource_reserve.policy_path().read_bytes()
+
+    def deny_config(path, payload):
+        if path.name == "ollama_config.json":
+            raise PermissionError("test denial")
+        original_write(path, payload)
+
+    monkeypatch.setattr(local_resource_reserve, "write_atomic", deny_config)
+    response = client.put("/api/system/models/tuning", json={"model": "inkling-2-mini:latest", "num_ctx": 6144})
+    assert response.status_code == 503
+    assert local_resource_reserve.policy_path().read_bytes() == original_reserve
+
+
+def test_tuning_leaves_ambiguous_reserve_policy_unchanged(monkeypatch, tmp_path):
+    client, config, reserve_path = _make_client(monkeypatch, tmp_path)
+    ambiguous = reserve_path.read_bytes().replace(b'"enabled": true', b'"enabled": true, "enabled": false')
+    reserve_path.write_bytes(ambiguous)
+
+    response = client.put("/api/system/models/tuning", json={"model": "inkling-2-mini:latest", "num_ctx": 6144})
+
+    assert response.status_code == 503
+    assert not config.exists()
+    assert reserve_path.read_bytes() == ambiguous

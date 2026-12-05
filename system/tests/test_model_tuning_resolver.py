@@ -100,6 +100,10 @@ def test_apply_model_num_ctx_change_syncs_config_reserve_and_unloads(tmp_path: P
             {
                 "schema": "bach.local-resource-reserve.v1",
                 "enabled": True,
+                "memory_reserve_bytes": 512 * 1024**2,
+                "disk_reserve_bytes": 512 * 1024**2,
+                "wait_seconds": 30,
+                "poll_seconds": 2,
                 "models": {
                     "inkling-2-mini:latest": {
                         "digest": "a" * 64,

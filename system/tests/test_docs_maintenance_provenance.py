@@ -7,6 +7,8 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -292,14 +294,118 @@ def test_native_receipt_needs_matching_private_audit_event(native, monkeypatch):
 
 
 def test_conflicting_registry_binding_is_never_overwritten(native, monkeypatch):
+    from hub._services.docs.maintenance_runtime import MaintenanceRuntime
+
     task_id = _failed_enrollment(native, monkeypatch)
     data = registry.load_registry()
     data["tasks"][str(task_id)] = {"repository": "ellmos-ai/bach", "source_sha": "f" * 40}
     registry.registry_path().write_text(json.dumps(data))
     before = registry.registry_path().read_bytes()
-    with pytest.raises(RuntimeError, match="maintenance_binding_conflict"):
-        native.dispatcher().dispatch()
+    task_before = native.proxy.show(task_id)
+
+    runtime_dir = native.private / "maintenance"
+    runtime_dir.mkdir(exist_ok=True)
+    config_path = runtime_dir / "config.json"
+    config_path.write_text(json.dumps({
+        "schema": "bach.maintenance-config.v1",
+        "enabled": True,
+        "interval_seconds": 300,
+        "poll_seconds": 60,
+        "min_available_mib": 512,
+        "max_state_db_bytes": 67108864,
+        "lock_tools_root": str(native.private),
+        "protected_roots": [str(native.root)],
+        "worker_binding": {},
+    }))
+    now = datetime.now(timezone.utc)
+    runtime = MaintenanceRuntime(
+        native.root, runtime_dir / "scheduler.db", runtime_dir, config_path,
+        guard=lambda _path: None, task_db=native.db,
+        task_api=native.proxy, result_reader=native.dispatcher().result_reader,
+        clock=lambda: now,
+    )
+    with pytest.raises(registry.RepositoryBindingError, match="maintenance_binding_conflict") as raised:
+        runtime._executor({"schema": "bach.docs-delta-job.v1"}, 60)
+    assert raised.value.reason_code == "maintenance_binding_conflict"
     assert registry.registry_path().read_bytes() == before
+    assert native.proxy.show(task_id) == task_before
+
+    observation = subprocess.check_output([
+        sys.executable, "-B", "-c",
+        "import json, sys; from pathlib import Path; "
+        "from hub._services.docs.maintenance_runtime import readonly_status; "
+        "print(json.dumps(readonly_status(Path(sys.argv[1]), root=Path(sys.argv[2]))))",
+        str(runtime_dir), str(native.root),
+    ], env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+        text=True, timeout=8)
+    status = json.loads(observation)
+    assert status["running"] is False
+    assert status["reason"] == "maintenance_failure"
+    receipt = status["last_failure"]
+    assert receipt["phase"] == "documentation_dispatch"
+    assert receipt["exception_class"] == "RepositoryBindingError"
+    assert receipt["reason_code"] == "maintenance_binding_conflict"
+    assert "f" * 40 not in observation
+    assert str(native.root) not in observation
+    assert "task_id" not in receipt
+
+
+@pytest.mark.parametrize("kind", ["legacy", "unknown", "spoofed-class", "wrong-phase", "requires-enrollment"])
+def test_failure_binding_reason_writer_redacts_codes_and_messages(tmp_path, kind):
+    from hub._services.docs.maintenance_failure import read_failure_receipt, write_failure_receipt
+
+    class FakeBindingError(RuntimeError):
+        reason_code = "maintenance_binding_conflict"
+
+    FakeBindingError.__name__ = "RepositoryBindingError"
+    if kind == "legacy":
+        error = RuntimeError("private-token=not-for-receipts")
+    elif kind == "unknown":
+        error = registry.RepositoryBindingError("private-token=not-for-receipts", reason_code="untrusted-path")
+    elif kind == "spoofed-class":
+        error = FakeBindingError("private-token=not-for-receipts")
+    elif kind == "requires-enrollment":
+        error = registry.RepositoryBindingError("private-token=not-for-receipts",
+                                                reason_code="maintenance_legacy_enrollment_required")
+    else:
+        error = registry.RepositoryBindingError("private-token=not-for-receipts",
+                                                reason_code="maintenance_binding_conflict")
+    phase = "config_load" if kind == "wrong-phase" else "documentation_dispatch"
+    runtime = tmp_path / "maintenance"
+    runtime.mkdir()
+    assert write_failure_receipt(runtime, tmp_path, phase, error,
+                                 guard=lambda _path: None, task_db=tmp_path / "bach.db")
+    observed, reason = read_failure_receipt(runtime)
+    assert reason == "maintenance_failure"
+    if kind == "requires-enrollment":
+        assert observed["reason_code"] == "maintenance_legacy_enrollment_required"
+    else:
+        assert "reason_code" not in observed
+    assert "private-token" not in (runtime / "failure.json").read_text()
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("reason_code", ["maintenance_binding_conflict"]),
+    ("reason_code", "private/path"),
+    ("reason_code", "review_binding_conflict"),
+    ("phase", "config_load"),
+    ("exception_class", "RuntimeError"),
+])
+def test_failure_binding_reason_reader_rejects_mismatched_metadata(tmp_path, field, value):
+    from hub._services.docs.maintenance_failure import read_failure_receipt, write_failure_receipt
+
+    runtime = tmp_path / "maintenance"
+    runtime.mkdir()
+    error = registry.RepositoryBindingError("private-token=not-for-receipts",
+                                            reason_code="maintenance_binding_conflict")
+    assert write_failure_receipt(runtime, tmp_path, "documentation_dispatch", error,
+                                 guard=lambda _path: None, task_db=tmp_path / "bach.db")
+    path = runtime / "failure.json"
+    data = json.loads(path.read_text())
+    data["reason_code"] = "maintenance_binding_conflict"
+    data[field] = value
+    path.write_text(json.dumps(data))
+    assert read_failure_receipt(runtime) == (None, "maintenance_failure_unverified")
 
 
 def test_registry_cas_is_explicit_and_foreign_db_is_rejected(native, monkeypatch):

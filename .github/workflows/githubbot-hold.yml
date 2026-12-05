@@ -70,12 +70,13 @@ jobs:
           
           echo "HOLD-Comment hinzugefügt."
 
-      - name: Entferne Gate-Labels falls Gate grün (nur Bot-eigene Holds)
+      - name: Räume Bot-eigene Gate-Hinweise nach bestandenem Check auf
         if: steps.check_gate.outputs.gate_status == 'PASS'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           echo "Gate-Status ist grün. Entferne nur Bot-eigene Gate-Labels; manuelle Holds bleiben erhalten."
           python3 .github/workflows/hold_ownership.py

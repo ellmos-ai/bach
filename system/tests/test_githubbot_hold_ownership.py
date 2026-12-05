@@ -109,6 +109,54 @@ class FakeApi:
         return 200, data[(page - 1) * 100:page * 100]
 
 
+HEAD = "a" * 40
+GATE_COMMENT = (
+    "⚠️ **HOLD**: Der module-gate-Check ist nicht grün. Dieser PR kann nicht freigegeben werden, "
+    "bis der Gate-Check bestanden ist. Bitte prüfe den Gate-Report und korrigiere die Modul-Grenzen."
+)
+
+
+class CommentApi(FakeApi):
+    def __init__(self, *, labels=(), head=HEAD, fail_comments=False):
+        super().__init__(labels)
+        self.head = head
+        self.fail_comments = fail_comments
+        self.comments = [
+            {"id": 11, "user": BOT, "body": GATE_COMMENT},
+            {"id": 12, "user": HUMAN, "body": GATE_COMMENT},
+            {"id": 13, "user": BOT, "body": "HOLD: other review checks outstanding"},
+        ]
+        self.patches = []
+
+    def __call__(self, method, path, token, body=None):
+        if method == "PATCH":
+            self.patches.append((path, body))
+            return 200, body
+        if path == "/repos/o/r/pulls/7":
+            return 200, {"head": {"sha": self.head}, "state": "open"}
+        if "/comments?" in path:
+            return (500, None) if self.fail_comments else (200, self.comments)
+        return super().__call__(method, path, token)
+
+
+def test_green_current_head_retires_only_the_original_gate_comment():
+    api = CommentApi()
+    ho.run(api, "o/r", 7, "synthetisch", expected_head=HEAD)
+    [(path, body)] = api.patches
+    assert path == "/repos/o/r/issues/comments/11"
+    assert HEAD in body["body"]
+    assert "HOLD" not in body["body"]
+
+
+@pytest.mark.parametrize(
+    "options", [{"head": "b" * 40}, {"labels": ["HOLD"]}, {"fail_comments": True}]
+)
+def test_gate_comment_is_preserved_when_current_success_cannot_be_confirmed(options):
+    api = CommentApi(**options)
+    ho.run(api, "o/r", 7, "synthetisch", expected_head=HEAD)
+    assert api.patches == []
+
+
 def deletes(api):
     return [c for c in api.calls if c[0] == "DELETE"]
 
@@ -191,6 +239,8 @@ def test_incomplete_environment_changes_nothing(monkeypatch, capsys):
 def test_workflow_uses_the_ownership_check_and_no_unconditional_removal():
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "python3 .github/workflows/hold_ownership.py" in text
+    assert "PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}" in text
+    assert ho.GATE_HOLD_COMMENT in text
     assert "for label in HOLD module-gate-fehler" not in text and "labels/HOLD" not in text
     assert "if: steps.check_gate.outputs.gate_status == 'PASS'" in text
 

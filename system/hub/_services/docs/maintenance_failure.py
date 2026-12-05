@@ -38,6 +38,17 @@ _KEYS = {
     "revision",
     "owner_generation",
 }
+_BINDING_PHASE = "documentation_dispatch"
+_BINDING_CLASS = "RepositoryBindingError"
+_BINDING_REASONS = frozenset({
+    "maintenance_binding_conflict",
+    "maintenance_legacy_enrollment_required",
+    "maintenance_provenance_changed",
+    "maintenance_provenance_unavailable",
+    "maintenance_source_unverified",
+    "maintenance_task_not_pending",
+    "maintenance_task_version_changed",
+})
 _HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _REV = re.compile(r"[a-f0-9]{40}")
@@ -47,6 +58,15 @@ _GEN = re.compile(r"[a-f0-9]{32}")
 def maintenance_exception_class(error):
     name = type(error).__name__
     return name if _CLASS.fullmatch(name) else "Exception"
+
+
+def _valid_binding_reason(phase, exception_class, reason):
+    return (
+        phase == _BINDING_PHASE
+        and exception_class == _BINDING_CLASS
+        and type(reason) is str
+        and reason in _BINDING_REASONS
+    )
 
 
 def _host():
@@ -150,6 +170,13 @@ def write_failure_receipt(
             "revision": _revision(root),
             "owner_generation": generation,
         }
+        if phase == _BINDING_PHASE and value["exception_class"] == _BINDING_CLASS:
+            from hub._services.chat.worker_repo_registry import RepositoryBindingError
+
+            if type(error) is RepositoryBindingError:
+                reason = getattr(error, "reason_code", None)
+                if _valid_binding_reason(phase, value["exception_class"], reason):
+                    value["reason_code"] = reason
         data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode(
             "utf-8"
         )
@@ -204,7 +231,7 @@ def read_failure_receipt(runtime, *, now=None):
         if not path.is_file() or path.stat().st_size > 4096:
             raise ValueError("invalid receipt")
         value = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(value, dict) or set(value) != _KEYS:
+        if not isinstance(value, dict) or set(value) not in (_KEYS, _KEYS | {"reason_code"}):
             raise ValueError("invalid fields")
         if value["schema"] != FAILURE_SCHEMA or value["phase"] not in FAILURE_PHASES:
             raise ValueError("invalid identity")
@@ -212,6 +239,10 @@ def read_failure_receipt(runtime, *, now=None):
             raise TypeError("invalid exception class")
         if not _CLASS.fullmatch(value["exception_class"]):
             raise ValueError("invalid exception class")
+        if "reason_code" in value and not _valid_binding_reason(
+            value["phase"], value["exception_class"], value["reason_code"]
+        ):
+            raise ValueError("invalid binding reason")
         observed = datetime.fromisoformat(value["observed_at"].replace("Z", "+00:00"))
         if observed.tzinfo is None:
             raise ValueError("invalid time")
@@ -235,6 +266,6 @@ def read_failure_receipt(runtime, *, now=None):
             raise ValueError("future receipt")
         if age > 86400:
             return None, "maintenance_failure_stale"
-        return {key: value[key] for key in _KEYS}, "maintenance_failure"
+        return value, "maintenance_failure"
     except Exception:  # noqa: BLE001 - malformed receipts remain unavailable
         return None, "maintenance_failure_unverified"

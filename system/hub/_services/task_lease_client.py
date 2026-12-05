@@ -679,10 +679,24 @@ class TaskLeaseClient:
         """Private local capture, never a remote worker self-attestation route."""
         if self.mode != "local" or getattr(binding, "_client", None) is not self:
             return False
-        from .worker_scope_evidence import capture_scope_evidence
+        from .worker_scope_evidence import capture_result_only_scope, capture_scope_evidence
         conn = self._get_local_connection()
         try:
+            if capture_result_only_scope(conn, binding):
+                return True
             return capture_scope_evidence(conn, binding)
+        finally:
+            if self._conn is None:
+                conn.close()
+
+    def _record_result_only_preflight(self, binding, slot, allowed_repositories):
+        """Controller-only witness for the already validated result-only lane."""
+        if self.mode != "local" or getattr(binding, "_client", None) is not self:
+            return False
+        from .worker_scope_evidence import record_result_only_preflight
+        conn = self._get_local_connection()
+        try:
+            return record_result_only_preflight(conn, binding, slot, allowed_repositories)
         finally:
             if self._conn is None:
                 conn.close()
@@ -1409,28 +1423,11 @@ class TaskLeaseClient:
             try:
                 if not _read_only:
                     ensure_task_lease_schema(conn)
-                where = "LOWER(TRIM(status)) IN ('pending', 'open', 'in_progress', 'progress')"
+                predicates = self._task_candidate_predicates(conn)
+                where = (predicates["selector_including_ticket_markers"]
+                         if include_ticket_lease_markers else predicates["selector"])
+                columns = predicates["columns"]
                 # Legacy isolated schemas need not have created_at.
-                columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
-                # Review metadata is never a positive authority here. The
-                # reserved marker and raw intent relation are exclusion-only,
-                # so damaged review jobs cannot leak into ordinary pickup.
-                if "source" in columns:
-                    where += " AND COALESCE(source, '') NOT LIKE 'worker-result-review:v1:%'"
-                    # ticket-master lease markers (`ticket:<ID>:ticket-master`) are a
-                    # cross-host claim lock, not work: never ordinary pickup. Only the
-                    # exact marker: other `ticket:<ID>:<producer>` sources stay work
-                    # (TASKDB-SALT-LEASE-VERTRAG-v1 §1/§7). Only the reconciliation
-                    # inventory lifts this one clause; review exclusions stay.
-                    if not include_ticket_lease_markers:
-                        where += " AND COALESCE(source, '') NOT LIKE 'ticket:%:ticket-master'"
-                intent_table = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' "
-                    "AND name='worker_result_review_intents'"
-                ).fetchone() is not None
-                if intent_table:
-                    where += " AND NOT EXISTS (SELECT 1 FROM worker_result_review_intents r " \
-                             "WHERE r.review_task_id=tasks.id)"
                 total = conn.execute(f"SELECT COUNT(*) FROM tasks WHERE {where}").fetchone()[0]
                 order = ("CASE UPPER(TRIM(priority)) "
                          "WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN '1' THEN 1 WHEN 'HIGH' THEN 1 WHEN 'HOCH' THEN 1 WHEN 'KRITISCH' THEN 1 "
@@ -1475,6 +1472,93 @@ class TaskLeaseClient:
         if len({item["id"] for item in tasks}) != len(tasks):
             raise LeaseProtocolError("Doppelte Task in kanonischer Seite")
         return {"tasks": tasks, "total": data["total"], "has_more": data["has_more"], "offset": offset}
+
+    @staticmethod
+    def _task_candidate_predicates(conn):
+        """Return the canonical queue scope and marker predicates for local reads.
+
+        Keep this predicate shared by worker pages and the body-free inventory
+        summary so source-marker rules cannot drift between those projections.
+        """
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+        open_scope = "LOWER(TRIM(status)) IN ('pending', 'open', 'in_progress', 'progress')"
+        pending_scope = "LOWER(TRIM(status)) IN ('pending', 'open')"
+        in_progress_scope = "LOWER(TRIM(status)) IN ('in_progress', 'progress')"
+        review_terms = []
+        ticket_marker = "0"
+        if "source" in columns:
+            review_terms.append("COALESCE(source, '') LIKE 'worker-result-review:v1:%'")
+            ticket_marker = "COALESCE(source, '') LIKE 'ticket:%:ticket-master'"
+        intent_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='worker_result_review_intents'"
+        ).fetchone() is not None
+        if intent_table:
+            review_terms.append(
+                "EXISTS (SELECT 1 FROM worker_result_review_intents r "
+                "WHERE r.review_task_id=tasks.id)"
+            )
+        review_entry = "(" + " OR ".join(review_terms) + ")" if review_terms else "0"
+        selector_including_ticket_markers = f"({open_scope}) AND NOT ({review_entry})"
+        # Ticket-master markers are cross-host claim locks, not worker tasks.
+        # Only the local reconciliation inventory includes them; review entries
+        # remain excluded in both modes.
+        selector_row = f"NOT ({review_entry}) AND NOT ({ticket_marker})"
+        selector = f"({open_scope}) AND ({selector_row})"
+        return {
+            "open_scope": open_scope,
+            "pending_scope": pending_scope,
+            "in_progress_scope": in_progress_scope,
+            "selector": selector,
+            "selector_including_ticket_markers": selector_including_ticket_markers,
+            "selector_row": selector_row,
+            "review_entry": review_entry,
+            "ticket_marker": ticket_marker,
+            "columns": columns,
+        }
+
+    def task_inventory_summary(self):
+        """Return a local, read-only count snapshot using the worker queue scope.
+
+        Counts describe the selector's status/source universe, not tasks that
+        will pass dynamic slot policy or receive a lease. No task rows are
+        returned, and remote or caller-owned connections cannot supply this
+        authority.
+        """
+        if self.mode != "local" or self._conn is not None:
+            raise LeaseProtocolError("Task-Inventar braucht die lokale Lead-Datenbank")
+        conn = self._get_local_observation_connection()
+        try:
+            conn.execute("BEGIN")
+            predicates = self._task_candidate_predicates(conn)
+            selector_row = predicates["selector_row"]
+            review_entry = predicates["review_entry"]
+            ticket_marker = predicates["ticket_marker"]
+            row = conn.execute(
+                "SELECT COUNT(*) AS open_total, "
+                f"COALESCE(SUM(CASE WHEN ({selector_row}) THEN 1 ELSE 0 END), 0) AS selector_candidates, "
+                f"COALESCE(SUM(CASE WHEN ({selector_row}) AND ({predicates['pending_scope']}) THEN 1 ELSE 0 END), 0) AS selector_pending, "
+                f"COALESCE(SUM(CASE WHEN ({selector_row}) AND ({predicates['in_progress_scope']}) THEN 1 ELSE 0 END), 0) AS selector_in_progress, "
+                f"COALESCE(SUM(CASE WHEN NOT ({review_entry}) AND ({ticket_marker}) THEN 1 ELSE 0 END), 0) AS ticket_lease_markers, "
+                f"COALESCE(SUM(CASE WHEN ({review_entry}) THEN 1 ELSE 0 END), 0) AS review_entries "
+                f"FROM tasks WHERE {predicates['open_scope']}"
+            ).fetchone()
+            observed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            summary = {
+                "schema": "bach.worker-task-inventory.v1",
+                "observed_at": observed_at,
+                "open_total": int(row["open_total"]),
+                "selector_candidates": int(row["selector_candidates"]),
+                "selector_pending": int(row["selector_pending"]),
+                "selector_in_progress": int(row["selector_in_progress"]),
+                "ticket_lease_markers": int(row["ticket_lease_markers"]),
+                "review_entries": int(row["review_entries"]),
+            }
+            return summary
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
+            conn.close()
 
     def _grant(self, data, *, worker_id=None, host=None, lease_id=None, fence=None,
                task_version=None, result_generation=None, receive_time):
