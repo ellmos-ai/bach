@@ -81,6 +81,26 @@ def test_an_msg_with_an_unreadable_attachment_is_incomplete_not_silently_shorten
     assert error.value.reason_code == "source_extraction_incomplete"
 
 
+@pytest.mark.parametrize("marker", [
+    "[PDF-Extraktion fehlgeschlagen: pypdf, pdfplumber und PyMuPDF nicht verfuegbar]",
+    "[DOCX-Fehler: broken]",
+    "[python-docx nicht installiert]",
+    "[OCR nicht verfuegbar - Tesseract nicht installiert]",
+])
+def test_an_msg_whose_attachment_extractor_failed_is_incomplete(tmp_path, marker):
+    """The pipeline reads a pdf/docx attachment with the file extractors; they report failure as text."""
+    source = tmp_path / "mail.msg"
+    source.write_bytes(b"synthetic msg fixture")
+
+    class Extractor:
+        def _extract_text_from_file(self, _path):
+            return f"Betreff: Synthetisch\n\nMailtext\n\n[Anhang: befund.pdf]\n{marker}"
+
+    with pytest.raises(ReportHostPortError) as error:
+        BachDocumentReaderPort(Extractor()).extract(source, expected_revision=_revision(source), run_id="run-test")
+    assert error.value.reason_code == "source_extraction_incomplete"
+
+
 def test_other_formats_stay_unsupported(tmp_path):
     source = tmp_path / "mail.mbox"
     source.write_bytes(b"x")

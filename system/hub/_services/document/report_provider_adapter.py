@@ -440,6 +440,11 @@ class BachDocumentReaderPort:
     )
     # A mail attachment the pipeline could not read is reported inside the text, not as an error of the whole file.
     _ATTACHMENT_ERROR = re.compile(r"\[Anhang [^\]\n]*: Fehler - ")
+    # A pdf or docx attachment is read by the same extractors as a file; their failure comes back
+    # as a marker line in the middle of the mail text, where the prefix check above cannot see it.
+    _EMBEDDED_ERROR = re.compile(
+        r"^\[(?:FEHLER bei |DOCX-Fehler:|python-docx nicht installiert\]|PDF-Extraktion fehlgeschlagen"
+        r"|OCR nicht verfuegbar|OCR Import-Fehler:|OCR-Fehler:)", re.MULTILINE)
 
     def __init__(self, service: Any = None) -> None:
         self._service = service
@@ -474,7 +479,8 @@ class BachDocumentReaderPort:
                 raise ReportHostPortError("source_extraction_incomplete")
             if pdf_text is not None and text.strip() != pdf_text:
                 raise ReportHostPortError("source_extraction_incomplete")
-            if source_path.suffix.lower() == ".msg" and self._ATTACHMENT_ERROR.search(text):
+            if source_path.suffix.lower() == ".msg" and (
+                    self._ATTACHMENT_ERROR.search(text) or self._EMBEDDED_ERROR.search(text)):
                 raise ReportHostPortError("source_extraction_incomplete")
             after_sha = hashlib.sha256(source_path.read_bytes()).hexdigest()
             if after_sha != expected_revision:
