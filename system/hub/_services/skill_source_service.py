@@ -148,36 +148,47 @@ def _metadata(content: str) -> dict:
         return {}
     try:
         import yaml
+    except ImportError:
+        return _metadata_flat_fallback(chunks[1])
+    try:
         meta = yaml.safe_load(chunks[1])
-        return _resolve_metadata_fields(meta) if isinstance(meta, dict) else {}
-    except (ImportError, ValueError):
-        top: dict = {}
-        nested: dict = {}
-        in_meta = False
-        for raw in chunks[1].splitlines():
-            if not raw.strip() or raw.lstrip().startswith("#"):
-                continue
-            indent = len(raw) - len(raw.lstrip(" "))
-            if indent == 0:
-                in_meta = False
-                m = re.match(r"^([A-Za-z_]+):\s*(.*)$", raw)
-                if m:
-                    key, val = m.group(1), m.group(2).strip().strip("\"'")
-                    if key == "metadata" and not val:
-                        in_meta = True
-                    elif val:
-                        top[key] = val
-            elif in_meta:
-                m = re.match(r"^([A-Za-z_]+):\s*(.*)$", raw.lstrip())
-                if m:
-                    val = m.group(2).strip().strip("\"'")
-                    if val:
-                        nested[m.group(1)] = val
-        if nested:
-            top["metadata"] = nested
-        return _resolve_metadata_fields(top)
+    except (yaml.YAMLError, ValueError):
+        # A handful of existing SKILL.md headers use an unquoted colon in a
+        # plain description. Keep the legacy bounded flat-field reader for
+        # those headers; do not broaden this into a general YAML parser.
+        return _metadata_flat_fallback(chunks[1])
     except Exception:
         return {}
+    return _resolve_metadata_fields(meta) if isinstance(meta, dict) else {}
+
+
+def _metadata_flat_fallback(header: str) -> dict:
+    """Read only simple top-level fields and the existing shallow metadata block."""
+    top: dict = {}
+    nested: dict = {}
+    in_meta = False
+    for raw in header.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            in_meta = False
+            m = re.match(r"^([A-Za-z_]+):\s*(.*)$", raw)
+            if m:
+                key, val = m.group(1), m.group(2).strip().strip("\"'")
+                if key == "metadata" and not val:
+                    in_meta = True
+                elif val:
+                    top[key] = val
+        elif in_meta:
+            m = re.match(r"^([A-Za-z_]+):\s*(.*)$", raw.lstrip())
+            if m:
+                val = m.group(2).strip().strip("\"'")
+                if val:
+                    nested[m.group(1)] = val
+    if nested:
+        top["metadata"] = nested
+    return _resolve_metadata_fields(top)
 
 
 def normalize_locale(value: str | None) -> str | None:

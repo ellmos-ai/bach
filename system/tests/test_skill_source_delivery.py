@@ -165,6 +165,46 @@ def test_language_folder_requires_declared_matching_language_and_parent_file(tmp
     assert set(source.source_catalog([root])) == {"EN"}
 
 
+def test_language_variant_fallback_reads_unquoted_colon_descriptions(tmp_path):
+    root = tmp_path / "workspace" / "skills"
+    parent = root / "docs-analysis"
+    parent.mkdir(parents=True)
+    parent_text = (
+        "---\n"
+        "name: docs-analysis\n"
+        "canonical_skill_id: docs-analysis-canonical\n"
+        "description: Document requirements analysis: Parent source.\n"
+        "language: de\n"
+        "---\nDeutsche Basis\n"
+    )
+    child_text = (
+        "---\n"
+        "name: docs-analysis\n"
+        "description: Document requirements analysis: Analyzes policies.\n"
+        "language: en\n"
+        "---\nEnglish variant\n"
+    )
+    (parent / "SKILL.md").write_text(parent_text, encoding="utf-8")
+    child = parent / "EN" / "SKILL.md"
+    child.parent.mkdir()
+    child.write_text(child_text, encoding="utf-8")
+
+    parent_meta = source._metadata(parent_text)
+    child_meta = source._metadata(child_text)
+    assert parent_meta["canonical_skill_id"] == "docs-analysis-canonical"
+    assert parent_meta["description"] == "Document requirements analysis: Parent source."
+    assert child_meta["name"] == "docs-analysis" and child_meta["language"] == "en"
+    assert child_meta["description"] == "Document requirements analysis: Analyzes policies."
+
+    catalog = source.source_catalog([root], requested_locale="en")
+    assert set(catalog) == {"docs-analysis-canonical"}
+    skill = catalog["docs-analysis-canonical"]
+    assert skill["resolved_locale"] == "en"
+    assert skill["available_locales"] == ["de", "en"]
+    assert Path(skill["path"]).relative_to(skill["root"]).as_posix() == "docs-analysis/EN/SKILL.md"
+    assert skill["source_version"] == hashlib.sha256(child.read_bytes()).hexdigest()
+
+
 def test_skill_symbol_is_current_source_metadata_and_part_of_historical_version(tmp_path, monkeypatch):
     own = tmp_path / 'own'
     monkeypatch.setenv('BACH_USER_SKILLS_ROOT', str(own))
