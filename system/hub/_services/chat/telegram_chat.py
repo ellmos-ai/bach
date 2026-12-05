@@ -326,6 +326,7 @@ class _WorkerControl:
     completion_poll_blocked: dict[int, bool] = field(default_factory=dict)
     queue_status: Any = None
     idle_retention_reported: bool = False  # one observation per verified idle period
+    delivery_nudge_task_id: Any = None  # task that already got its one reminder turn
     lease_supervisor: Any = None
     supports_step_actions: bool = False
     run_receipt_fields: Optional[Dict[str, Any]] = None
@@ -1706,6 +1707,15 @@ def _prior_effect_log(binding):
                 "fence": started.get("fence")}))
     completed = [entry for _, entry in sorted(completed, key=lambda item: item[0])]
     return completed[-_PRIOR_EFFECT_LIMIT:], max(0, len(completed) - _PRIOR_EFFECT_LIMIT)
+
+
+# One reminder after a bound run that ended without any submit_result (T-20261205-605772858).
+_DELIVERY_NUDGE_PROMPT = (
+    "Dein letzter Lauf endete ohne Ergebnisabgabe. Gib jetzt genau einen Aufruf "
+    "task_manage(action='submit_result', task_id=<ID>, result='<Ergebnis>', complete=true) ab, "
+    "wenn die Arbeit fertig und geprüft ist, sonst complete=false mit dem bisherigen Stand. "
+    "Arbeite nur weiter, wenn für die Abgabe noch etwas fehlt."
+)
 
 
 def _bound_worker_prompt(binding, prompt):
@@ -7426,6 +7436,19 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                         _update_worker_slot(control, {"status": "idle", "task_id": None,
                             "current_activity": "Ergebnis abgegeben; Aufgabe wartet auf Prüfung"})
                         return
+                    # A run that ended without any submission (a partial one closes the
+                    # binding) gets one reminder turn in the same lease, never more
+                    # (T-20261205-605772858). Reviews keep their own fixed prompt.
+                    if (not task_completed and not control.task_binding.closed
+                            and not control.task_binding.has_result_receipt
+                            and getattr(control.task_binding, "_review_grant", None) is None
+                            and control.delivery_nudge_task_id != control.task_binding.task_id):
+                        control.delivery_nudge_task_id = control.task_binding.task_id
+                        _record_worker_activity(
+                            control, f"Task #{control.task_binding.task_id}: Lauf ohne Ergebnisabgabe, "
+                                     "einmalige Nachforderung", "pending")
+                        prompt_to_run = _DELIVERY_NUDGE_PROMPT
+                        continue
                     assigned_task_id = current_slot.get("task_id")
                     if assigned_task_id not in (None, "", 0, "0") and not task_completed:
                         _update_worker_slot(control, {
