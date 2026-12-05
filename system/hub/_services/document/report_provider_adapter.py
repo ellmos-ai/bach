@@ -47,6 +47,8 @@ _SOURCE_MEDIA_TYPES = frozenset({
     "application/pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "message/rfc822",
+    "application/vnd.ms-outlook",
 })
 _SAFE_STATES = frozenset({
     "disabled", "enabled", "queued", "prepared", "running", "draft", "blocked",
@@ -429,12 +431,15 @@ class BachDocumentReaderPort:
     are not exposed through this port.
     """
 
-    _EXTENSIONS = frozenset({".txt", ".md", ".doc", ".docx", ".pdf", ".xlsx"})
+    _EXTENSIONS = frozenset({".txt", ".md", ".doc", ".docx", ".pdf", ".xlsx", ".eml", ".msg"})
     _ERROR_PREFIXES = (
         "[FEHLER bei ", "[DOCX-Fehler:", "[python-docx nicht installiert]",
         "[openpyxl nicht installiert]", "[Nicht unterstuetztes Format:",
         "[.doc-Extraktion fehlgeschlagen", "[PDF-Extraktion fehlgeschlagen",
+        "[extract-msg nicht installiert]",
     )
+    # A mail attachment the pipeline could not read is reported inside the text, not as an error of the whole file.
+    _ATTACHMENT_ERROR = re.compile(r"\[Anhang [^\]\n]*: Fehler - ")
 
     def __init__(self, service: Any = None) -> None:
         self._service = service
@@ -468,6 +473,8 @@ class BachDocumentReaderPort:
                     or text.startswith(self._ERROR_PREFIXES)):
                 raise ReportHostPortError("source_extraction_incomplete")
             if pdf_text is not None and text.strip() != pdf_text:
+                raise ReportHostPortError("source_extraction_incomplete")
+            if source_path.suffix.lower() == ".msg" and self._ATTACHMENT_ERROR.search(text):
                 raise ReportHostPortError("source_extraction_incomplete")
             after_sha = hashlib.sha256(source_path.read_bytes()).hexdigest()
             if after_sha != expected_revision:
