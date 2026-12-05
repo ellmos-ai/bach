@@ -8,7 +8,8 @@
   "status": "staging",
   "visibility": "public",
   "provides": [
-    "runtime.host"
+    "runtime.host",
+    "bach.control.local"
   ],
   "requires": [],
   "optional": [],

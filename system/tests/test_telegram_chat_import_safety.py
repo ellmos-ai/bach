@@ -38,9 +38,12 @@ def _reload_without(monkeypatch, missing_name: str):
 
 
 def test_missing_telegram_raises_importerror_not_systemexit(monkeypatch):
+    # Since c29f051 the module imports without python-telegram-bot (embedded
+    # Control profile); the ImportError moves to the bot start path.
     _reload_without(monkeypatch, "telegram")
-    with pytest.raises(ImportError):
-        importlib.import_module(MODULE_NAME)
+    module = importlib.import_module(MODULE_NAME)
+    with pytest.raises(ImportError, match="python-telegram-bot nicht installiert"):
+        module.register_handlers(None)
 
 
 def test_missing_httpx_raises_importerror_not_systemexit(monkeypatch):

@@ -20,6 +20,8 @@ Start:
   # oder direkt:
   python telegram_chat.py
 """
+from __future__ import annotations
+
 import asyncio
 import functools
 import hashlib
@@ -35,7 +37,11 @@ import re
 import socket
 import sqlite3
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from telegram import Update
+    from telegram.ext import ContextTypes
 
 os.environ.setdefault('PYTHONIOENCODING', 'utf-8')
 if hasattr(sys.stdout, 'reconfigure'):
@@ -58,18 +64,6 @@ _root_dir = str(_here.parents[4])
 for _p in (_system_dir, _root_dir):
     if _p not in sys.path:
         sys.path.insert(0, _p)
-
-try:
-    from telegram import Update
-    from telegram.ext import (Application, CommandHandler, MessageHandler,
-                              filters, ContextTypes)
-except ImportError as exc:
-    # T-20260927-232943082: ein Bibliotheksmodul darf den Prozess nicht per
-    # sys.exit() beenden -- das riss frueher jeden Importeur mit (z.B.
-    # pytest beim Sammeln von Testmodulen, INTERNALERROR statt Testfehler).
-    raise ImportError(
-        "python-telegram-bot nicht installiert: pip install python-telegram-bot"
-    ) from exc
 
 try:
     import httpx
@@ -3400,11 +3394,16 @@ def _active_worker_ids() -> set[str]:
 
 # --- Konfiguration ---
 
+def _control_only_mode() -> bool:
+    return os.environ.get("BACH_CONTROL_ONLY", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def load_config() -> dict:
     config_path = os.path.expanduser("~/.config/bach/telegram_chat.json")
     config = {}
 
-    if os.path.exists(config_path):
+    control_only = _control_only_mode()
+    if not control_only and os.path.exists(config_path):
         with open(config_path) as f:
             config = json.load(f)
 
@@ -3413,16 +3412,16 @@ def load_config() -> dict:
     from hub._services.chat.local_provider_config import effective_chat_backend
     config["backend"] = effective_chat_backend(config)
 
-    if not config["bot_token"]:
+    if not control_only and not config["bot_token"]:
         config["bot_token"] = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    if not config["bot_token"]:
+    if not control_only and not config["bot_token"]:
         tf = os.path.expanduser("~/.credentials/telegram_bot_token")
         if os.path.exists(tf):
             config["bot_token"] = open(tf, encoding="utf-8").read().strip()
 
-    if not config["owner_id"]:
+    if not control_only and not config["owner_id"]:
         config["owner_id"] = os.environ.get("TELEGRAM_OWNER_ID", "")
-    if not config["owner_id"]:
+    if not control_only and not config["owner_id"]:
         of = os.path.expanduser("~/.credentials/telegram_owner_id")
         if os.path.exists(of):
             config["owner_id"] = open(of, encoding="utf-8").read().strip()
@@ -8096,6 +8095,13 @@ class ControlHandler(BaseHTTPRequestHandler):
         parsed_url = urlparse(self.path)
         path = parsed_url.path
 
+        # GUI-owned listeners have no standalone dashboard surface. Require
+        # the established device/process credential before every GET so legacy
+        # routes cannot bypass the GUI's authenticated projection boundary.
+        if getattr(getattr(self, "server", None), "require_control_auth", False):
+            if not self._allow_control_request():
+                return
+
         if path == '/api/reports' or path.startswith('/api/reports/'):
             if not self._allow_control_request():
                 return
@@ -10230,29 +10236,51 @@ def _start_always_on_startup_monitor(server):
     return thread
 
 
-def start_control_api(*, report_host_dependencies=None):
+def start_control_api(
+    *,
+    report_host_dependencies=None,
+    bind_host=None,
+    port=None,
+    reconcile_startup=True,
+    start_startup_monitor=True,
+    require_auth_all=False,
+    strict_startup=False,
+):
     try:
         from hub._services.chat.slots_config import initialize_system_slots
         initialize_system_slots()
-        # Reconcile any frozen running worker states from previous process runs
-        try:
-            reconcile_workers(active_worker_ids=_active_worker_ids())
-        except Exception as e:
-            log.warning("Konnte Worker beim Start nicht abgleichen: %s", e)
+        if reconcile_startup:
+            # Reconcile any frozen running worker states from previous process runs
+            try:
+                reconcile_workers(active_worker_ids=_active_worker_ids())
+            except Exception as e:
+                log.warning("Konnte Worker beim Start nicht abgleichen: %s", e)
 
-        bind_host = _control_bind_host()
-        server = QuietHTTPServer((bind_host, CONTROL_PORT), ControlHandler)
+        if bind_host is None:
+            bind_host = _control_bind_host()
+        elif not _is_loopback_host(str(bind_host)):
+            raise ValueError("An explicitly selected Control bind host must be loopback")
+        actual_host = str(bind_host)
+        actual_port = CONTROL_PORT if port is None else port
+        if type(actual_port) is not int or not (0 <= actual_port <= 65535):
+            raise ValueError("Control port must be an integer from 0 to 65535")
+        server = QuietHTTPServer((actual_host, actual_port), ControlHandler)
         server.daemon_threads = True
+        server.require_control_auth = bool(require_auth_all)
         server.report_control_owner = _create_control_report_owner(report_host_dependencies)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        _start_always_on_startup_monitor(server)
+        server.control_thread = thread
+        if start_startup_monitor:
+            _start_always_on_startup_monitor(server)
         actual_port = int(server.server_port)
-        log.info("Control API auf %s:%s", bind_host, actual_port)
+        log.info("Control API auf %s:%s", actual_host, actual_port)
         print(f"Web-Dashboard: http://localhost:{actual_port}/")
         return server
     except (OSError, ValueError) as e:
         log.warning(f"Control API konnte nicht starten: {e}")
+        if strict_startup:
+            raise
         return None
 
 
@@ -10318,6 +10346,13 @@ def register_handlers(app) -> None:
     keinen Owner-Check). Eigene Funktion statt Inline-Code in main(),
     damit ein Test die ECHTE Registrierung ausfuehren und pruefen kann,
     statt eine von Hand gepflegte Kopie der Handler-Liste zu bewachen."""
+    try:
+        from telegram.ext import CommandHandler, MessageHandler, filters
+    except ImportError as exc:
+        raise ImportError(
+            "python-telegram-bot nicht installiert: pip install python-telegram-bot"
+        ) from exc
+
     app.add_handler(CommandHandler("start", _require_owner(cmd_start)))
     app.add_handler(CommandHandler("clear", _require_owner(cmd_clear)))
     app.add_handler(CommandHandler("think", _require_owner(cmd_think)))
@@ -10346,6 +10381,15 @@ def register_handlers(app) -> None:
 
 def main():
     global TELEGRAM_VERIFIED
+    control_only = _control_only_mode()
+    if not control_only:
+        try:
+            from telegram import Update
+            from telegram.ext import Application
+        except ImportError as exc:
+            raise ImportError(
+                "python-telegram-bot nicht installiert: pip install python-telegram-bot"
+            ) from exc
     from hub._services.document.report_host_loader import load_report_host_dependencies
 
     control_server = start_control_api(
@@ -10356,8 +10400,13 @@ def main():
         return 1
 
     # Crash recovery: resume any compute jobs stopped by a previous bot session
-    if HAS_COMPUTE_LOCK and CONFIG.get("compute_lock", {}).get("enabled", False):
+    if (not control_only and HAS_COMPUTE_LOCK
+            and CONFIG.get("compute_lock", {}).get("enabled", False)):
         _recover_compute_at_startup()
+
+    if control_only:
+        serve_control_only(control_server, "Expliziter lokaler Control-only-Betrieb")
+        return 0
 
     disabled, reason = should_disable_telegram_bot()
     if disabled:
