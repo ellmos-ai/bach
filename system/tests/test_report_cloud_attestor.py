@@ -122,8 +122,8 @@ def test_the_port_marks_a_route_as_cloud_only_with_a_passing_attestation(monkeyp
 
 
 def test_cloud_model_dependency_has_no_default_and_fails_closed(monkeypatch):
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    keys = {}
+    monkeypatch.setattr(attestor, "_load_key", lambda backend_id: keys.get(backend_id, ""))
     assert cloud_model_dependency("openai", "gpt-4o") is None, "no credential, no route"
     assert cloud_model_dependency("openrouter", "vendor/model") is None
     assert cloud_model_dependency("ollama", "glm-5.3:cloud") is None
@@ -131,9 +131,29 @@ def test_cloud_model_dependency_has_no_default_and_fails_closed(monkeypatch):
     assert cloud_model_dependency("openai", " gpt-4o", api_key=KEY) is None
     assert cloud_model_dependency("openai", "AUTO", api_key=KEY) is None
     assert cloud_model_dependency(None, "gpt-4o", api_key=KEY) is None
-    monkeypatch.setenv("OPENAI_API_KEY", KEY)
+    keys["openai"] = KEY
     dependency = cloud_model_dependency("openai", "gpt-4o")
     assert set(dependency) == {"backend", "model", "cloud_attestor"} and dependency["model"] == "gpt-4o"
     assert verified(asyncio.run(dependency["cloud_attestor"](dependency["backend"], dependency["model"])))
-    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    keys["claude-api"] = KEY
     assert set(cloud_model_dependency("claude-api", "claude-sonnet-4-6")) == {"backend", "model", "cloud_attestor"}
+    keys["claude-api"] = "   "
+    assert cloud_model_dependency("claude-api", "claude-sonnet-4-6") is None
+
+
+def test_the_key_comes_from_the_existing_bach_lookup_env_then_credentials_file(monkeypatch, tmp_path):
+    """No new storage location: environment variable, else ~/.credentials/<name>_api_key (BACH's own loader)."""
+    from hub._services.chat import telegram_chat
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert cloud_model_dependency("openai", "gpt-4o") is None
+    (tmp_path / ".credentials").mkdir()
+    (tmp_path / ".credentials" / "openai_api_key").write_text(KEY + "\n", encoding="utf-8")
+    dependency = cloud_model_dependency("openai", "gpt-4o")
+    assert dependency is not None and dependency["backend"].api_key == KEY
+    assert telegram_chat._load_api_key("openai") == KEY
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
+    assert cloud_model_dependency("openai", "gpt-4o")["backend"].api_key == "sk-from-env", "environment wins, as in BACH"

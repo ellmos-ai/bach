@@ -110,21 +110,30 @@ async def cloud_attestor(backend: Any, model: Any) -> dict[str, Any]:
     return attest_cloud_route(backend, model)
 
 
+def _load_key(backend_id: str) -> str:
+    """The existing BACH credential lookup (environment variable, else ``~/.credentials/<name>_api_key``)."""
+    from hub._services.chat.telegram_chat import _load_api_key
+
+    return _load_api_key(backend_id)
+
+
 def cloud_model_dependency(backend_id: Any, model: Any, *, api_key: str = "") -> dict[str, Any] | None:
     """Build the ``cloud_model`` host dependency, or None when the route cannot be attested now.
 
     ``backend_id`` and ``model`` come from the operator's private configuration; there is no default.
-    The key is taken from ``api_key`` or, as for every BACH backend, from the provider's environment variable.
+    The key comes from ``api_key`` or from BACH's existing credential lookup (``_load_api_key``:
+    ``ANTHROPIC_API_KEY`` / ``OPENAI_API_KEY``, else the owner-only file ``~/.credentials/anthropic_api_key``
+    / ``~/.credentials/openai_api_key``). No new storage location is introduced and the key is never logged.
     """
     from hub._services.llm.model_backend import create_backend
 
     if backend_id not in _CLOUD_BACKENDS or _model_problem(model) is not None:
         return None
     try:
-        config = {"type": backend_id, "default_model": model}
-        if api_key:
-            config["api_key"] = api_key
-        backend = create_backend(config)
+        key = api_key or _load_key(backend_id)
+        if not isinstance(key, str) or not key.strip():
+            return None
+        backend = create_backend({"type": backend_id, "default_model": model, "api_key": key})
     except Exception:
         return None
     if attest_cloud_route(backend, model).get("verified") is not True:
