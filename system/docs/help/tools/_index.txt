@@ -1,7 +1,7 @@
 BACH TOOLS INDEX
 ============================================================
 Generiert: 2026-01-23 10:36
-Anzahl Tools: 67
+Anzahl Tools: 68
 
 TOOL-ÜBERSICHT
 ------------------------------------------------------------
@@ -45,6 +45,7 @@ gemini_start                   BACH Gemini Starter
 generate_skills_report         generate_skills_report.py - Generiert nutzerfreundlichen Ski
 injectors                      Injector System - Automatische Hilfe und Kontext
 json_fixer                     json_fixer.py - JSON-Dateien reparieren
+maintenance                    system/tools/maintenance/ - Doku-Wartungsdienst & Maintenance-Tools
 migrate_ati_tasks              Task 82 Phase 2: Migration scanned_tasks (bach.db) → ati_tas
 migrate_connections            Migrate Connections to Database
 ocr_engine                     BACH OCR Engine

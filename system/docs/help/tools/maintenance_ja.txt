@@ -1,34 +1,76 @@
-BACH ツール: メンテナンス
-----------------------
+# ポータビリティ: SYSTEM
+# バージョン: 2.0.0
+# 最終検証日: 2026-12-02
+# 参照元: system/tools/maintenance/scheduler_maintenance.py, system/hub/_services/docs/maintenance_cli.py, system/hub/_services/docs/maintenance_runtime.py
 
-BACH システムのメンテナンスおよびケア ツール。
+BACH ツール: Maintenance (docs-maintenance およびメンテナンススクリプト)
+====================================================================
 
-利用可能なツール
------------------
+本番のドキュメント保守サービス (`bach scheduler maintenance`)、
+`maintenance_runtime.py` のステータス・障害契約、および `system/tools/maintenance/` 配下の
+全ツールを記載しています（詳細は `system/tools/maintenance/README.md` を参照）。
 
-  archive_done_tasks 完了したタスクをアーカイブします
-  create_boot_checks ブート チェックを生成します
-  doc_path_updater ドキュメントのパスを更新します
-  generate_skills_report スキルレポートの生成
-  header_merge ファイル ヘッダーを移行する
+CLI アクション (bach scheduler maintenance)
+--------------------------------------
+  bach scheduler maintenance status [--json] [--runtime-dir PATH] [--config PATH]
+  bach scheduler maintenance plan [--lock-tools-root PATH] [--protected-root PATH ...]
+                                  [--interval-seconds N] [--poll-seconds N]
+                                  [--assigned-slot SLOT] [--required-model MODEL] [--enable]
+  bach scheduler maintenance launch-plan
+  bach scheduler maintenance configure --lock-tools-root PATH --protected-root PATH ... [--enable]
+  bach scheduler maintenance tick
+  bach scheduler maintenance serve
+  bach scheduler maintenance provider-neutral [--wait-seconds N]
 
-USE
-----------
+  オプション (maintenance_cli.py): --json, --config, --runtime-dir, --lock-tools-root,
+  --protected-root, --interval-seconds (既定値 300), --poll-seconds (既定値 60),
+  --assigned-slot, --required-model, --wait-seconds, --enable.
+  注意: add_help=False（--help はありません）。正規のランタイム: ~/.bach/maintenance/config.json。
+  configure は既存の config.json を上書きしません。
 
-  bach --tools maintenance archive     完了したタスクをアーカイブに移動
-  bach --tools maintenance skills      スキル レポートを生成
-  bach --tools maintenance headers     ヘッダー移行を実行
+ステータス・障害契約 (maintenance_runtime.py / maintenance_failure.py)
+------------------------------------------------------------
+  STATUS_SCHEMA:           bach.maintenance-status.v1
+  CONFIG_SCHEMA:           bach.maintenance-config.v1
+  FAILURE_SCHEMA:          bach.maintenance-failure.v1
+  BINDING_REQUEST_SCHEMA:  bach.maintenance-worker-binding-request.v1
+  BINDING_ACK_SCHEMA:      bach.maintenance-worker-binding-ack.v1
+  service:                 bach-docs-maintenance
+  provider:                ellmos-scheduler
+  JOB_ID:                  bach.docs.delta
+  HEARTBEAT_INTERVAL:      15 s | poll_seconds: 5..300 | age_limit: 2 * poll_seconds + 30
+  LOCK_SCAN_BUDGET:        20 s | LOCK_WAIT_BUDGET: 1800 s
+  config の既定値: min_available_mib=512, max_state_db_bytes=67108864
+  receipt の上限: status.json <= 65536 B, runs <= 10, jobs <= 5,
+                           documentation.packages <= 6, documentation.routines <= 6,
+                           semantic_review_completed=false (公開プロジェクションでは固定)
+  STATES (7):              running, busy, backoff, storage_budget, storage_reserve,
+                           stopped, waiting_for_lock
+  TASK_STATES (9):         pending, open, in_progress, review, done, completed,
+                           cancelled, blocked, archived
+  PACKAGES (5):            workers, scheduler, memory, governance, gui （+ 任意の root）
+  ROUTINES (4):            help_forensic, roadmap_review, doc_freshness, docs_changelog_review
+  receipt の必須フィールド: schema, service, pid, root_id, poll_seconds, create_time,
+                           state, provider, generation ([a-f0-9]{32}), config_hash, observed_at
+  公開プロジェクション: + running, identity (verified|unverified), age_seconds, reason,
+                           runs[], documentation{packages,routines}, jobs[], last_failure
 
-メイン ハンドラーとの相互作用
------------------------------------
+system/tools/maintenance/ のツール (Python スクリプト 23 本)
+--------------------------------------------------
+  サービスとリソース: scheduler_maintenance.py (serve のエントリポイント), resource_host.py,
+                           memory_pressure_unload_guard.py, watchdog_unload_patch.py
+  ドキュメントとパス: doc_path_updater.py, header_migrate.py, path_healer.py,
+                           translate_tools_en.py
+  スキル・レジストリ・ツール: generate_skills_report.py, register_skills.py, registry_watcher.py,
+                           skill_health_monitor.py, sync_registry.py, sync_skills.py,
+                           sync_utils.py, tool_discovery.py, tool_registry_boot.py, tool_scanner.py
+  タスク・起動・衛生管理: archive_done_tasks.py, create_boot_checks.py, migrate_restructure.py,
+                           standard_fixer.py, task_statistics.py (+ ordner_flattening_komplett.sh)
 
-メンテナンス ハンドラー (バッチ メンテナンス) は内部で次のツールを使用します:
-  bach maintain health     システム ヘルス チェック
-  bach maintain services   サービス ステータスのチェック
-  bach maintain registry   ツール レジストリの更新
-  bach maintain tasks      タスク クリーンアップ
-
-MODULE
------
-
-  ツール/メンテナンス/ (5 つのスクリプト)
+レガシーに関する注意 (MaintainHandler)
+----------------------------
+  hub/maintain.py (MaintainHandler) は @deprecated_legacy_bach("system-gap-master") です。
+  MaintainHandler.get_operations() の有効なレガシー操作:
+  docs, duplicates, generate, export, health, pattern, scan, clean, json, heal,
+  docs-paths, registry, skills, sync, headers, skill-help, workflows, nul, list.
+  無効 / 存在しないもの: サブコマンド `--tools maintenance`、`maintain services`、`maintain tasks`。

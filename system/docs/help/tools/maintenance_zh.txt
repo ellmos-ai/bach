@@ -1,34 +1,76 @@
-BACH 工具：维护
-----------------------
+# 可移植性: SYSTEM
+# 版本: 2.0.0
+# 最近验证: 2026-12-02
+# 来源: system/tools/maintenance/scheduler_maintenance.py, system/hub/_services/docs/maintenance_cli.py, system/hub/_services/docs/maintenance_runtime.py
 
-BACH 系统的维护和保养工具。
+BACH 工具: Maintenance (docs-maintenance 与维护脚本)
+====================================================
 
-可用工具
------------------
+记录生产环境文档维护服务（`bach scheduler maintenance`）、
+`maintenance_runtime.py` 中的状态与故障契约，以及 `system/tools/maintenance/` 下的
+全部工具（详情见 `system/tools/maintenance/README.md`）。
 
-  archive_done_tasks 存档已完成的任务
-  create_boot_checks 生成启动检查
-  doc_path_updater 更新文档路径
-  generate_skills_report 生成技能报告
-  header_migrate 迁移文件头
-
-使用
-----------
-
-  bach --tools maintenance archive     将已完成的任务移至存档
-  bach --tools maintenance skills      生成技能报告
-  bach --tools maintenance headers     执行头迁移
-
-与维护处理程序交互
+CLI 操作 (bach scheduler maintenance)
 -----------------------------------
+  bach scheduler maintenance status [--json] [--runtime-dir PATH] [--config PATH]
+  bach scheduler maintenance plan [--lock-tools-root PATH] [--protected-root PATH ...]
+                                  [--interval-seconds N] [--poll-seconds N]
+                                  [--assigned-slot SLOT] [--required-model MODEL] [--enable]
+  bach scheduler maintenance launch-plan
+  bach scheduler maintenance configure --lock-tools-root PATH --protected-root PATH ... [--enable]
+  bach scheduler maintenance tick
+  bach scheduler maintenance serve
+  bach scheduler maintenance provider-neutral [--wait-seconds N]
 
-维护处理程序（bach维护）在内部使用这些工具：
-  bach maintain health     系统健康检查
-  bach maintain services   检查服务状态
-  bach maintain registry   工具注册表更新
-  bach maintain tasks      任务清理
+  选项 (maintenance_cli.py): --json, --config, --runtime-dir, --lock-tools-root,
+  --protected-root, --interval-seconds (默认值 300), --poll-seconds (默认值 60),
+  --assigned-slot, --required-model, --wait-seconds, --enable.
+  说明: add_help=False（没有 --help）。规范运行时: ~/.bach/maintenance/config.json。
+  configure 不会覆盖已存在的 config.json。
 
-模块
------
+状态与故障契约 (maintenance_runtime.py / maintenance_failure.py)
+---------------------------------------------------------
+  STATUS_SCHEMA:           bach.maintenance-status.v1
+  CONFIG_SCHEMA:           bach.maintenance-config.v1
+  FAILURE_SCHEMA:          bach.maintenance-failure.v1
+  BINDING_REQUEST_SCHEMA:  bach.maintenance-worker-binding-request.v1
+  BINDING_ACK_SCHEMA:      bach.maintenance-worker-binding-ack.v1
+  service:                 bach-docs-maintenance
+  provider:                ellmos-scheduler
+  JOB_ID:                  bach.docs.delta
+  HEARTBEAT_INTERVAL:      15 s | poll_seconds: 5..300 | age_limit: 2 * poll_seconds + 30
+  LOCK_SCAN_BUDGET:        20 s | LOCK_WAIT_BUDGET: 1800 s
+  config 默认值: min_available_mib=512, max_state_db_bytes=67108864
+  receipt 上限: status.json <= 65536 B, runs <= 10, jobs <= 5,
+                           documentation.packages <= 6, documentation.routines <= 6,
+                           semantic_review_completed=false (在公开投影中固定)
+  STATES (7):              running, busy, backoff, storage_budget, storage_reserve,
+                           stopped, waiting_for_lock
+  TASK_STATES (9):         pending, open, in_progress, review, done, completed,
+                           cancelled, blocked, archived
+  PACKAGES (5):            workers, scheduler, memory, governance, gui （+ 可选 root）
+  ROUTINES (4):            help_forensic, roadmap_review, doc_freshness, docs_changelog_review
+  receipt 必填字段: schema, service, pid, root_id, poll_seconds, create_time,
+                           state, provider, generation ([a-f0-9]{32}), config_hash, observed_at
+  公开投影: + running, identity (verified|unverified), age_seconds, reason,
+                           runs[], documentation{packages,routines}, jobs[], last_failure
 
-  工具/维护/（5 个脚本）
+system/tools/maintenance/ 中的工具 (23 个 Python 脚本)
+-----------------------------------------------
+  服务与资源: scheduler_maintenance.py (serve 入口), resource_host.py,
+                           memory_pressure_unload_guard.py, watchdog_unload_patch.py
+  文档与路径: doc_path_updater.py, header_migrate.py, path_healer.py,
+                           translate_tools_en.py
+  技能、注册表、工具: generate_skills_report.py, register_skills.py, registry_watcher.py,
+                           skill_health_monitor.py, sync_registry.py, sync_skills.py,
+                           sync_utils.py, tool_discovery.py, tool_registry_boot.py, tool_scanner.py
+  任务、启动与卫生: archive_done_tasks.py, create_boot_checks.py, migrate_restructure.py,
+                           standard_fixer.py, task_statistics.py (+ ordner_flattening_komplett.sh)
+
+遗留说明 (MaintainHandler)
+----------------------
+  hub/maintain.py (MaintainHandler) 已标记为 @deprecated_legacy_bach("system-gap-master")。
+  MaintainHandler.get_operations() 中有效的遗留操作:
+  docs, duplicates, generate, export, health, pattern, scan, clean, json, heal,
+  docs-paths, registry, skills, sync, headers, skill-help, workflows, nul, list.
+  无效 / 不存在: 子命令 `--tools maintenance`、`maintain services`、`maintain tasks`。
