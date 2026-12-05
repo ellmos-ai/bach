@@ -24,6 +24,8 @@ def test_continuous_worker_advances_task_binding_and_assignment(tmp_path, monkey
     initialize_slots_config(path)
     # Admission (worker_admission_transaction) resolves the DEFAULT slots file, not the path passed to add_worker: point it at this test's file.
     monkeypatch.setattr(slots_config, "DEFAULT_SLOTS_FILE", path)
+    # These tests cover task-lease transitions, not Git provisioning (it needs the live GitHub main and a clone whose main equals it).
+    monkeypatch.setattr(importlib.import_module("hub._services.chat.telegram_chat"), "_prepare_bound_task_scope", lambda binding, slot: None)
     worker = add_worker({"name": "Transition", "type": worker_type, "task_id": 42,
                          "sub_mode": "task_worker", "pause_basis": "tasks"}, path=path)
     wid = worker["id"]
@@ -174,6 +176,8 @@ def test_controller_does_not_infer_without_confirmed_task_lease(tmp_path, monkey
     initialize_slots_config(path)
     # Admission (worker_admission_transaction) resolves the DEFAULT slots file, not the path passed to add_worker: point it at this test's file.
     monkeypatch.setattr(slots_config, "DEFAULT_SLOTS_FILE", path)
+    # These tests cover task-lease transitions, not Git provisioning (it needs the live GitHub main and a clone whose main equals it).
+    monkeypatch.setattr(importlib.import_module("hub._services.chat.telegram_chat"), "_prepare_bound_task_scope", lambda binding, slot: None)
     worker = add_worker({"name": "Denied", "type": "once", "task_id": 42 if state != "no-task" else None}, path=path)
     wid = worker["id"]
     monkeypatch.setattr(lease_module, "get_lead_config", lambda: {"mode": "isolated"})
@@ -237,6 +241,8 @@ def test_continuous_worker_archives_context_between_confirmed_task_leases(tmp_pa
     initialize_slots_config(slot_path)
     # Admission (worker_admission_transaction) resolves the DEFAULT slots file, not the path passed to add_worker: point it at this test's file.
     monkeypatch.setattr(slots_config, "DEFAULT_SLOTS_FILE", slot_path)
+    # These tests cover task-lease transitions, not Git provisioning (it needs the live GitHub main and a clone whose main equals it).
+    monkeypatch.setattr(importlib.import_module("hub._services.chat.telegram_chat"), "_prepare_bound_task_scope", lambda binding, slot: None)
     worker = add_worker({"name": "Context boundary", "type": "continuous", "task_id": 42,
                          "sub_mode": "task_worker", "pause_basis": "tasks"}, path=slot_path)
     wid = worker["id"]
