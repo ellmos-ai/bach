@@ -1,3 +1,4 @@
+# BACH Adapter: report_cloud_attestor
 # SPDX-License-Identifier: MIT
 """Cloud-route attestor for report providers (privacy gate, fail closed).
 
