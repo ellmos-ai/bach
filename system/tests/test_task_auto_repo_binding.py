@@ -2,10 +2,14 @@
 """Automatic default worker_repo_registry binding on task creation."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
+import stat
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -488,3 +492,360 @@ def test_resolver_sweep_binds_good_resolver_behind_unbindable_ones(canonical_env
     second = registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: 1120.0)
     assert second["enrolled"] == [good]
     assert registry.resolve_task_repository(good).repository == "ellmos-ai/bach"
+
+
+def _operator_enrollment_client(monkeypatch):
+    from hub._services import task_lease_client
+
+    monkeypatch.setattr(task_lease_client, "get_lead_config", lambda: {"mode": "isolated", "lead_url": None})
+    return task_lease_client.TaskLeaseClient()
+
+
+def _mock_public_source_verifier(canonical_env, monkeypatch, *, overrides=None):
+    from hub import worker_git
+
+    repository = "ellmos-ai/open-ocean"
+    source_sha = canonical_env.ocean_sha
+    source = registry.source_clone_path(repository, source_sha)
+    proof = {
+        "schema": "bach.task-public-source.v2",
+        "source_ref": "refs/heads/main",
+        "repository": repository,
+        "source_sha": source_sha,
+        "origin": "https://github.com/ellmos-ai/open-ocean",
+        "visibility": "public",
+        "private": False,
+        "metadata_verified": True,
+        "ref_verified": True,
+    }
+    proof.update(overrides or {})
+    monkeypatch.setattr(worker_git, "_safe_source_clone_path", lambda _binding: source)
+    monkeypatch.setattr(worker_git, "_validate_pinned_source_clone",
+                        lambda *_args, **_kwargs: dict(proof))
+    return repository, source_sha
+
+
+def _enroll_test_task(canonical_env, client, task_id, repository, source_sha):
+    row = canonical_env.fetch_task(task_id)
+    return registry.enroll_task_repository(
+        client,
+        task_id,
+        repository=repository,
+        task_version=task_content_version(row),
+        source_sha=source_sha,
+        expected_registry_sha256=hashlib.sha256(canonical_env.reg_path.read_bytes()).hexdigest(),
+        operator="operator:first-bind-test",
+    )
+
+
+def _insert_pending_task(canonical_env, title, *, status="pending"):
+    with sqlite3.connect(canonical_env.db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO tasks (title, status, priority) VALUES (?, ?, 'P2')", (title, status))
+        conn.commit()
+        return int(cursor.lastrowid)
+
+
+def test_explicit_first_enrollment_rejects_live_lease_without_registry_write(canonical_env, monkeypatch):
+    repository, source_sha = _mock_public_source_verifier(canonical_env, monkeypatch)
+    task_id = _insert_pending_task(canonical_env, "synthetic active-lease first-bind case")
+    client = _operator_enrollment_client(monkeypatch)
+    task_version = task_content_version(canonical_env.fetch_task(task_id))
+    acquired = client.acquire(
+        task_id,
+        worker_id="synthetic-first-bind-worker@ASUS-GEI",
+        host="ASUS-GEI",
+        request_id="first-bind-active-lease-test-001",
+        task_version=task_version,
+    )
+    assert acquired.task_id == task_id
+    before = canonical_env.reg_path.read_bytes()
+
+    with pytest.raises(registry.RepositoryBindingError, match="ausstehend|Claim"):
+        _enroll_test_task(canonical_env, client, task_id, repository, source_sha)
+
+    assert canonical_env.reg_path.read_bytes() == before
+    assert canonical_env.fetch_task(task_id)["status"] == "in_progress"
+    with pytest.raises(registry.RepositoryBindingError):
+        registry.resolve_task_repository(task_id)
+
+
+@pytest.mark.parametrize("status", ["pending", "open"])
+def test_explicit_first_enrollment_requires_verified_pin_and_preserves_worker_allowlist(
+        canonical_env, monkeypatch, status):
+    repository, source_sha = _mock_public_source_verifier(canonical_env, monkeypatch)
+    task_id = _insert_pending_task(canonical_env, f"synthetic {status} first-bind case", status=status)
+    client = _operator_enrollment_client(monkeypatch)
+    result = _enroll_test_task(canonical_env, client, task_id, repository, source_sha)
+
+    assert result["task_id"] == task_id
+    assert registry.resolve_task_repository(task_id).repository == repository
+    row = canonical_env.fetch_task(task_id)
+    assert WorkerLeaseBinding._repository_rejection_reason(
+        row, {"allowed_repositories": [repository]}) is None
+    assert WorkerLeaseBinding._repository_rejection_reason(
+        row, {"allowed_repositories": ["ellmos-ai/bach"]}) == "repository_not_allowed"
+    if status == "open":
+        before_rebind = canonical_env.reg_path.read_bytes()
+        with pytest.raises(registry.RepositoryBindingError, match="Pending-Status"):
+            registry.enroll_task_repository(
+                client,
+                task_id,
+                repository=repository,
+                task_version=task_content_version(row),
+                source_sha=source_sha,
+                expected_registry_sha256=hashlib.sha256(before_rebind).hexdigest(),
+                operator="operator:first-bind-rebind-test",
+                rebind_existing=True,
+            )
+        assert canonical_env.reg_path.read_bytes() == before_rebind
+
+
+def test_explicit_first_enrollment_rejects_unverified_source_proof(canonical_env, monkeypatch):
+    repository, source_sha = _mock_public_source_verifier(
+        canonical_env, monkeypatch, overrides={"visibility": "private", "private": True})
+    task_id = _insert_pending_task(canonical_env, "synthetic unverified source proof case")
+    client = _operator_enrollment_client(monkeypatch)
+    before = canonical_env.reg_path.read_bytes()
+
+    with pytest.raises(registry.RepositoryBindingError, match="Source-Owner"):
+        _enroll_test_task(canonical_env, client, task_id, repository, source_sha)
+
+    assert canonical_env.reg_path.read_bytes() == before
+    with pytest.raises(registry.RepositoryBindingError):
+        registry.resolve_task_repository(task_id)
+
+
+def test_lease_acquired_during_external_source_check_wins_before_first_bind(canonical_env, monkeypatch):
+    repository, source_sha = _mock_public_source_verifier(canonical_env, monkeypatch)
+    from hub import worker_git
+
+    source_entered = threading.Event()
+    allow_source_return = threading.Event()
+
+    def blocked_source_check(*_args, **_kwargs):
+        source_entered.set()
+        if not allow_source_return.wait(timeout=10):
+            raise RuntimeError("synthetic source-check barrier timed out")
+        return {
+            "schema": "bach.task-public-source.v2",
+            "source_ref": "refs/heads/main",
+            "repository": repository,
+            "source_sha": source_sha,
+            "origin": "https://github.com/ellmos-ai/open-ocean",
+            "visibility": "public",
+            "private": False,
+            "metadata_verified": True,
+            "ref_verified": True,
+        }
+
+    monkeypatch.setattr(worker_git, "_validate_pinned_source_clone", blocked_source_check)
+    task_id = _insert_pending_task(canonical_env, "synthetic source-check lease race")
+    enrolling_client = _operator_enrollment_client(monkeypatch)
+    lease_client = _operator_enrollment_client(monkeypatch)
+    before = canonical_env.reg_path.read_bytes()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_enroll_test_task, canonical_env, enrolling_client,
+                             task_id, repository, source_sha)
+        assert source_entered.wait(timeout=5), "enrollment did not reach pre-transaction source validation"
+        lease = lease_client.acquire(
+            task_id,
+            worker_id="synthetic-racing-worker@ASUS-GEI",
+            host="ASUS-GEI",
+            request_id="first-bind-race-lease-test-001",
+            task_version=task_content_version(canonical_env.fetch_task(task_id)),
+        )
+        assert lease.task_id == task_id
+        allow_source_return.set()
+        with pytest.raises(registry.RepositoryBindingError, match="ausstehend|Claim"):
+            future.result(timeout=10)
+
+    assert canonical_env.reg_path.read_bytes() == before
+    assert canonical_env.fetch_task(task_id)["status"] == "in_progress"
+    with pytest.raises(registry.RepositoryBindingError):
+        registry.resolve_task_repository(task_id)
+
+
+def test_taskdb_writer_contention_fails_before_registry_publish(canonical_env, monkeypatch):
+    repository, source_sha = _mock_public_source_verifier(canonical_env, monkeypatch)
+    task_id = _insert_pending_task(canonical_env, "synthetic TaskDB contention case")
+    client = _operator_enrollment_client(monkeypatch)
+    before = canonical_env.reg_path.read_bytes()
+    marker = canonical_env.reg_path.with_name(canonical_env.reg_path.name + ".operator-lock")
+    real_connect = sqlite3.connect
+
+    def short_wait_connect(database, *args, **kwargs):
+        if "mode=rw" in str(database) and kwargs.get("isolation_level") is None:
+            kwargs["timeout"] = 0.01
+        return real_connect(database, *args, **kwargs)
+
+    blocker = sqlite3.connect(canonical_env.db_path, isolation_level=None)
+    try:
+        blocker.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(registry.sqlite3, "connect", short_wait_connect)
+        with pytest.raises(registry.RepositoryBindingError) as exc:
+            _enroll_test_task(canonical_env, client, task_id, repository, source_sha)
+        assert exc.value.reason_code == "taskdb_busy"
+    finally:
+        blocker.rollback()
+        blocker.close()
+
+    assert canonical_env.reg_path.read_bytes() == before
+    assert not marker.exists()
+    assert not list(canonical_env.reg_path.parent.glob(".repo-enrollment-*"))
+    with pytest.raises(registry.RepositoryBindingError):
+        registry.resolve_task_repository(task_id)
+
+
+def test_explicit_enrollment_replace_failure_before_publish_is_unambiguous(canonical_env, monkeypatch):
+    repository, source_sha = _mock_public_source_verifier(canonical_env, monkeypatch)
+    task_id = _insert_pending_task(canonical_env, "synthetic pre-publication replace failure")
+    client = _operator_enrollment_client(monkeypatch)
+    before_registry = canonical_env.reg_path.read_bytes()
+    before_task = canonical_env.fetch_task(task_id)
+
+    def fail_before_replace(_source, _target):
+        raise OSError("synthetic replace failure before publication")
+
+    monkeypatch.setattr(registry.os, "replace", fail_before_replace)
+    with pytest.raises(registry.RepositoryBindingError) as raised:
+        _enroll_test_task(canonical_env, client, task_id, repository, source_sha)
+
+    assert raised.value.reason_code == "registry_publish_failed"
+    assert canonical_env.reg_path.read_bytes() == before_registry
+    assert canonical_env.fetch_task(task_id) == before_task
+    assert not canonical_env.reg_path.with_name(canonical_env.reg_path.name + ".operator-lock").exists()
+    assert not list(canonical_env.reg_path.parent.glob(".repo-enrollment-*"))
+    with pytest.raises(registry.RepositoryBindingError):
+        registry.resolve_task_repository(task_id)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Directory fsync is unavailable on Windows")
+def test_explicit_enrollment_fsync_failure_returns_only_after_fresh_registry_and_task_readback(
+        canonical_env, monkeypatch):
+    from hub._services import worker_policy_settings
+
+    repository, source_sha = _mock_public_source_verifier(canonical_env, monkeypatch)
+    task_id = _insert_pending_task(canonical_env, "synthetic post-publication fsync failure")
+    client = _operator_enrollment_client(monkeypatch)
+    initial_task = canonical_env.fetch_task(task_id)
+    published = {"value": False}
+    observed = {"registry": False, "task": False}
+    real_replace = registry.os.replace
+    real_fsync = registry.os.fsync
+    real_load = registry.load_registry
+    real_read_task_policy = worker_policy_settings.read_task_policy
+
+    def mark_replace(source, target):
+        real_replace(source, target)
+        published["value"] = True
+
+    def fail_directory_fsync(descriptor):
+        if published["value"] and stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError("synthetic directory fsync failure")
+        return real_fsync(descriptor)
+
+    def observe_registry(*args, **kwargs):
+        result = real_load(*args, **kwargs)
+        if published["value"]:
+            observed["registry"] = True
+        return result
+
+    def observe_task_policy(task_id, db_path=None, *, conn=None):
+        result = real_read_task_policy(task_id, db_path=db_path, conn=conn)
+        if published["value"]:
+            assert conn is not None
+            assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+            observed["task"] = True
+        return result
+
+    monkeypatch.setattr(registry.os, "replace", mark_replace)
+    monkeypatch.setattr(registry.os, "fsync", fail_directory_fsync)
+    monkeypatch.setattr(registry, "load_registry", observe_registry)
+    monkeypatch.setattr(worker_policy_settings, "read_task_policy", observe_task_policy)
+
+    result = _enroll_test_task(canonical_env, client, task_id, repository, source_sha)
+
+    assert observed == {"registry": True, "task": True}
+    assert result["publication_state"] == "verified_durability_unconfirmed"
+    assert result["directory_fsync"] == "unconfirmed"
+    assert result["registry_readback_verified"] is True
+    assert result["task_readback_verified"] is True
+    assert result["registry_sha256"] == hashlib.sha256(canonical_env.reg_path.read_bytes()).hexdigest()
+    record = registry.load_registry()["tasks"][str(task_id)]
+    assert record["repository"] == repository
+    assert record["source_sha"] == source_sha
+    assert registry.resolve_task_repository(task_id).task_version == task_content_version(initial_task)
+    assert canonical_env.fetch_task(task_id) == initial_task
+
+
+def test_explicit_enrollment_readback_failure_after_replace_is_reported_as_unconfirmed(
+        canonical_env, monkeypatch):
+    repository, source_sha = _mock_public_source_verifier(canonical_env, monkeypatch)
+    task_id = _insert_pending_task(canonical_env, "synthetic post-publication readback failure")
+    client = _operator_enrollment_client(monkeypatch)
+    before_registry = canonical_env.reg_path.read_bytes()
+    before_task = canonical_env.fetch_task(task_id)
+    published = {"value": False}
+    real_replace = registry.os.replace
+    real_resolve = registry.resolve_task_repository
+
+    def mark_replace(source, target):
+        real_replace(source, target)
+        published["value"] = True
+
+    def fail_fresh_registry_readback(task_id, *, path=None):
+        if published["value"]:
+            raise registry.RepositoryBindingError("synthetic readback fault")
+        return real_resolve(task_id, path=path)
+
+    monkeypatch.setattr(registry.os, "replace", mark_replace)
+    monkeypatch.setattr(registry, "resolve_task_repository", fail_fresh_registry_readback)
+
+    with pytest.raises(registry.RepositoryBindingError) as raised:
+        _enroll_test_task(canonical_env, client, task_id, repository, source_sha)
+
+    assert raised.value.reason_code == "registry_published_unconfirmed"
+    assert "ersetzt" in str(raised.value)
+    assert canonical_env.reg_path.read_bytes() != before_registry
+    assert real_resolve(task_id).repository == repository
+    published_record = registry.load_registry()["tasks"][str(task_id)]
+    assert published_record["source_sha"] == source_sha
+    assert canonical_env.fetch_task(task_id) == before_task
+
+
+def test_explicit_enrollment_marker_disappearing_after_replace_does_not_mask_readback(
+        canonical_env, monkeypatch):
+    repository, source_sha = _mock_public_source_verifier(canonical_env, monkeypatch)
+    task_id = _insert_pending_task(canonical_env, "synthetic operator marker disappearance")
+    client = _operator_enrollment_client(monkeypatch)
+    marker = canonical_env.reg_path.with_name(canonical_env.reg_path.name + ".operator-lock")
+    published = {"value": False}
+    marker_descriptor = {}
+    real_replace = registry.os.replace
+    real_open = registry.os.open
+
+    def replace_and_remove_own_marker(source, target):
+        real_replace(source, target)
+        published["value"] = True
+        marker.unlink()
+
+    def capture_own_marker_descriptor(path, flags, mode=0o777):
+        descriptor = real_open(path, flags, mode)
+        if Path(path) == marker:
+            marker_descriptor["value"] = descriptor
+        return descriptor
+
+    monkeypatch.setattr(registry.os, "replace", replace_and_remove_own_marker)
+    monkeypatch.setattr(registry.os, "open", capture_own_marker_descriptor)
+
+    result = _enroll_test_task(canonical_env, client, task_id, repository, source_sha)
+
+    assert published["value"] is True
+    assert result["registry_readback_verified"] is True
+    assert result["task_readback_verified"] is True
+    assert not marker.exists()
+    with pytest.raises(OSError):
+        os.fstat(marker_descriptor["value"])
+    assert registry.resolve_task_repository(task_id).repository == repository
