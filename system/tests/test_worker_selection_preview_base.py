@@ -1,5 +1,6 @@
 """The preview shows a task bound to a public source commit behind the live HEAD (05.12.2026)."""
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -89,3 +90,26 @@ def test_malformed_registry_never_breaks_the_preview(tmp_path, monkeypatch, regi
     live_repo(tmp_path, monkeypatch)
     monkeypatch.setattr(worker_repo_registry, "load_registry", lambda *a, **k: registry)
     assert observed(run([1])) == {1: []}
+
+
+@pytest.mark.parametrize("hanging", ["every git read", "merge-base"])
+def test_a_hanging_git_stays_inside_the_preview_budget(tmp_path, monkeypatch, hanging):
+    """A git that never answers is killed at the observation's share; the preview still answers."""
+    live_repo(tmp_path, monkeypatch)
+    real_run = subprocess.run
+    waited = []
+
+    def git_that_hangs(argv, *args, timeout=None, **kwargs):
+        if argv[0] == "git" and (hanging == "every git read" or argv[1] == "merge-base"):
+            assert timeout is not None  # unbounded, a real hang would block the preview
+            time.sleep(timeout)  # what subprocess.run does before it kills the child
+            waited.append(timeout)
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return real_run(argv, *args, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", git_that_hangs)
+    began = time.monotonic()
+    # Task 1 is behind the live HEAD; unanswered, it stays unmarked instead of failing.
+    assert observed(run([1, 4])) == {1: [], 4: []}
+    assert time.monotonic() - began < preview.PREVIEW_SECONDS
+    assert waited and sum(waited) <= preview.GIT_OBSERVATION_SECONDS + 0.05
