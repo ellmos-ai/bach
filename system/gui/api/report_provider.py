@@ -131,8 +131,10 @@ def _finish_max_wait() -> float:
 def _result_from_run_state(run_id: str, state: dict[str, Any]) -> dict[str, Any] | None:
     """Map a final run state to the finish result; None while the run is still going."""
     status, reason = state.get("status"), state.get("reason_code")
+    refs: list[str] = []
     if status == "draft":
         outcome = ("draft", "completed", "draft_created")
+        refs = [ref for ref in state.get("artifact_refs", []) if isinstance(ref, str)]
     elif status == "blocked":
         outcome = ("blocked", "unknown" if reason == "provider_effect_unknown" else "none", reason or "provider_unavailable")
     elif status in {"unknown", "unavailable"} and reason not in {None, "provider_unavailable"}:
@@ -140,7 +142,7 @@ def _result_from_run_state(run_id: str, state: dict[str, Any]) -> dict[str, Any]
     else:
         return None  # queued, prepared, or unknown/provider_unavailable (the owner is still busy)
     return {"schema": SCHEMA, "run_id": run_id, "status": outcome[0], "effect": outcome[1], "reason_code": outcome[2],
-            "artifact_refs": [], "review_required": True}
+            "artifact_refs": refs, "review_required": True}
 
 
 class _ControlReportProvider:
@@ -219,7 +221,9 @@ class _ControlReportProvider:
 
         A real failure of the first request (not a timeout) never gets here. A state is final only after two identical
         reads in a row, so a transient answer of the busy owner is not taken for the result. When the cap is reached the
-        effect stays unknown and the caller must look at the run again (status), the run is not cancelled."""
+        effect stays unknown and the caller must look at the run again (status), the run is not cancelled.
+
+        The artifact refs of a finished draft come from the status (the provider's draft status carries them)."""
         deadline = time.monotonic() + _finish_max_wait()
         previous: str | None = None
         while time.monotonic() < deadline:

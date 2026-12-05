@@ -10,10 +10,12 @@ RUN = "run_0123456789abcdef"
 APPROVAL = {"confirmation": "x"}
 
 
-def state(status, reason=None):
+def state(status, reason=None, refs=None):
     value = {"schema": rp.SCHEMA, "run_id": RUN, "status": status, "review_required": True}
     if reason:
         value["reason_code"] = reason
+    if refs is not None:
+        value["artifact_refs"] = refs
     return value
 
 
@@ -58,9 +60,10 @@ def use(monkeypatch, provider, script):
 def test_a_finish_that_times_out_is_polled_until_the_draft_is_final(monkeypatch, provider):
     script = use(monkeypatch, provider, Script(rp._ControlTimeout("t"), [
         state("unknown", "provider_unavailable"), state("unknown", "provider_unavailable"), state("prepared"),
-        state("draft", "draft_created"), state("draft", "draft_created")]))
+        state("draft", "draft_created", ["artifact_1"]), state("draft", "draft_created", ["artifact_1"])]))
     result = run(provider.finish(RUN, APPROVAL))
     assert result["status"] == "draft" and result["effect"] == "completed" and result["reason_code"] == "draft_created"
+    assert result["artifact_refs"] == ["artifact_1"], "the refs of the draft come from the status"
     assert script.calls[0] == ("POST", "reports/finish") and all(call == ("GET", "reports/status") for call in script.calls[1:])
     assert ReportResult.from_wire(result, expected_run_id=RUN).status == "draft", "valid for the adapter's result contract"
 
@@ -160,3 +163,31 @@ def test_an_httpx_timeout_becomes_a_control_timeout_other_errors_stay_unavailabl
     with pytest.raises(RuntimeError) as err:
         asyncio.run(rp._ControlReportProvider("t")._request("GET", "reports/capabilities"))
     assert not isinstance(err.value, rp._ControlTimeout)
+
+
+class StatusProvider:
+    def __init__(self, value):
+        self.value = value
+
+    async def status(self, run_id):
+        return self.value
+
+
+def adapter_status(value):
+    from hub._services.document.report_provider_adapter import ReportProviderAdapter
+
+    return asyncio.run(ReportProviderAdapter(StatusProvider(value)).status(RUN))
+
+
+def test_the_adapter_passes_the_artifact_refs_of_a_draft_status_and_nothing_else():
+    ok = adapter_status(state("draft", "draft_created", ["artifact_1", "artifact_2"]))
+    assert ok["status"] == "draft" and ok["artifact_refs"] == ["artifact_1", "artifact_2"]
+    assert "artifact_refs" not in adapter_status(state("draft", "draft_created"))
+    for bad in (
+        state("prepared", None, ["artifact_1"]),  # refs only for a draft
+        state("draft", "draft_created", ["artifact_1", "artifact_1"]),  # duplicates
+        state("draft", "draft_created", ["not an opaque ref!"]),
+        state("draft", "draft_created", "artifact_1"),  # not a list
+        dict(state("draft", "draft_created", ["artifact_1"]), private_path="x"),
+    ):
+        assert adapter_status(bad)["status"] == "unknown", bad

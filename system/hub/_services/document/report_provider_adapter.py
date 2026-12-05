@@ -1706,7 +1706,10 @@ class ReportProviderAdapter:
         try:
             data = _wire(await _resolve(self._provider.status(safe_run_id)))
             required = {"schema", "run_id", "status", "review_required"}
-            if frozenset(data) not in {frozenset(required), frozenset(required | {"reason_code"})}:
+            # artifact_refs (opaque refs of the finished draft) are allowed only for a draft: a client that lost the finish answer
+            # (timeout) reads them from here.
+            allowed = required | {"reason_code"} | ({"artifact_refs"} if data.get("status") == "draft" else set())
+            if not required <= set(data) <= allowed:
                 raise ReportContractError("invalid_status_shape")
             if (data.get("schema") != SCHEMA or data.get("run_id") != safe_run_id
                     or data.get("review_required") is not True):
@@ -1726,6 +1729,8 @@ class ReportProviderAdapter:
             }
             if "reason_code" in data:
                 result["reason_code"] = _reason(data["reason_code"], "provider_unavailable")
+            if "artifact_refs" in data:
+                result["artifact_refs"] = list(_artifact_ref_list(data["artifact_refs"]))
             return result
         except Exception:
             return {
