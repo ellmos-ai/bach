@@ -5555,8 +5555,8 @@ def _chat_resource_readiness(selected_backend, model: str, *, chat_id=None,
             "retryable": receipt.get("retryable") is True, "status": reasons[state]}
 
 
-# Reserve states a task worker cannot outwait: it never cold-starts (only Buddha's chat
-# warmup may) and the budget/host states do not change by waiting.
+# Reserve states a task worker cannot outwait: it never cold-starts (only Buddha's warmup
+# and profiles marked cold_start_opt_in may) and the budget/host states do not change by waiting.
 _START_CAPACITY_REFUSALS = frozenset({
     "waiting_memory_reserve", "waiting_disk_reserve", "budget_exceeds_host",
     "missing_model_budget", "model_budget_conflict",
@@ -5595,6 +5595,16 @@ def _local_start_capacity_refusal(worker_id: str, start_request_id: str | None) 
         if (receipt.get("admitted") is not False or not isinstance(state, str)
                 or state not in _START_CAPACITY_REFUSALS):
             return None
+        cold_opt_in = slot.get("cold_start_opt_in") is True
+        if cold_opt_in and state == "waiting_memory_reserve":
+            # T-20261205-942166132: an explicitly marked profile may start if the
+            # reviewed cold-start gate admits it now and no other model is loaded;
+            # the worker then loads under supervision before its task lease.
+            cold = asyncio.run(asyncio.wait_for(local_resource_reserve.probe(
+                selected, model, cold_start=True, exclusive_cold_start=True), timeout=5.0))
+            if (isinstance(cold, dict) and cold.get("admitted") is True
+                    and cold.get("capacity_basis") == "cold_start_monitored"):
+                return None
     except Exception:  # noqa: BLE001 -- no verified refusal: the runtime gate decides
         return None
     capacity = {key: receipt.get(key) for key in (
@@ -5606,7 +5616,10 @@ def _local_start_capacity_refusal(worker_id: str, start_request_id: str | None) 
 
     reason = {
         "waiting_memory_reserve": (f"braucht ca. {gb('memory_required_bytes')} Arbeitsspeicher, frei sind "
-                                   f"{gb('memory_available_bytes')}; Task-Worker lösen keinen Kaltstart aus"),
+                                   f"{gb('memory_available_bytes')}; " + (
+                                       "der überwachte Kaltstart ist gerade nicht zulässig (anderes Modell "
+                                       "geladen, Speicherdruck, Abkühlphase oder zu wenig frei)" if cold_opt_in
+                                       else "Task-Worker lösen keinen Kaltstart aus")),
         "waiting_disk_reserve": "die Datenträgerreserve ist unterschritten",
         "budget_exceeds_host": (f"das Ressourcenbudget ({gb('memory_required_bytes')}) übersteigt den "
                                 f"Arbeitsspeicher des Hosts ({gb('memory_total_bytes')})"),
@@ -6718,7 +6731,12 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                             control.host_precondition_failures = 0
                             _set_precondition_wait(control, None)
 
-                if worker_id == "buddha_always_on" and not buddha_warmup_complete:
+                # T-20261205-942166132: a dynamic profile explicitly marked
+                # cold_start_opt_in loads like Buddha before its task lease.
+                cold_opt_in = (worker_id != "buddha_always_on"
+                               and current_slot.get("cold_start_opt_in") is True)
+                if (worker_id == "buddha_always_on" or cold_opt_in) and not buddha_warmup_complete:
+                    who = current_slot.get("name") or worker_id if cold_opt_in else "Buddha"
                     if ((control.task_binding is not None and not control.task_binding.closed)
                             or run_count > 0
                             or current_slot.get("task_id") not in (None, "", 0, "0")):
@@ -6727,7 +6745,10 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                         buddha_warmup_complete = True
                     else:
                         preflight = _preflight_worker_queue(control, current_slot, worker_instance_id)
-                        if not preflight.eligible:
+                        # A one-shot opted-in worker without work ends in Acquire; no load.
+                        one_shot_idle = (not preflight.eligible and cold_opt_in
+                                         and current_slot.get("type") not in {"continuous", "persistent"})
+                        if not preflight.eligible and not one_shot_idle:
                             if _update_worker_slot(control, {
                                     "status": "running", "current_activity": preflight.activity,
                             }) is None:
@@ -6737,16 +6758,25 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                             continue
                         warmup_loop = asyncio.new_event_loop()
                         try:
-                            warmup = warmup_loop.run_until_complete(
-                                runtime.warm_buddha_ollama_model(
-                                    target_backend,
-                                    model,
-                                    slot_reader=control.slot_policy_reader,
-                                    stop_event=control.stop_event,
+                            if one_shot_idle:
+                                warmup = {"state": "not_applicable"}
+                            elif cold_opt_in:
+                                warmup = warmup_loop.run_until_complete(
+                                    runtime.warm_worker_ollama_model(
+                                        target_backend, model, worker_id=worker_id,
+                                        slot_reader=control.slot_policy_reader,
+                                        stop_event=control.stop_event))
+                            else:
+                                warmup = warmup_loop.run_until_complete(
+                                    runtime.warm_buddha_ollama_model(
+                                        target_backend,
+                                        model,
+                                        slot_reader=control.slot_policy_reader,
+                                        stop_event=control.stop_event,
+                                    )
                                 )
-                            )
                         except Exception:
-                            log.warning("Buddha-Modellstart konnte nicht bestätigt werden")
+                            log.warning("%s-Modellstart konnte nicht bestätigt werden", who)
                             warmup = {"state": "model_wait"}
                         finally:
                             try:
@@ -6763,15 +6793,18 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                             break
                         else:
                             warmup_activity = {
-                                "fackel_compute": "Buddha wartet: Fackel priorisiert Compute",
-                                "fackel_unverified": "Buddha wartet auf verifizierbare Fackel-Präferenz",
-                                "capacity_wait": "Buddha wartet auf lokale Ressourcenreserve zum Modellstart",
-                                "model_wait": "Buddha wartet auf antwortenden Ollama-Server oder Modellstart",
-                                "slot_changed": "Buddha-Modellbindung hat sich geändert; Modellstart pausiert",
-                                "slot_unverified": "Buddha wartet auf verifizierbare Modellbindung",
-                                "stop_unverified": "Buddha-Modellstart wartet auf bestätigten Laufzustand",
-                                "cold_start_aborted": "Buddha-Kaltstart wegen Druck-, Swap- oder Zeitgrenze abgebrochen; Modell wird bereinigt",
-                            }.get(warmup_state, "Buddha-Modellstart wartet auf sichere Zulassung")
+                                "fackel_compute": f"{who} wartet: Fackel priorisiert Compute",
+                                "fackel_unverified": f"{who} wartet auf verifizierbare Fackel-Präferenz",
+                                "capacity_wait": (f"{who} wartet ohne Task-Lease auf lokale Ressourcenreserve "
+                                                  "zum Modellstart (kein anderes Modell geladen, Druck niedrig)"
+                                                  if cold_opt_in else
+                                                  f"{who} wartet auf lokale Ressourcenreserve zum Modellstart"),
+                                "model_wait": f"{who} wartet auf antwortenden Ollama-Server oder Modellstart",
+                                "slot_changed": f"{who}-Modellbindung hat sich geändert; Modellstart pausiert",
+                                "slot_unverified": f"{who} wartet auf verifizierbare Modellbindung",
+                                "stop_unverified": f"{who}-Modellstart wartet auf bestätigten Laufzustand",
+                                "cold_start_aborted": f"{who}-Kaltstart wegen Druck-, Swap- oder Zeitgrenze abgebrochen; Modell wird bereinigt",
+                            }.get(warmup_state, f"{who}-Modellstart wartet auf sichere Zulassung")
                             if _update_worker_slot(control, {
                                     "status": "running", "current_activity": warmup_activity,
                             }) is None:
