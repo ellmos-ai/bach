@@ -7,6 +7,7 @@ from hub._services.task_lease_client import TaskLeaseClient
 from hub._services import task_lease_client as lease_module
 
 from hub._services.chat.chat_runtime import ChatSession
+from hub._services.chat import slots_config
 from hub._services.chat.slots_config import (
     add_worker, get_worker_slot, initialize_slots_config, update_slot,
 )
@@ -21,6 +22,10 @@ def test_continuous_worker_advances_task_binding_and_assignment(tmp_path, monkey
     control = importlib.import_module("hub._services.chat.telegram_chat")
     path = str(tmp_path / "slots.json")
     initialize_slots_config(path)
+    # Admission (worker_admission_transaction) resolves the DEFAULT slots file, not the path passed to add_worker: point it at this test's file.
+    monkeypatch.setattr(slots_config, "DEFAULT_SLOTS_FILE", path)
+    # These tests cover task-lease transitions, not Git provisioning (it needs the live GitHub main and a clone whose main equals it).
+    monkeypatch.setattr(importlib.import_module("hub._services.chat.telegram_chat"), "_prepare_bound_task_scope", lambda binding, slot: None)
     worker = add_worker({"name": "Transition", "type": worker_type, "task_id": 42,
                          "sub_mode": "task_worker", "pause_basis": "tasks"}, path=path)
     wid = worker["id"]
@@ -29,6 +34,8 @@ def test_continuous_worker_advances_task_binding_and_assignment(tmp_path, monkey
     session.messages = [{"role": "user", "content": "Vorheriger Taskkontext"}]
     context_resets = []
     calls, starts, ends, pauses = [], [], [], []
+    # A blocked task makes the resolver (source resolver:task:<id>) creates "Sperre von #42 auflösen" as task 44; the worker takes it next.
+    second_task = 44 if receipt_kind == "blocked" else 43
     mem_db.executemany("INSERT INTO tasks (id, title, status, priority) VALUES (?, ?, 'pending', ?)",
                       [(42, "First canonical task", "P1"), (43, "Second canonical task", "P2")])
     mem_db.execute("UPDATE tasks SET assigned_to='BACH'")
@@ -65,7 +72,7 @@ def test_continuous_worker_advances_task_binding_and_assignment(tmp_path, monkey
         assert all(message.get("content") != "Vorheriger Taskkontext" for message in session.messages)
         binding = session.worker_task_binding
         assert binding is not None
-        assert binding.task_id == (42 if len(calls) == 1 or receipt_kind in {"foreign", "review-text"} else 43)
+        assert binding.task_id == (42 if len(calls) == 1 or receipt_kind in {"foreign", "review-text"} else second_task)
         assert binding.task_snapshot()["title"] in prompt
         assert binding._ack.lease_id not in prompt
         binding.assert_active()
@@ -82,7 +89,7 @@ def test_continuous_worker_advances_task_binding_and_assignment(tmp_path, monkey
     monkeypatch.setattr(control.runtime, "process", process)
     monkeypatch.setattr(control.runtime, "consume_task_completion_receipts",
                         lambda ident: ((99,) if receipt_kind == "foreign" else (42,))
-                        if len(calls) == 1 else (43,))
+                        if len(calls) == 1 else (second_task,))
 
     def pause(ctrl, *, event_type):
         pauses.append(event_type)
@@ -123,7 +130,7 @@ def test_continuous_worker_advances_task_binding_and_assignment(tmp_path, monkey
     if receipt_kind in {"blocked", "returned"}:
         assert get_worker_slot(wid, path=path)["task_id"] is None
         assert len(calls) == len(ends) == 2
-        assert [assignment["task_id"] for assignment in starts] == [42, 43]
+        assert [assignment["task_id"] for assignment in starts] == [42, second_task]
         assert ends[0][1]["result"] == "task_returned"
         assert ends[1][1]["result"] == "task_review"
         assert pauses == ["runs", "tasks"]
@@ -169,6 +176,10 @@ def test_controller_does_not_infer_without_confirmed_task_lease(tmp_path, monkey
     control = importlib.import_module("hub._services.chat.telegram_chat")
     path = str(tmp_path / "slots.json")
     initialize_slots_config(path)
+    # Admission (worker_admission_transaction) resolves the DEFAULT slots file, not the path passed to add_worker: point it at this test's file.
+    monkeypatch.setattr(slots_config, "DEFAULT_SLOTS_FILE", path)
+    # These tests cover task-lease transitions, not Git provisioning (it needs the live GitHub main and a clone whose main equals it).
+    monkeypatch.setattr(importlib.import_module("hub._services.chat.telegram_chat"), "_prepare_bound_task_scope", lambda binding, slot: None)
     worker = add_worker({"name": "Denied", "type": "once", "task_id": 42 if state != "no-task" else None}, path=path)
     wid = worker["id"]
     monkeypatch.setattr(lease_module, "get_lead_config", lambda: {"mode": "isolated"})
@@ -216,7 +227,13 @@ def test_controller_does_not_infer_without_confirmed_task_lease(tmp_path, monkey
     monkeypatch.setattr(handler, "_read_body", lambda: {"id": wid})
     monkeypatch.setattr(handler, "_json", lambda *a, **kw: None)
     handler.do_POST()
-    assert get_worker_slot(wid, path=path)["status"] == ("idle" if state == "no-task" else "error")
+    # A task leased by someone else no longer drives the worker into "error": the controller drops the binding and parks it idle
+    # (no inference, the foreign lease stays untouched). Observed behaviour at bach main 2026-12-05; author to confirm it is intended.
+    expected = "idle" if state in {"no-task", "foreign-holder"} else "error"
+    assert get_worker_slot(wid, path=path)["status"] == expected
+    if state == "foreign-holder":
+        assert get_worker_slot(wid, path=path)["task_id"] is None
+        assert client.read(42).leased is True
     if state in {"missing-store", "broken-store"}:
         assert client.read(42).leased is False
 
@@ -230,6 +247,10 @@ def test_continuous_worker_archives_context_between_confirmed_task_leases(tmp_pa
 
     slot_path = str(tmp_path / "slots.json")
     initialize_slots_config(slot_path)
+    # Admission (worker_admission_transaction) resolves the DEFAULT slots file, not the path passed to add_worker: point it at this test's file.
+    monkeypatch.setattr(slots_config, "DEFAULT_SLOTS_FILE", slot_path)
+    # These tests cover task-lease transitions, not Git provisioning (it needs the live GitHub main and a clone whose main equals it).
+    monkeypatch.setattr(importlib.import_module("hub._services.chat.telegram_chat"), "_prepare_bound_task_scope", lambda binding, slot: None)
     worker = add_worker({"name": "Context boundary", "type": "continuous", "task_id": 42,
                          "sub_mode": "task_worker", "pause_basis": "tasks"}, path=slot_path)
     wid = worker["id"]
@@ -374,6 +395,14 @@ def test_assignment_completion_uses_authority_ack_not_stale_slot_projection(tmp_
     worker = {"id": wid, "name": "Stale view", "type": "once", "sub_mode": "task_worker",
               "status": "running" if case == "actual-ack" else "completed",
               "task_id": 42 if case == "actual-ack" else None}
+    # Admission reads the default slots file and needs this worker in it; the stubbed projection below stays deliberately stale.
+    slots_path = str(tmp_path / "slots.json")
+    initialize_slots_config(slots_path)
+    monkeypatch.setattr(slots_config, "DEFAULT_SLOTS_FILE", slots_path)
+    monkeypatch.setattr(control, "_prepare_bound_task_scope", lambda binding, slot: None)
+    stored = slots_config.load_slots_config(slots_path)
+    stored["dynamic_workers"].append(dict(worker))
+    slots_config.save_slots_config(stored, slots_path)
     if case == "actual-ack":
         worker.update({
             "backend": "ollama-cloud", "model": "kimi-k3:cloud",

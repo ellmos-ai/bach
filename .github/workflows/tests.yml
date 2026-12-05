@@ -197,6 +197,15 @@ jobs:
           BACH_NO_AUTO_MIGRATE: '1'
         run: python -B -m pytest -q -p no:cacheprovider --timeout=120 system/tests/test_task_list_pagination.py
 
+      - name: Worker task-lease transitions (T-20261205-932664930, was never run in CI)
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONDONTWRITEBYTECODE: '1'
+          BACH_NO_AUTO_MIGRATE: '1'
+          PYSTRAY_BACKEND: dummy
+        run: |
+          "$RUNNER_TEMP/worker-policy-tests/bin/python" -B -m pytest -q -p no:cacheprovider --timeout=120 system/tests/test_worker_task_binding.py
+
       - name: Retired InstanceMessaging stays unwired (task 4147)
         env:
           PYTHONIOENCODING: utf-8
