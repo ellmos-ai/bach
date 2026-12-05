@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: MIT
+"""The cloud-route attestor is a privacy gate: every bypass attempt must leave the route unverified."""
+import asyncio
+import json
+
+import pytest
+
+from hub._services.document import report_cloud_attestor as attestor
+from hub._services.document.report_cloud_attestor import attest_cloud_route, cloud_attestor, cloud_model_dependency
+from hub._services.llm.model_backend import (
+    AnthropicBackend, HermesBackend, LMStudioBackend, OllamaBackend, OpenAIBackend, OpenRouterBackend,
+)
+
+KEY = "sk-test-secret-value"
+
+
+def openai(base_url="https://api.openai.com/v1", key=KEY):
+    backend = OpenAIBackend(api_key=key, default_model="gpt-4o")
+    backend.base_url = base_url  # set after construction: the gate must also hold against a mutated instance
+    return backend
+
+
+def anthropic(base_url=None, key=KEY):
+    backend = AnthropicBackend(api_key=key, default_model="claude-sonnet-4-6")
+    if base_url is not None:
+        backend.base_url = base_url
+    return backend
+
+
+def verified(result):
+    return result.get("verified") is True and result.get("cloud_route") is True and result.get("fallback_disabled") is True
+
+
+def test_exact_provider_endpoints_are_attested_and_never_expose_the_key():
+    for backend, model in ((openai(), "gpt-4o"), (anthropic(), "claude-sonnet-4-6")):
+        result = attest_cloud_route(backend, model)
+        assert verified(result), result
+        assert result["route_id"].startswith("cloud_") and len(result["route_id"]) == len("cloud_") + 32
+        assert KEY not in json.dumps(result)
+        assert attest_cloud_route(backend, model)["route_id"] == result["route_id"], "route id is stable"
+
+
+@pytest.mark.parametrize("model", [
+    "", None, 5, " gpt-4o", "gpt-4o ", "gpt-4o\n", "gpt 4o", "gpt-4o\t", "AUTO", "Auto", "default", "Default", "LOCAL-MODEL",
+    "router", "openrouter/free", "OpenRouter/Free", "vendor/model:free", "vendor/x/free", "-gpt", "gpt\x00o", "a" * 200,
+])
+def test_aliases_and_inexact_model_ids_are_rejected(model):
+    assert not verified(attest_cloud_route(openai(), model))
+
+
+@pytest.mark.parametrize("url", [
+    "http://api.openai.com/v1",                      # no TLS
+    "https://user@api.openai.com/v1",                # user info
+    "https://user:pw@api.openai.com/v1",
+    "https://api.openai.com@evil.example/v1",        # host hidden behind user info
+    "https://evil.example/v1",
+    "https://api.openai.com.evil.example/v1",
+    "https://evil-api.openai.com/v1",
+    "https://api.openai.com./v1",                    # trailing dot
+    "https://api.openai.com:8443/v1",                # other port
+    "https://api.openai.com:80/v1",
+    "https://104.18.6.192/v1",                       # IP instead of host
+    "https://127.0.0.1/v1", "https://127.1.2.3/v1", "https://[::1]/v1", "https://[::ffff:127.0.0.1]/v1", "https://0.0.0.0/v1",
+    "https://localhost/v1", "https://LOCALHOST/v1", "https://foo.localhost/v1", "https://localhost.localdomain/v1",
+    "https://api.openai.com/v2", "https://api.openai.com/v1/../v2", "https://api.openai.com/other",
+    "https://api.openai.com/v1?x=1", "https://api.openai.com/v1#frag", "https://api.openai.com/v1?", "https://api.openai.com/v1#",
+    "https://api.openai.com?", "https://api.openai.com#",
+    "https://api.openai.com\\@evil.example/v1", " https://api.openai.com/v1", "https://api.openai.com/v1 ", "", None, 7,
+])
+def test_endpoint_bypass_attempts_are_rejected(url):
+    assert not verified(attest_cloud_route(openai(url), "gpt-4o")), url
+
+
+def test_host_case_and_default_port_normalise_to_the_same_route():
+    base = attest_cloud_route(openai(), "gpt-4o")["route_id"]
+    for url in ("https://API.OPENAI.COM/v1", "https://api.openai.com:443/v1", "https://api.openai.com/v1/", "https://api.openai.com"):
+        assert attest_cloud_route(openai(url), "gpt-4o")["route_id"] == base, url
+
+
+def test_a_changed_endpoint_or_model_or_backend_changes_the_route_id(monkeypatch):
+    first = attest_cloud_route(openai(), "gpt-4o")["route_id"]
+    assert attest_cloud_route(openai(), "gpt-4o-mini")["route_id"] != first
+    assert attest_cloud_route(anthropic(), "gpt-4o")["route_id"] != first
+    monkeypatch.setitem(attestor._CLOUD_BACKENDS, "openai", ("api.example-provider.test", "/v1"))
+    moved = attest_cloud_route(openai("https://api.example-provider.test/v1"), "gpt-4o")
+    assert verified(moved) and moved["route_id"] != first
+
+
+def test_only_the_exact_provider_classes_count_not_subclasses_or_local_backends():
+    for backend in (
+        LMStudioBackend(base_url="https://api.openai.com/v1", api_key=KEY, default_model="gpt-4o"),
+        HermesBackend(base_url="https://api.openai.com/v1", api_key=KEY, default_model="gpt-4o"),
+        OpenRouterBackend(base_url="https://api.openai.com/v1", api_key=KEY, default_model="gpt-4o"),
+        OllamaBackend(base_url="http://localhost:11434", default_model="gpt-4o"),
+        object(), None,
+    ):
+        assert not verified(attest_cloud_route(backend, "gpt-4o")), type(backend).__name__
+
+
+def test_a_subclass_of_the_provider_classes_is_not_the_exact_class():
+    class Sub(OpenAIBackend):
+        pass
+
+    class SubAnthropic(AnthropicBackend):
+        pass
+
+    sub = Sub(api_key=KEY, default_model="gpt-4o")
+    assert sub.base_url == "https://api.openai.com/v1"  # a valid endpoint and key: only the class differs
+    assert attest_cloud_route(sub, "gpt-4o")["reason_code"] == "backend_not_supported"
+    sub_anthropic = SubAnthropic(api_key=KEY, default_model="claude-sonnet-4-6")
+    assert attest_cloud_route(sub_anthropic, "claude-sonnet-4-6")["reason_code"] == "backend_not_supported"
+
+
+def test_instance_chat_override_and_missing_credentials_are_rejected():
+    backend = openai()
+    backend.chat = lambda *a, **k: None  # would let a caller redirect or fan out the request
+    assert attest_cloud_route(backend, "gpt-4o")["reason_code"] == "backend_chat_overridden"
+    for key in ("", "   "):
+        assert attest_cloud_route(openai(key=key), "gpt-4o")["reason_code"] == "credential_missing"
+    assert attest_cloud_route(anthropic(key=""), "claude-sonnet-4-6")["reason_code"] in {"credential_missing"}
+
+
+def test_the_port_marks_a_route_as_cloud_only_with_a_passing_attestation(monkeypatch):
+    from hub._services.document import anonymizer_service
+    from hub._services.document.report_provider_adapter import BachModelRoutePort
+
+    monkeypatch.setattr(anonymizer_service, "ner_ready", lambda: (True, ""))
+    good = BachModelRoutePort(openai(), "gpt-4o", "cloud", cloud_attestor=cloud_attestor)
+    status = asyncio.run(good.route_status())
+    assert status["available"] is True and status["cloud_route"] is True and status["fallback_disabled"] is True
+    bad = BachModelRoutePort(openai("https://evil.example/v1"), "gpt-4o", "cloud", cloud_attestor=cloud_attestor)
+    status = asyncio.run(bad.route_status())
+    assert status["available"] is False and status["cloud_route"] is False
+    # the anonymisation gate of the port still comes first
+    monkeypatch.setattr(anonymizer_service, "ner_ready", lambda: (False, "x"))
+    assert asyncio.run(good.route_status())["reason_code"] == "ner_unavailable"
+
+
+def test_cloud_model_dependency_has_no_default_and_fails_closed(monkeypatch):
+    keys = {}
+    monkeypatch.setattr(attestor, "_load_key", lambda backend_id: keys.get(backend_id, ""))
+    assert cloud_model_dependency("openai", "gpt-4o") is None, "no credential, no route"
+    assert cloud_model_dependency("openrouter", "vendor/model") is None
+    assert cloud_model_dependency("ollama", "glm-5.3:cloud") is None
+    assert cloud_model_dependency("lmstudio", "gpt-4o", api_key=KEY) is None
+    assert cloud_model_dependency("openai", " gpt-4o", api_key=KEY) is None
+    assert cloud_model_dependency("openai", "AUTO", api_key=KEY) is None
+    assert cloud_model_dependency(None, "gpt-4o", api_key=KEY) is None
+    for unhashable in (["openai"], {"a": 1}, {"openai"}, 5, b"openai"):
+        assert cloud_model_dependency(unhashable, "gpt-4o", api_key=KEY) is None, unhashable
+    keys["openai"] = KEY
+    dependency = cloud_model_dependency("openai", "gpt-4o")
+    assert set(dependency) == {"backend", "model", "cloud_attestor"} and dependency["model"] == "gpt-4o"
+    assert verified(asyncio.run(dependency["cloud_attestor"](dependency["backend"], dependency["model"])))
+    keys["claude-api"] = KEY
+    assert set(cloud_model_dependency("claude-api", "claude-sonnet-4-6")) == {"backend", "model", "cloud_attestor"}
+    keys["claude-api"] = "   "
+    assert cloud_model_dependency("claude-api", "claude-sonnet-4-6") is None
+
+
+def test_the_key_comes_from_the_existing_bach_lookup_env_then_credentials_file(monkeypatch, tmp_path):
+    """No new storage location: environment variable, else ~/.credentials/<name>_api_key (BACH's own loader)."""
+    from hub._services.chat import telegram_chat
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert cloud_model_dependency("openai", "gpt-4o") is None
+    (tmp_path / ".credentials").mkdir()
+    (tmp_path / ".credentials" / "openai_api_key").write_text(KEY + "\n", encoding="utf-8")
+    dependency = cloud_model_dependency("openai", "gpt-4o")
+    assert dependency is not None and dependency["backend"].api_key == KEY
+    assert telegram_chat._load_api_key("openai") == KEY
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
+    assert cloud_model_dependency("openai", "gpt-4o")["backend"].api_key == "sk-from-env", "environment wins, as in BACH"
