@@ -1,135 +1,72 @@
-# Ocean-Stack-Abdeckung: 12 Bindings vs. 11/10 in der Doku
+# Ocean-Stack-Abdeckung: Stand von `main` (Task #4524 / Ocean-Issue #2064)
 
-**Stand:** Branch `task-4524` · **Status:** Analysebericht (Doku, keine Codeänderung)
-**Gegenstand:** Widersprüche zwischen der kanonischen Modulliste im Code, den
-Doku-Aussagen zu „11 kanonischen Modulen" und der Changelog-Aussage „10 Module",
-sowie die daraus folgenden Harmonisierungsstellen.
+**Gemessen:** 2026-12-05 an `origin/main` (`887b1e70f11`) durch Quelltextlesung und Suche in
+`system/tests/`. Es wurden keine Produktivdaten berührt. Die Tests wurden für diesen Bericht nicht neu
+ausgeführt; belegt ist, was die Testdateien **aufrufen und behaupten**, nicht, dass der Lauf grün ist.
 
----
+Der Bericht ersetzt die erste Fassung (Task-Branch `task-4524`). Deren Befunde zu Modulzahl,
+`stack_role`-Schreibweise und Deprecated-Marker sind inzwischen in `main` behoben (siehe Abschnitt 1);
+ihre Aussage „deckt 10–11 der 12 Seams ab“ war nicht belegbar und wird durch Abschnitt 3 ersetzt.
 
-## (a) Befundlage und Issue-Quelle
+## 1. Was die Doku heute sagt (und ob es stimmt)
 
-Der Ocean-Stack-Bridge-Code führt 12 kanonische Module. Die Begleitdokumentation
-nennt an drei Stellen abweichende Zahlen (11, 11, 10) und verwendet zusätzlich
-zwei nicht deckungsgleiche Schreibweisen für `stack_role`. Der Befund stammt aus
-der Sichtung von `OCEAN-TRANSFER-PLAN.md`, `ROADMAP.md`, `CHANGELOG.md` und
-`system/hub/_services/ocean_stack_bridge.py`.
+| Aussage | Fundort in `main` | Code-Befund | Ergebnis |
+| --- | --- | --- | --- |
+| zwölf kanonische Module | `OCEAN-TRANSFER-PLAN.md` (Abschnitt „Konfigurierte Modulbindungen (2026-12-05)“), `ROADMAP.md` (Tabelle, „12 / 12 gebunden“) | `CANONICAL_MODULES` in `system/hub/_services/ocean_stack_bridge.py` hat 12 Einträge, `ocean_stack_status()` bindet 12 Loader | stimmt |
+| `stack_role: "branded-partial-os-stack-of-ocean"` (Bindestriche) | `ROADMAP.md` | `ocean_stack_status()` liefert genau diese Schreibweise; `test_ocean_stack_status_all_modules_bound` prüft sie | stimmt |
+| Marker `__ocean_deprecated__` / `__ocean_replacement__`, Warnung nur mit `BACH_WARN_DEPRECATED=1` | `OCEAN-TRANSFER-PLAN.md`, `DEPRICATED.md` | `deprecated_legacy_bach` setzt `__ocean_deprecated__`; Warnung nur bei `BACH_WARN_DEPRECATED == "1"` | stimmt |
 
-Kanonische Quelle (Code):
+Bewusst **nicht** angefasst: datierte Momentaufnahmen. `OCEAN-TRANSFER-PLAN.md` (Abschnitt „SOLL/IST-Abgleich … Stand
+2026-11-02“, Meilenstein `v3.15.0-ocean-stack-m1`) und `DEPRICATED.md` (Tabelle „Gemessener Stand 2026-11-02“) nennen
+dort „11 / 11“. Das war am jeweiligen Datum richtig (`agents-heart` kam danach hinzu) und ist als Verlauf kenntlich.
+Wer die aktuelle Zahl braucht, liest sie aus `CANONICAL_MODULES`, nicht aus diesen Tabellen.
 
-- `system/hub/_services/ocean_stack_bridge.py:29-42` — `CANONICAL_MODULES` mit
-  12 Einträgen: `ocean-resources`, `task-master`, `ellmos-worker`,
-  `review-policy`, `escalation-ladder`, `persona-routing`, `learning-loop`,
-  `agent-library`, `capability-views`, `governance-bridge`, `doc-keeper`,
-  `agents-heart`.
-- `ocean_stack_bridge.py:606` — Docstring: „all 12 canonical Ocean modules".
-- `ocean_stack_bridge.py:608-621` — Binding-Dict mit 12 Modulen; `:620`
-  `"agents-heart": ("agents_heart", load_agents_heart_module)`.
+## 2. Umfang von `system/tests/test_ocean_stack_consumption.py`
 
-## (b) Zählungen: 12 (Code) vs. 11 (Plan/Roadmap) vs. 10 (Changelog)
+Die Datei enthält **9 Testfunktionen**: `test_ocean_stack_status_all_modules_bound`,
+`test_legacy_classes_marked_deprecated`, `test_bach_consumes_ocean_ram_distributor_and_watchdog`,
+`test_bach_consumes_taskplan_lease_kernel`, `test_bach_consumes_configurable_review_worktree_and_escalation`,
+`test_bach_multimodal_and_embodied_gui_endpoints`, `test_bach_consumes_agents_heart_assignment`,
+`test_modularized_services_and_hot_wiring`, `test_llm_note_is_bound_without_shadowing_gui_package`.
 
-| Quelle | Zahl | Module |
+`test_ocean_stack_status_all_modules_bound` belegt für **alle 12** Module nur, dass der Loader das Modul bindet
+(`info["bound"] is True`) und dass die Modulmenge gleich `CANONICAL_MODULES` ist. Es ruft keine Fachfunktion auf.
+
+## 3. Funktionale Abdeckung je kanonischem Modul
+
+„Funktional“ heißt: eine Testfunktion ruft eine Fachfunktion des Moduls bzw. ihre BACH-Brücke auf und prüft das Ergebnis.
+
+| Modul | Aufruf in `test_ocean_stack_consumption.py` | funktional |
 | --- | --- | --- |
-| Code (`CANONICAL_MODULES`) | **12** | inkl. `doc-keeper`, `agents-heart` |
-| `OCEAN-TRANSFER-PLAN.md:9`, `:17`, `:21` | 11 | Liste `:22-32` endet bei `doc-keeper`; `agents-heart` fehlt |
-| `ROADMAP.md:21` | 11 | Liste `:22-32` (Punkte 1–11, `doc-keeper` als 11.) |
-| `CHANGELOG.md:12` | 10 | ohne `doc-keeper` **und** ohne `agents-heart` |
-| `CHANGELOG.md:14` | 10 | „8/8 Tests prüfen alle 10 produktiven Ocean-Seams" |
+| `ocean-resources` | `evaluate_ocean_ram_admission(...)` (RAM-Zulassung, Watchdog) | ja |
+| `task-master` | `execute_taskplan_lease` `take` → `renew` → `submit` | ja |
+| `review-policy` | `evaluate_configurable_result_review(...)` | ja |
+| `ellmos-worker` | `check_agent_worktree_policy(...)` | ja |
+| `escalation-ladder` | `check_agent_escalation("worker", "store_submission", ...)` | ja |
+| `persona-routing` | `validate_agent_persona_manifest(...)` | ja |
+| `learning-loop` | `validate_skill_learning_candidate(...)` | ja |
+| `agent-library` | `project_agent_library(...)` | ja |
+| `capability-views` | `ocean_software_inventory(...)` | ja |
+| `governance-bridge` | `ocean_governance_audit`, `ocean_task_assignees`, `ocean_task_result` | ja |
+| `agents-heart` | `test_bach_consumes_agents_heart_assignment` (`evaluate_agents_heart_assignment`) | ja |
+| `doc-keeper` | nur die aggregierte Bindung aus Abschnitt 2; `audit_repository_with_doc_keeper()` und `load_doc_keeper_module` kommen in keiner Testdatei unter `system/tests/` vor | **nein** |
 
-Bewertung: Die 11 in Plan/Roadmap ist ein **Vorsprung von einer Generation** —
-`agents-heart` wurde nachgezogen, ohne die Liste zu verlängern. Die 10 im
-Changelog ist ein **Rücksprung um zwei Generationen**: hier fehlen beide
-zuletzt ergänzten Module. Die Code-Zahl 12 ist maßgeblich, weil sie zur
-ausgeführten Ladelogik (`:608-621`) und zum Consumer-Test gehört.
+Ergebnis: **11 von 12** Modulen haben einen funktionalen Aufruf im Consumer-Test, `doc-keeper` ist die einzige Lücke.
+Die Namenssuche über `system/tests/` (Stand `887b1e70f11`) findet weder `doc_keeper` noch `audit_repository_with_doc_keeper`.
 
-## (c) Deprecated-Marker-Lücke: `__ocean_deprecated__` vs. `__bach_deprecated__`
+Delegation belegt (Quelltext): `evaluate_configurable_result_review` ruft `evaluate_ocean_configurable_review` (`task_result_service.py`), `check_agent_escalation` / `validate_agent_persona_manifest` / `check_agent_worktree_policy` (`system/core/agent_runtime.py`) importieren `check_authority_escalation`, `validate_module_persona_routing` und `check_worker_worktree_access` aus der Brücke; `validate_skill_learning_candidate`, `project_agent_library`, `ocean_software_inventory` und `ocean_governance_audit` laden `learning_loop`, `agent_library`, `capability_views` bzw. `governance_bridge` über ihre `load_*_module()`-Funktionen.
 
-`system/hub/_services/ocean_stack_bridge.py:45-50` definiert den Dekorator
-`@deprecated_legacy_bach`. Er setzt **`__ocean_deprecated__ = True`** sowie
-`__ocean_replacement__`; eine Warnung erscheint nur bei `BACH_WARN_DEPRECATED=1`.
+Hinweis zur Methode: Dieselben Modulnamen tauchen in anderen Testdateien auf (z. B. `test_persona_routing_2446.py`,
+`test_agent_library*.py`, `test_agents_heart.py`, `test_ocean_resources_ram_distributor_2441.py`). Sie wurden hier nicht
+mitgezählt, weil die Frage lautet, was der **Consumer-Test der Brücke** belegt.
 
-`CHANGELOG.md:13` und `OCEAN-TRANSFER-PLAN.md:33-35` dokumentieren dagegen
-`__bach_deprecated__ = True`. Dieses Attribut existiert im Code nicht. Folgen:
+## 4. Offener Punkt
 
-1. Wer die Doku liest und auf `__bach_deprecated__` prüft, erhält **kein
-   Signal** — die Deprecation läuft still ins Leere.
-2. Reverse-Abhängigkeiten (Altmodule, die noch gegen BACH zeigen) sind damit
-   nicht automatisiert auffindbar; die Rückmodularisierung verliert ihre
-   Messgröße.
-3. `DEPRICATED.md` (Zeilenausschnitt 15–21) enthält **keinen** Eintrag zu
-   `__ocean_deprecated__`; die Altlastenliste führt damit den aktuellen Marker
-   nicht.
+Ein funktionaler Test für `audit_repository_with_doc_keeper()` (`ocean_stack_bridge.py`) fehlt. Erst damit trägt die
+Aussage „12 / 12 Module funktional geprüft“; bis dahin ist „12 / 12 gebunden, 11 / 12 funktional im Consumer-Test“ die
+belegbare Formulierung.
 
-**Korrektur:** Doku auf `__ocean_deprecated__` / `__ocean_replacement__`
-umschreiben; `DEPRICATED.md` um eine Zeile zum Marker und zum
-`BACH_WARN_DEPRECATED`-Schalter ergänzen.
+## 5. Kein Browser- und Betriebsnachweis
 
-## (d) `stack_role`-Schreibweise: Bindestriche (Code) vs. Unterstriche (Doku)
-
-- `ocean_stack_bridge.py:640-642` — Schema `bach.ocean-stack-bindings.v1`,
-  `stack_role: "branded-partial-os-stack-of-ocean"`, `legacy_mode:
-  "deprecated-fallback-only"` — **Bindestriche**.
-- `OCEAN-TRANSFER-PLAN.md:20` — `stack_role: "branded_partial_os_stack_of_ocean"`
-  — **Unterstriche**.
-- `ROADMAP.md:20` — `stack_role: "branded_partial_os_stack_of_ocean"` —
-  **Unterstriche**.
-
-Bewertung: Es handelt sich um einen Identitäts-String, nicht um eine lesbare
-Bezeichnung. Wer ihn aus der Doku übernimmt, erzeugt Bindings, die am
-Schema-Vergleich scheitern (String-Ungleichheit). Die Code-Schreibweise
-(Bindestriche) ist verbindlich, weil sie im Export-Dict tatsächlich emittiert
-wird. **Korrektur:** beide Doku-Stellen auf Bindestriche umstellen; zusätzlich
-festhalten, dass `stack_role` maschinenlesbar und damit schreibweisekritisch ist.
-
-## (e) Consumer-Abdeckung: 11 von 12 Seams
-
-Der Consumer-Test `system/tests/test_ocean_stack_consumption.py` umfasst 8
-Testfälle und deckt 10–11 der 12 Seams ab. Explizit abgedeckt ist
-`agents-heart` (`:272` `test_bach_consumes_agents_heart_assignment`, `:275`
-`load_agents_heart_module`).
-
-**Restlücke: `doc-keeper`.** Damit erklärt sich auch `CHANGELOG.md:14`
-(„8/8 Tests … alle 10 produktiven Ocean-Seams"): Die Aussage ist doppelt
-veraltet — sie zählt gegen eine 10er-Liste und behauptet Vollständigkeit, die
-der Test nicht liefert. Die Formulierung „alle" ist irreführend und sollte
-durch die tatsächlich geprüfte Seam-Zahl ersetzt oder um die offene Lücke
-ergänzt werden.
-
-## (f) Rückmodularisierungsregel und Doku-Harmonisierungsliste
-
-**Regel (`OCEAN-TRANSFER-PLAN.md:37-52`, Nutzerstart 13.10.2026):** Neue
-Fachlogik gehört bevorzugt in das zuständige Ocean-Modul; BACH behält nur einen
-schmalen Adapter. Verfahren in drei Stufen: **anbinden → markieren →
-entfernen**. Werkzeug dafür: 54 OCEAN-TRANSFER-Tasks (#1854–#1916) mit 64
-Folgeaufgaben. Für den vorliegenden Bericht relevant: Stufe „markieren"
-funktioniert nur, wenn der Marker (c) und die Seam-Zählung (b, e) korrekt
-dokumentiert sind.
-
-**Harmonisierungsliste (Datei:Zeile → Soll):**
-
-| Datei:Zeile | Ist | Soll |
-| --- | --- | --- |
-| `CHANGELOG.md:12` | 10 Module, `open-ocean` als Worker-Policy-Quelle | 12 Module, `ellmos-worker` als Worker-Policy-Quelle |
-| `CHANGELOG.md:13` | `__bach_deprecated__ = True` | `__ocean_deprecated__ = True` |
-| `CHANGELOG.md:14` | „8/8 Tests prüfen alle 10 … Seams" | geprüfte Seam-Zahl nennen; `doc-keeper` als offen markieren |
-| `OCEAN-TRANSFER-PLAN.md:9` | „11 kanonische Module" | 12 |
-| `OCEAN-TRANSFER-PLAN.md:17` | „11/11" | 12/12 bzw. 11/12 mit Lücke |
-| `OCEAN-TRANSFER-PLAN.md:20` | `stack_role` mit Unterstrichen | Bindestriche |
-| `OCEAN-TRANSFER-PLAN.md:21` | „11 produktiv angebundene Modul-Seams" | 12 |
-| `OCEAN-TRANSFER-PLAN.md:22-32` | Liste endet bei `doc-keeper` | `agents-heart` ergänzen |
-| `OCEAN-TRANSFER-PLAN.md:33-35` | `__bach_deprecated__ = True` | `__ocean_deprecated__ = True` |
-| `ROADMAP.md:20` | `stack_role` mit Unterstrichen | Bindestriche |
-| `ROADMAP.md:21` | „11 aktiv gebundene Ocean-Seams" | 12 |
-| `ROADMAP.md:22-32` | Punkte 1–11 | Punkt 12 `agents-heart` ergänzen |
-| `DEPRICATED.md:15-21` (Umfeld) | kein Eintrag zu `__ocean_deprecated__` | Marker + `BACH_WARN_DEPRECATED` dokumentieren |
-
-**Reihenfolge der Abarbeitung:** (1) Code-nahe Doku (`OCEAN-TRANSFER-PLAN.md`,
-`ROADMAP.md`) auf 12 und Bindestriche bringen, (2) `CHANGELOG.md` als
-Zeitdokument mit Hinweis auf den späteren Stand korrigieren statt rückzudatieren,
-(3) `DEPRICATED.md` um den Marker ergänzen, (4) `doc-keeper`-Consumer-Test
-nachziehen, damit „12/12" belastbar wird.
-
----
-
-*Quellenbasis: Code- und Doku-Sichtung im Arbeitsbaum `task-4524`. Es wurden
-keine Testläufe und keine Codeänderungen vorgenommen.*
+Der Bericht trifft nur Aussagen über Quelltext und Testdateien. Er ersetzt weder einen Testlauf noch eine Worker-,
+Browser- oder Tray-Abnahme (siehe `scope_boundary` des Deploy-Preflights).
