@@ -130,6 +130,24 @@ def test_closed_structured_request(change):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("metadata, announced", [
+    ({}, True), ({"version": "0.40.17"}, False), ({"digest": "b" * 64}, False)])
+async def test_structured_contract_is_announced_only_when_the_server_confirms_it(
+        tmp_path, monkeypatch, metadata, announced):
+    """A13 05.12.2026: the route announced the contract, the dispatch then refused Ollama 0.40.17."""
+    f = fixture(tmp_path, monkeypatch, metadata=metadata)
+    status = await f.local.route_status()
+    pin = await f.local.pin_route("run-announce", expected_mode="local", request_mode="local",
+                                 allow_fallback=False, local_only=True)
+    for receipt in (status, pin):
+        assert ("structured_contract" in receipt) is announced
+        assert ("target" in receipt) is announced
+    # The plain local route stays usable either way.
+    assert status["available"] is True and pin["verified"] is True
+    assert "/api/version" in f.calls and not f.owned
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("metadata", [{"version": "0.33.2"}, {"digest": "b" * 64}])
 async def test_changed_version_or_digest_never_dispatches(tmp_path, monkeypatch, metadata):
     f = fixture(tmp_path, monkeypatch, metadata=metadata)
@@ -233,6 +251,7 @@ async def test_route_pin_and_context_policy_fail_before_network(tmp_path, monkey
     f = fixture(tmp_path, monkeypatch)
     pin = await f.local.pin_route("run-policy", expected_mode="local", request_mode="local",
                                  allow_fallback=False, local_only=True)
+    f.calls.clear()  # pin_route itself confirms the server; the dispatch checks below must not reach it
     arguments = dict(run_id="run-policy", request_mode="local", route_id=pin["route_id"],
                      route_ref="wrong-ref", expected_model_digest=DIGEST, required_server_version="0.33.3")
     with pytest.raises(ReportHostPortError):
@@ -248,6 +267,9 @@ async def test_route_pin_and_context_policy_fail_before_network(tmp_path, monkey
 async def test_policy_change_during_metadata_rejects_dispatch(tmp_path, monkeypatch):
     from hub._services.chat import local_resource_reserve as reserve
     f = fixture(tmp_path, monkeypatch)
+    pin = await f.local.pin_route("run-structured", expected_mode="local", request_mode="local",
+                                 allow_fallback=False, local_only=True)
+    assert pin["structured_contract"]  # the policy flips only during the dispatch metadata read
     original = f.backend.structured_metadata
     async def changed(model):
         result = await original(model)
@@ -255,7 +277,9 @@ async def test_policy_change_during_metadata_rejects_dispatch(tmp_path, monkeypa
         return result
     monkeypatch.setattr(f.backend, "structured_metadata", changed)
     with pytest.raises(ReportHostPortError):
-        await invoke(f)
+        await f.local.generate_structured(request(f.backend.default_model, ctx=f.backend.num_ctx),
+            run_id="run-structured", request_mode="local", route_id=pin["route_id"],
+            route_ref=pin["route_ref"], expected_model_digest=DIGEST, required_server_version="0.33.3")
     assert not f.owned and not HostInferenceGate().status()["active"]
 
 
