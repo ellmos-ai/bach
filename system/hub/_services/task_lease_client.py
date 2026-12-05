@@ -679,10 +679,24 @@ class TaskLeaseClient:
         """Private local capture, never a remote worker self-attestation route."""
         if self.mode != "local" or getattr(binding, "_client", None) is not self:
             return False
-        from .worker_scope_evidence import capture_scope_evidence
+        from .worker_scope_evidence import capture_result_only_scope, capture_scope_evidence
         conn = self._get_local_connection()
         try:
+            if capture_result_only_scope(conn, binding):
+                return True
             return capture_scope_evidence(conn, binding)
+        finally:
+            if self._conn is None:
+                conn.close()
+
+    def _record_result_only_preflight(self, binding, slot, allowed_repositories):
+        """Controller-only witness for the already validated result-only lane."""
+        if self.mode != "local" or getattr(binding, "_client", None) is not self:
+            return False
+        from .worker_scope_evidence import record_result_only_preflight
+        conn = self._get_local_connection()
+        try:
+            return record_result_only_preflight(conn, binding, slot, allowed_repositories)
         finally:
             if self._conn is None:
                 conn.close()

@@ -202,12 +202,20 @@ def load_registry(path: Path | None = None) -> dict:
 
 def is_verified_result_only_task(snapshot, slot, allowed_repositories):
     """Recognise an explicitly routed result-only task with no repository binding."""
+    from ..worker_completion_contract import parse_contract
     slot_id = slot.get("id")
+    raw_contract = snapshot.get("completion_contract_json")
+    if raw_contract is None:
+        result_only_contract = True
+    else:
+        parsed = parse_contract(raw_contract)
+        result_only_contract = (parsed is not None and all(
+            item["kind"] != "git_blob_sha256" for item in parsed["criteria"]))
     if (not isinstance(slot_id, str) or not slot_id or snapshot.get("assigned_slot") != slot_id
             or slot.get("allowed_tools") != ["task_manage"]
             or allowed_repositories or not registry_path().exists()
             or snapshot.get("github_pr_review_required") not in (None, False, 0)
-            or snapshot.get("completion_contract_json") is not None):
+            or not result_only_contract):
         return False
     return str(canonical_task_id(snapshot.get("id"))) not in load_registry()["tasks"]
 

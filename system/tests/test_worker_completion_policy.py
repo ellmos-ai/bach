@@ -32,6 +32,7 @@ from hub._services.worker_completion_policy import (
     evaluate_current_result,
     reconcile_current_result,
 )
+from hub._services.worker_completion_contract import evaluate_contract, parse_contract
 from hub._services.worker_review_identity import KEY as IDENTITY_KEY
 from hub._services.chat import worker_write_guard
 from system.tests.test_task_lease_client import _init_db, _insert_task, mem_db
@@ -105,6 +106,38 @@ def _self_check(*, complete=True, work="Konkrete Aufgabe vollständig bearbeitet
     return json.dumps({"schema": "bach.worker-self-check.v1", "complete": complete,
         "completed_work": work, "checks": checks if checks is not None else ["Ergebnis geprüft."],
         "remaining_required_work": remaining if remaining is not None else []}, ensure_ascii=False)
+
+
+def _text_contract(kind, text):
+    return json.dumps({"schema": "bach.worker-task-contract.v1",
+        "criteria": [{"kind": kind, "text": text}]}, ensure_ascii=False,
+        sort_keys=True, separators=(",", ":"))
+
+
+@pytest.mark.parametrize("kind", ["result_contains_text", "result_exact_text"])
+def test_text_contract_uses_literal_case_sensitive_unicode(kind):
+    from hub._services.worker_completion_contract import SCHEMA
+
+    raw = _text_contract(kind, "Größe äöü")
+    assert parse_contract(raw) == {"schema": SCHEMA,
+        "criteria": [{"kind": kind, "text": "Größe äöü"}]}
+    passing_result = "Vollständiges Ergebnis: Größe äöü" if kind == "result_contains_text" else "Größe äöü"
+    failing_result = "Größe äÖü" if kind == "result_contains_text" else "Größe äöü "
+    assert evaluate_contract(raw, result=passing_result, snapshot=None)["met"] is True
+    failed = evaluate_contract(raw, result=failing_result, snapshot=None)
+    assert failed["availability"] == "available"
+    assert failed["reason"] == "criterion_failed" and failed["criterion_index"] == 0
+    assert parse_contract(_text_contract(kind, "  \t")) is None
+    assert parse_contract(_text_contract(kind, "x" * 3001)) is None
+
+
+def test_text_contract_rejects_malformed_surrogates_and_requires_scope_for_git():
+    assert parse_contract('{"schema":"bach.worker-task-contract.v1","criteria":['
+        '{"kind":"result_exact_text","text":"\\ud800"}]}') is None
+    git_raw = _contract(12, include_readme_blob=True)
+    assert evaluate_contract(git_raw, result=RESULT_TEXT, snapshot=None)["reason"] == "contract_scope_unavailable"
+    assert parse_contract('{"schema":"bach.worker-task-contract.v1","criteria":['
+        '{"kind":[],"text":"x"}]}') is None
 
 
 @pytest.fixture
@@ -280,6 +313,56 @@ def _record_independent_review(world, *, status="approved", task_contract_met=No
     assert evidence["independent"] is True
     assert evidence["result_revision"] == world["target"]["result_revision"]
     return evidence
+
+
+def test_approved_review_cannot_waive_failed_text_criterion_and_requests_correction(
+        completion_world, monkeypatch):
+    from hub import worker_git
+    from hub._services.task_result_service import active_correction_request
+
+    world = completion_world(mode="balanced", contract_min_chars=None,
+        contract_json_override=_text_contract("result_contains_text", "erforderlicher Beleg"))
+    conn, task_id = world["conn"], world["task_id"]
+    monkeypatch.setattr(worker_git, "get_live_repo_root", lambda: world["tree"]["repo"])
+    monkeypatch.setattr(worker_git, "get_worktrees_dir", lambda: world["tree"]["worktrees"])
+    initial = evaluate_current_result(conn, task_id, **_paths(world))
+    assert initial["contract"]["reason"] == "criterion_failed"
+    assert initial["decision"]["state"] == "result_incomplete"
+
+    _record_independent_review(world, status="approved", task_contract_met=True,
+                               read_current_evidence=False)
+    assert read_result(conn, task_id)["status"] == "pending"
+    request = active_correction_request(conn, task_id)
+    assert request is not None and request["source_result_id"] == initial["result_id"]
+    assert "Textkriterium nicht" in request["correction_note"]
+    assert "Reviewbeleg mit konkreten Beobachtungen" not in request["correction_note"]
+    review_row = conn.execute("SELECT receipt,receipt_sha256 FROM worker_result_model_reviews "
+        "WHERE target_task_id=? AND target_result_id=?", (task_id, initial["result_id"])).fetchone()
+    assert review_row is not None
+    receipt = json.loads(review_row[0])
+    assert review._digest(receipt) == review_row[1]
+    assert receipt["status"] == "approved"
+    assert receipt["reviewer_asserted_task_contract_met"] is True
+    assert receipt["target_revision"] == initial["result_revision"]
+    decision_row = conn.execute("SELECT new_value FROM task_history WHERE task_id=? "
+        "AND action='worker_completion_decision'", (task_id,)).fetchone()
+    assert decision_row is not None
+    decision = json.loads(decision_row[0])["decision"]
+    assert decision["state"] == "correction_required"
+    assert decision["reason"] == "predeclared_text_criterion_failed"
+    assert decision["completion_allowed"] is False
+    assert conn.execute("SELECT COUNT(*) FROM worker_task_results WHERE task_id=? "
+        "AND accepted_by IS NOT NULL", (task_id,)).fetchone()[0] == 0
+
+
+def test_failed_text_criterion_without_current_review_remains_result_incomplete(completion_world):
+    world = completion_world(mode="balanced", contract_min_chars=None,
+        contract_json_override=_text_contract("result_exact_text", "exactly this"))
+    observed = evaluate_current_result(world["conn"], world["task_id"], **_paths(world))
+    assert observed["decision"]["state"] == "result_incomplete"
+    reconciled = reconcile_current_result(world["conn"], world["task_id"], **_paths(world))
+    assert reconciled["status"] == "review"
+    assert _correction_count(world["conn"], world["task_id"]) == 0
 
 
 def test_simple_policy_evaluation_is_read_only_and_completion_is_idempotent(completion_world):

@@ -366,6 +366,24 @@ def has_blocking_hook_guards(
     return False
 
 
+def _account_git_hooks_dir() -> Path | None:
+    """Use the OS account home for native POSIX scans, not the worker's data home."""
+    if os.name != "posix":
+        return None
+    try:
+        import pwd
+
+        home = _NATIVE_PATH(pwd.getpwuid(os.getuid()).pw_dir)
+        if not home.is_absolute():
+            raise ValueError("POSIX home is not absolute")
+        home = home.resolve(strict=True)
+        if not home.is_dir() or home == home.parent:
+            raise ValueError("POSIX home is not an account directory")
+    except (ImportError, OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+        raise WorkerWriteGuardError("Host-Konto für die Git-Hook-Prüfung wurde nicht bestätigt") from exc
+    return home / ".config" / "git" / "hooks"
+
+
 def _scan_locks(path: Path, *, main_repo=False, creation_anchor: Path | None = None,
                 task_scoped_root: Path | None = None) -> dict:
     scanner = _scanner_path()
@@ -419,8 +437,10 @@ def _scan_locks(path: Path, *, main_repo=False, creation_anchor: Path | None = N
     elif ("descendants_complete" in payload
           and payload.get("descendants_complete") is not True):
         raise WorkerWriteGuardError("Sperrscan ist unvollständig")
-    if "hook_guards" in payload and has_blocking_hook_guards(payload, creation_anchor or path):
-        raise WorkerWriteGuardError("Sperrscan ist unvollständig oder ein Hook-Guard blockiert")
+    if "hook_guards" in payload:
+        host_hooks = _account_git_hooks_dir() if payload["hook_guards"] else None
+        if has_blocking_hook_guards(payload, creation_anchor or path, global_hooks_dir=host_hooks):
+            raise WorkerWriteGuardError("Sperrscan ist unvollständig oder ein Hook-Guard blockiert")
     locks = payload.get("locks")
     if not isinstance(locks, list) or locks:
         if isinstance(locks, list) and locks and task_scoped_root is not None:
