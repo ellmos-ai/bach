@@ -1675,7 +1675,7 @@ def test_once_run_without_submission_gets_exactly_one_reminder(admission, leased
         return "Lauf ohne Ergebnisabgabe"
     monkeypatch.setattr(control.runtime, "process", process)
 
-    response, code = control.start_worker_execution(worker["id"], start_request_id="8" * 32)
+    code = control.start_worker_execution(worker["id"], start_request_id="8" * 32)[1]
     assert code in {200, 202}
     run = control._WORKER_EXECUTIONS[worker["id"]]
     run.thread.join(5)
