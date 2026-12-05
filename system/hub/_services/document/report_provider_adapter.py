@@ -13,6 +13,7 @@ import importlib.metadata
 import hashlib
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -39,6 +40,7 @@ from .report_provider_contract import (
 )
 
 
+log = logging.getLogger(__name__)
 ENTRY_POINT_GROUP = "ellmos.report_providers"
 _SOURCE_MEDIA_TYPES = frozenset({
     "text/plain",
@@ -1106,6 +1108,9 @@ class BachModelRoutePort:
             if local_snapshot is None or local_snapshot.get("route_id") != route_id:
                 return {"verified": False, "reason_code": "provider_route_unverified"}
             local_binding = local_snapshot["binding"]
+            if await self._cold_start_local_model(route_id, local_binding) is not None:
+                # Fail closed before any report effect; the caller sees a blocked run at once.
+                return {"verified": False, "reason_code": "local_model_cold_start_failed"}
         else:
             if status.get("cloud_route") is not True or local_only is not False:
                 return {"verified": False, "reason_code": "cloud_route_unverified"}
@@ -1264,6 +1269,41 @@ class BachModelRoutePort:
                 "server_version": required_server_version, "target": dict(pin[4]),
                 "completion": completion}
 
+    async def _cold_start_local_model(self, route_id: str, binding: dict[str, Any]) -> str | None:
+        """Supervised cold start before a report pins its local route (A13).
+
+        A report is started on purpose, like a foreground chat turn. A model that is
+        not resident and misses the static reserve budget loads here under the
+        reviewed, monitored cold-start gate (as opted-in workers do since #878),
+        instead of the report call waiting out the reserve and then failing.
+        Without an enabled cold-start policy, or when the model is admitted anyway,
+        nothing changes. Returns None when the route may be pinned, else the state.
+        """
+        from hub._services.chat import local_resource_reserve as reserve
+        from hub._services.llm.model_backend import OllamaBackend
+
+        if type(self._backend) is not OllamaBackend:
+            return None
+        try:
+            policy, _version = reserve.read_policy()
+            if (policy.get("cold_start") or {}).get("enabled") is not True:
+                return None
+            receipt = await reserve.probe(self._backend, self._model)
+        except Exception:  # noqa: BLE001 -- the report call's own admission stays fail-closed
+            return None
+        if receipt.get("admitted") is True or receipt.get("state") != "waiting_memory_reserve":
+            return None
+        try:
+            result = await self._generate_local(
+                [], expected_route_id=route_id, expected_binding=binding, warmup=True)
+        except ReportHostPortError as exc:
+            result = {"state": exc.reason_code}
+        state = result.get("state") if isinstance(result, dict) else None
+        if state in {"loaded", "resident"}:
+            return None
+        log.warning("Bericht: überwachter Kaltstart für %s gescheitert (%s)", self._model, state)
+        return state if isinstance(state, str) else "model_wait"
+
     async def _generate_local(
         self,
         messages: list[dict[str, str]],
@@ -1272,8 +1312,13 @@ class BachModelRoutePort:
         expected_binding: dict[str, Any],
         structured_request: dict | None = None,
         structured_target: dict | None = None,
+        warmup: bool = False,
     ) -> Any:
-        """Use the owning ChatRuntime gates and re-attest at backend dispatch."""
+        """Use the owning ChatRuntime gates and re-attest at backend dispatch.
+
+        warmup=True sends no prompt: the same gates admit an empty load under the
+        runtime's supervised cold start and the result is the warmup state.
+        """
         from hub._services.chat import slots_config
         from hub._services.chat.chat_runtime import ChatRuntime, ChatSession
 
@@ -1377,8 +1422,23 @@ class BachModelRoutePort:
             return await self._backend.chat(*args, **kwargs)
 
         guarded_backend = _make_guarded_backend(self._backend, dispatch)
+
+        def warmup_check():
+            # Cheap and local: the load monitor polls this; dispatch re-attests in full.
+            try:
+                current = reader.read()
+            except Exception:  # noqa: BLE001
+                return "slot_unverified"
+            keys = ("id", "enabled", "backend", "model", "execution_kind")
+            if not isinstance(current, dict) or any(current.get(k) != profile.get(k) for k in keys):
+                return "slot_changed"
+            return None
+
         token = runtime._compute_turn_context.set((chat_id, expected_binding["priority"]))
         try:
+            if warmup:
+                return await runtime._warm_ollama_model(
+                    guarded_backend, self._model, chat_id=chat_id, check=warmup_check)
             return await runtime._chat_with_compute_turn(
                 guarded_backend,
                 messages,
