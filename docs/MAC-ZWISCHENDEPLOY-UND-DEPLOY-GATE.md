@@ -64,6 +64,7 @@ Die Punkte 1 bis 3 und 5 bis 7 müssen vor der Aktivierung erfüllt sein. Bestä
 
 - `system/hub/_services/gui_contract_service.py`: `resolve_gui_distribution()`, `get_pinned_kit_manifest()`, `verify_installed_dist()` (Vollhash-Prüfung, Symlink-/Traversal-Verbot).
 - `system/tools/deploy_rollback_preflight.py`: `verify_pin_parity()`, `validate_rollback_paths()` (schützt `bach.db`, `data/`, `user/`, `secrets/`).
+- `system/tools/deploy/deploy.sh`: Code-Deploy auf dem Dienst-Host. Pro Phase entstehen Snapshot, Datenbanksicherung und `deploy_rollback.sh`, bevor sich etwas ändert. Danach folgen Fast-Forward, Bereitstellung des Quellklons für neue Task-Worktrees, Neustart der LaunchAgents und der Wiederstart genau der vorher laufenden Worker. Das Skript bricht ab, solange ein Worker an einer Aufgabe arbeitet (`workers_ctl.py busy`: `active_task_id`, aktive Modellanfrage oder gehaltene Lease, auch von einer toten Generation) oder ein Scheduler-Lauf aktiv ist. `system/tools/deploy/gui_dist_switch.sh` stellt den GUI-LaunchAgent nach 1.3 um und schreibt vorher `gui_dist_rollback.sh`. Tests: `system/tests/test_deploy_workers_ctl.py`.
 - `system/tests/test_gui_release_integrity.py` und `system/tests/test_deploy_rollback_preflight_3717.py` prüfen Pin-Parität, Manifest-Abgleich und Rollback-Grenzen.
 - Historischer Worker-Vorlauf (`task-3752`, `2026-11-10`): `python -m pytest -q system/tests/test_explorer_provider_wiring.py` (31 passed, `bd250b1a`-Inventarbeleg).
 

@@ -1,5 +1,12 @@
 # BACH Changelog
 
+## Unreleased — Deploy-Werkzeuge für den Dienst-Host im Repo
+
+- Neu: `system/tools/deploy/` mit `deploy.sh`, `workers_ctl.py` und `gui_dist_switch.sh`. Bisher lagen diese Werkzeuge nur ungetrackt auf dem Dienst-Host. Pfade und Dienste lassen sich über Umgebungsvariablen einstellen; das Skript enthält keine Hostnamen.
+- `workers_ctl.py busy` zählt einen Worker als beschäftigt bei gebundener Task (`active_task_id`), aktiver Modellanfrage oder gehaltener Lease aus der Auswahlvorschau, auch wenn sie von einer toten Generation stammt. Eine unlesbare Antwort zählt ebenfalls als beschäftigt. Die frühere Fassung suchte `task_id` und übersah laufende Aufgaben.
+- `deploy.sh` führt eine eingefrorene Kopie seiner selbst aus, weil der Fast-Forward die Arbeitskopie umschreibt. Nach dem Fast-Forward stellt es den öffentlichen Quellklon des neuen Stands bereit und prüft, dass neue Task-Worktrees von ihm ausgehen (`SOURCE_CLONE_OK`).
+- Tests in `system/tests/test_deploy_workers_ctl.py`.
+
 ## Unreleased — Ticket-Lease-Marker sind keine Worker-Arbeit (T-20261129-475993187)
 
 - `TaskLeaseClient.task_candidates` lässt Tasks mit genau dem Marker `ticket:<ID>:ticket-master` aus, lokal per SQL und remote als Filter, wie bisher die Review-Marker. Andere Ticket-Provenienz (`ticket:<ID>:<Erzeuger>`, Claim-Salt nach TASKDB-SALT-LEASE-VERTRAG-v1) bleibt gewöhnliche Arbeit. ticket-master legt sie über `POST /api/tasks` als Claim-Sperre über Hosts hinweg an (`ticket:<ID>:ticket-master`). Bisher nahmen die allgemeinen Worker sie als gewöhnliche Aufgabe auf und arbeiteten den Tickettitel ab (Task #4502 am 29.11.). Ein solches Ticket blieb dabei für alle ticket-master-Hosts gesperrt.
