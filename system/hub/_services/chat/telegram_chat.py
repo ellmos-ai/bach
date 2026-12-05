@@ -8068,7 +8068,7 @@ class ControlHandler(BaseHTTPRequestHandler):
         # GUI-owned listeners have no standalone dashboard surface. Require
         # the established device/process credential before every GET so legacy
         # routes cannot bypass the GUI's authenticated projection boundary.
-        if getattr(self.server, "require_control_auth", False):
+        if getattr(getattr(self, "server", None), "require_control_auth", False):
             if not self._allow_control_request():
                 return
 
