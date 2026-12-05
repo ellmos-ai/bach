@@ -32,10 +32,12 @@ def build_sources(root: Path) -> cp.CatalogConfig:
              "repo_aliases": ["alpha-old"],
              # embedded absolute paths in free text must be redacted, ordinary URLs and routes must not
              "description": "Synthetic module stored in " + WIN_PATH + " and /root/x or ~/notes/y, see /api/tasks and https://example.org/a/b",
+             "description_i18n": {"de": "Synthetisches Alpha-Modul", "en": "Synthetic alpha module"},
              "source_of_truth": {"repository": "https://github.com/example-org/alpha-core", "type": "git-repository"},
              "runtime_source": WIN_PATH},
             {"id": "beta-tool", "display_name": "beta-tool", "category": "tools", "status": "development",
              "visibility": "private", "provides": [], "requires": [],
+             "description_i18n": {"de": "nur deutsch"},
              "source_of_truth": {"repository": "https://github.com/example-org/beta-tool"}}]})
     _write(ai / ".BUNDLES" / "bundles.catalog.v1.json", {
         "schema": "ellmos.bundles.catalog.v1", "bundles": [
@@ -458,6 +460,13 @@ def test_stacks_have_namespaced_stable_ids_and_declared_relations(projection):
     assert all(r["basis"] == "declared" for r in deployment["relations"] + module_stack["relations"])
     assert source(result, "stacks_systems")["availability"] == "available"
     assert {"source": "stacks_systems", "reason": "JSONDecodeError", "item": "broken.v1.json"} in result["errors"]
+
+
+def test_description_i18n_is_projected_only_as_a_complete_de_en_pair(projection):
+    result, _ = projection
+    assert by_id(result, "alpha-core")["description_i18n"] == {"de": "Synthetisches Alpha-Modul", "en": "Synthetic alpha module"}
+    assert by_id(result, "beta-tool")["description_i18n"] is None, "one language alone is not a usable pair"
+    assert by_id(result, "bundle-one")["description_i18n"] is None
 
 
 # ---------------------------------------------------------------- path redaction

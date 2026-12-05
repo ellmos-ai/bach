@@ -113,6 +113,14 @@ def _text(value, limit=500):
     return value.strip()[:limit] if isinstance(value, str) and value.strip() else None
 
 
+def _i18n(value):
+    """Optional bilingual display text of a manifest (description_i18n): both languages or nothing."""
+    if not isinstance(value, dict):
+        return None
+    de, en = _text(value.get("de"), 400), _text(value.get("en"), 400)
+    return {"de": de, "en": en} if de and en else None
+
+
 def _dict(value) -> dict:
     return value if isinstance(value, dict) else {}
 
@@ -336,7 +344,8 @@ def _unknown_git():
 
 
 def _item(item_id, item_type, name, source_id, **extra):
-    base = {"id": item_id, "type": item_type, "aliases": [], "name": name, "description": None, "version": None,
+    base = {"id": item_id, "type": item_type, "aliases": [], "name": name, "description": None, "description_i18n": None,
+            "version": None,
             "category": None, "status": None, "visibility": None, "repository": None,
             "pin": {"commit": None, "content_hash": None, "source_version": None, "verified": None},
             "provides": [], "requires": [], "optional": [], "relations": [], "measured": _measured(),
@@ -500,7 +509,8 @@ def _modules(config, sources, repo_git, local_host):
         sot = _dict(module.get("source_of_truth"))
         display = _text(module.get("display_name"), 200)
         item = _item(module["id"], "module", display or module["id"], src.record["id"],
-                     description=_text(module.get("description"), 2000), version=_text(module.get("version"), 100),
+                     description=_text(module.get("description"), 2000),
+                     description_i18n=_i18n(module.get("description_i18n")), version=_text(module.get("version"), 100),
                      category=_text(module.get("category"), 100), status=_text(module.get("status"), 80),
                      visibility=_text(module.get("visibility"), 80), repository=_text(sot.get("repository"), 300),
                      provides=_strings(module.get("provides")), requires=_strings(module.get("requires")),
