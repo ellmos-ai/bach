@@ -499,7 +499,7 @@ def test_host_gate_override_rejects_malformed_paths(tmp_path, monkeypatch, bad_v
         HostInferenceGate()
 
 
-def test_host_gate_override_rejects_redirects_and_missing_parents(tmp_path, monkeypatch):
+def test_host_gate_override_accepts_missing_chain_without_creating_it(tmp_path, monkeypatch):
     from hub._services.chat.host_inference_gate import HostInferenceGate
     target = tmp_path / "native"
     target.mkdir()
@@ -508,7 +508,7 @@ def test_host_gate_override_rejects_redirects_and_missing_parents(tmp_path, monk
     monkeypatch.setenv("BACH_HOST_INFERENCE_DIR", str(link / "gate"))
     with pytest.raises(RuntimeError, match="BACH_HOST_INFERENCE_DIR"):
         HostInferenceGate()
-    missing_parent = tmp_path / "absent" / "gate"
-    monkeypatch.setenv("BACH_HOST_INFERENCE_DIR", str(missing_parent))
-    with pytest.raises(RuntimeError, match="BACH_HOST_INFERENCE_DIR"):
-        HostInferenceGate()
+    missing_chain = tmp_path / "absent" / "runtime" / "local-inference"
+    monkeypatch.setenv("BACH_HOST_INFERENCE_DIR", str(missing_chain))
+    assert HostInferenceGate().root == missing_chain
+    assert not missing_chain.exists()

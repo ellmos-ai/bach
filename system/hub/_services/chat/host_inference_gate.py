@@ -50,16 +50,12 @@ def _host_inference_root_override(value: str) -> Path:
         or any(part.lower().startswith("onedrive") for part in candidate.parts)
     ):
         raise RuntimeError("BACH_HOST_INFERENCE_DIR muss ein kanonischer absoluter Hostpfad sein")
-    parent = candidate.parent
     try:
-        if parent.resolve(strict=True) != parent or not parent.is_dir():
-            raise ValueError("noncanonical-parent")
-        if candidate.is_symlink():
-            raise ValueError("gate-root-link")
-        if candidate.exists() and (
-            not candidate.is_dir() or candidate.resolve(strict=True) != candidate
-        ):
+        if candidate.resolve(strict=False) != candidate:
             raise ValueError("noncanonical-gate-root")
+        for ancestor in (candidate, *candidate.parents):
+            if ancestor.is_symlink() or (ancestor.exists() and not ancestor.is_dir()):
+                raise ValueError("invalid-gate-root-ancestor")
     except (OSError, ValueError, RuntimeError) as exc:
         raise RuntimeError("BACH_HOST_INFERENCE_DIR ist nicht sicher auflösbar") from exc
     return candidate
