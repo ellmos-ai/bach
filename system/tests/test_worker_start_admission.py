@@ -1587,6 +1587,7 @@ def test_local_model_start_refuses_unfit_reserve_up_front(admission, monkeypatch
     control, worker = admission
     update_slot(worker["id"], {"backend": "ollama", "model": "inkling-2-mini"})
     monkeypatch.setattr(local_resource_reserve, "read_policy", lambda: ({"enabled": True}, "v" * 64))
+    monkeypatch.setattr(control, "_snapshot_chat_backend", lambda *_a, **_kw: (object(), "inkling-2-mini"))
     monkeypatch.setattr(control.ChatRuntime, "_uses_local_compute", staticmethod(lambda _backend: True))
     async def probe(_backend, model, **_kw):
         return {"state": state, "admitted": state == "ready", "retryable": state != "budget_exceeds_host",
