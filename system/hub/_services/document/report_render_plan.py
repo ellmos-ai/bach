@@ -1,3 +1,4 @@
+# BACH Adapter: report render plan (generic DOCX template operations)
 """Generic render plan for a DOCX report template.
 
 The caller (a report provider) turns its own report into a *render plan*: markers, values and operations only. This module
