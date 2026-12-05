@@ -1575,3 +1575,45 @@ def test_fixed_terminal_pin_reaches_native_recovery_without_warmup(
     assert slots.get_always_on_execution_slot()["task_id"] is None
     assert client.task_snapshot(42)["status"] == "done"
     assert client.read(42).leased is False
+
+
+@pytest.mark.parametrize("state, refused", [
+    ("waiting_memory_reserve", True), ("budget_exceeds_host", True),
+    ("ready", False), ("unknown_resources", False),
+])
+def test_local_model_start_refuses_unfit_reserve_up_front(admission, monkeypatch, state, refused):
+    """T-20261205-614547325: no lease, 600-s wait and resolver task for a model that cannot fit."""
+    from hub._services.chat import local_resource_reserve
+    control, worker = admission
+    update_slot(worker["id"], {"backend": "ollama", "model": "inkling-2-mini"})
+    monkeypatch.setattr(local_resource_reserve, "read_policy", lambda: ({"enabled": True}, "v" * 64))
+    monkeypatch.setattr(control.ChatRuntime, "_uses_local_compute", staticmethod(lambda _backend: True))
+    async def probe(_backend, model, **_kw):
+        return {"state": state, "admitted": state == "ready", "retryable": state != "budget_exceeds_host",
+                "model": model, "memory_required_bytes": 23_700_000_000,
+                "memory_available_bytes": 16_500_000_000, "memory_total_bytes": 34_359_738_368}
+    monkeypatch.setattr(local_resource_reserve, "probe", probe)
+    monkeypatch.setattr(control, "begin_assignment", lambda **kw: kw)
+    monkeypatch.setattr(control, "finish_assignment", lambda *args, **kw: None)
+
+    result, code = control.start_worker_execution(worker["id"], start_request_id="c" * 32)
+    if refused:
+        assert code == 409 and result["error_code"] == "local_reserve_" + state
+        assert result["admission"]["admitted"] is False and worker["id"] not in control._WORKER_EXECUTIONS
+        assert "inkling-2-mini" in result["error"]
+        if state == "waiting_memory_reserve":
+            assert "23.7 GB" in result["error"] and "16.5 GB" in result["error"]
+    else:
+        assert result.get("error_code", "").startswith("local_reserve_") is False
+        assert worker["id"] in control._WORKER_EXECUTIONS
+
+
+def test_cloud_model_start_skips_local_reserve(admission, monkeypatch):
+    from hub._services.chat import local_resource_reserve
+    control, worker = admission
+    update_slot(worker["id"], {"backend": "ollama", "model": "glm-5.3:cloud"})
+    monkeypatch.setattr(local_resource_reserve, "read_policy", lambda: pytest.fail("cloud model needs no reserve"))
+    monkeypatch.setattr(control, "begin_assignment", lambda **kw: kw)
+    monkeypatch.setattr(control, "finish_assignment", lambda *args, **kw: None)
+    result, code = control.start_worker_execution(worker["id"], start_request_id="d" * 32)
+    assert worker["id"] in control._WORKER_EXECUTIONS
