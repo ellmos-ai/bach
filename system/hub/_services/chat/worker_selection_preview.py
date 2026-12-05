@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import copy
 import re
+import subprocess
 from collections import Counter
 from datetime import datetime, timezone
 from time import monotonic
 
 from hub._services.task_schema import parse_task_dependency_ids
+
 from .worker_lease_binding import WorkerLeaseBinding
 from .worker_queue_status import REJECTIONS
 
@@ -20,7 +22,7 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
 OBSERVATIONS = frozenset({
     "lease_held", "status_not_pending", "dependencies_unfinished",
     "dependencies_invalid", "dependencies_unavailable", "task_changed",
-    "lease_unavailable", "review_route_unchecked",
+    "lease_unavailable", "review_route_unchecked", "basis_behind_live",
 })
 UNCHECKED = (
     "atomic_acquire", "creator_priority", "review_authority", "provider",
@@ -57,6 +59,50 @@ class _ObservationBudget:
             return method(*args, **kwargs)
         finally:
             self.check()
+
+
+def _source_base_reader():
+    """Return task_id -> True when its bound public source commit is behind the live HEAD.
+
+    "Behind" means a proper ancestor of the live checkout's HEAD. Enrollment binds the
+    newest operator-provisioned clone; without a provisioning step after a deploy that
+    clone silently trails main (05.12.2026: 213 commits). None means not comparable
+    (unbound task, other repository, no registry or git) and is never an error.
+    """
+    from hub import worker_git
+
+    from .worker_repo_registry import load_registry
+    try:
+        data = load_registry()
+        live = worker_git.get_live_repo_root()
+        live_sha = worker_git._git_text(live, "head", timeout=2)
+        live_origin = worker_git._git_text(live, "origin", timeout=2)
+    except Exception:  # noqa: BLE001 -- an observation, never a gate
+        return lambda _task_id: None
+    behind = {}
+
+    def read(task_id):
+        record = data["tasks"].get(str(task_id))
+        if record is None:
+            return None
+        try:
+            if (worker_git._canonical_public_origin(live_origin, record["repository"])
+                    != data["repositories"][record["repository"]]["origin"]):
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        sha = record["source_sha"]  # load_registry validated it as a 40-hex commit
+        if sha == live_sha:
+            return False
+        if sha not in behind:
+            try:
+                rc = subprocess.run(["git", "merge-base", "--is-ancestor", sha, live_sha], cwd=str(live),
+                                    capture_output=True, stdin=subprocess.DEVNULL, timeout=2, check=False).returncode
+            except Exception:  # noqa: BLE001
+                rc = None
+            behind[sha] = True if rc == 0 else False if rc == 1 else None
+        return behind[sha]
+    return read
 
 
 def _task(task):
@@ -116,6 +162,7 @@ def preview_worker_selection(client, slot, *, configuration_version, execution_p
     if len(ids) != len(set(ids)):
         raise PreviewUnavailable("Kandidatenseite enthält doppelte Task-IDs")
     dependency_cache = {}
+    base_behind = _source_base_reader()
     items = []
     counts = Counter()
     for task in tasks:
@@ -149,6 +196,8 @@ def preview_worker_selection(client, slot, *, configuration_version, execution_p
             raise
         except Exception:  # Observation failure never becomes permission.
             observations.append("lease_unavailable")
+        if base_behind(task["id"]):
+            observations.append("basis_behind_live")
         dependency_ids, invalid = parse_task_dependency_ids(task.get("depends_on"))
         if invalid or len(dependency_ids) > 32:
             observations.append("dependencies_invalid")
