@@ -231,3 +231,18 @@ def test_blank_directory_or_foreign_service_files_in_the_folder_are_no_key(monke
     (home / "CREDENTIALS" / "anthropic" / "api_key").rmdir()
     _put(home, "CREDENTIALS/anthropic", "api_key", "sk-anthropic-only")
     assert telegram_chat._load_api_key("openai") == "", "the anthropic folder never serves openai"
+
+
+@pytest.mark.parametrize("backend_id, service", [("openai", "openai"), ("claude-api", "anthropic")])
+def test_a_folder_key_keeps_the_sealed_controller_route(monkeypatch, tmp_path, backend_id, service):
+    """Every reference the loader can return must be one the controller route accepts, or the backend is unsealed."""
+    from hub._services.chat import telegram_chat
+    from hub._services.llm.controller_route import route_snapshot
+
+    home = _fresh_home(monkeypatch, tmp_path)
+    _put(home, f"CREDENTIALS/{service}", "api_key", "sk-folder\n")
+    monkeypatch.setattr(telegram_chat, "_backends_pool", {})
+    backend = telegram_chat._get_or_create_backend(backend_id)
+    assert backend.api_key == "sk-folder"
+    snapshot = route_snapshot(backend)
+    assert snapshot is not None and snapshot["backend_id"] == backend_id
