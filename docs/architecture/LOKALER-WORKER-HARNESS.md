@@ -1,6 +1,6 @@
 # Lokaler Worker-Harness (Buddha / Ollama)
 
-Stand 25.10.2026. Dieses Dokument beschreibt, wie BACH Aufgaben an ein lokales Modell (Buddha, `qwen3.8:27b-mlx` über Ollama auf dem Mac Studio) gibt, was dabei schiefgehen kann und **warum** die heutigen Einstellungen so gewählt sind. Es ist der Kern des lokalen Harnesses; Änderungen daran bitte hier nachtragen (Ist und Begründung).
+Fortgeschrieben am 17.11.2026; die ursprüngliche Messbasis stammt vom 25.10.2026. Dieses Dokument beschreibt, wie BACH Aufgaben an ein lokales Modell (Buddha, `qwen3.8:27b-mlx` über Ollama auf dem Mac Studio) gibt, was dabei schiefgehen kann und **warum** die heutigen Einstellungen so gewählt sind. Es ist der Kern des lokalen Harnesses; Änderungen daran bitte hier nachtragen (Ist und Begründung).
 
 Bauort heute: BACH-Kern (`system/hub/_services/chat/…`, `system/hub/_services/task_*`), Ausnahme nach MODUL-ZUORDNUNG. Ziel: Herauslösung als Modul `ellmos-worker` (Task #2493); das Dokument zieht dann mit.
 
@@ -50,8 +50,11 @@ Ausgangsbefund 24./25.10.: 98,7 % aller Rückgaben ohne Ergebnis, 76 % in unter 
 | Grund | Bedeutung |
 |---|---|
 | `backend_error:<anbieter>:<art>[:<status>]` | Anbieterfehler, z. B. `backend_error:ollama:quota_exceeded:429` |
+| `backend_error:transient:httpx_connect_error` | Anbieter nicht erreichbar (Verbindungsaufbau gescheitert); Cloud-Dauerworker warten mit Backoff, blockiert nie die Task |
 | `model_failure:<code>` | Fehler im Lauf, z. B. `model_failure:completion_reserve_context_exhausted` |
 | `task_scope_unavailable` | Task-Arbeitsbaum nicht bestätigt (oft eine Sperre, Abschnitt 7) |
+| `host_precondition:<code>` | Der Host, nicht die Task, ist nicht bereit (z. B. `twin_status_unknown`); Worker wartet mit Backoff (Abschnitt 7) |
+| `repeated_return:<grund>` | Fünfte gleiche taskeigene Rückgabe in Folge; Task steht auf `blocked` (Abschnitt 7) |
 | `worker_returned_open` / `worker_blocked` | Das Modell gibt selbst zurück (Teilstand) bzw. blockiert |
 | `worker_stopped` / `worker_ended` | Worker wurde gestoppt bzw. endete |
 
@@ -137,6 +140,17 @@ Nächste Verbesserungen (nach Nutzen): Übergabezettel mit gelesenen Pfaden/Zeil
 
 Der Mac-Scanner (`BACH_LOCK_SCAN`) prüft das Live-Repo samt OneDrive-Zwilling und Vorfahren, wertet aber `scope`/`protected_paths` nicht aus. **Jede** Sperre auf `.TOPICS/.AI/.OS/BACH` oder darüber sperrt damit das ganze Repo: Die Schreibwache verweigert jeden Task-Arbeitsbaum, Buddha gibt alles mit `task_scope_unavailable` zurück, Rollouts brechen ab. Belege 25.10.: eigene Sperre 05:00, fremde `LOCK.templates-health.txt` 11:03. Bis zur Behebung (Task #2537): keine Sperren auf dem BACH-Zwilling setzen, wenn Buddha laufen soll; Arbeit in eigenen Worktrees braucht dort keine.
 
+**Host-Voraussetzung statt Taskfehler (PB-1, #3985, ab 06.11.2026).** Am 06.11. war der BACH-Pointer im OneDrive-Zwilling auf dem Mac dehydriert (`EDEADLK`). Der Scanner meldete `index-unresolved`, die Schreibwache „Twin-Sperrstatus ist unbekannt“, und zwei Worker gaben 159 Tasks rund 557-mal pro Stunde zurück (seit 25.10. etwa 65 000-mal). Seitdem gilt:
+
+- **Erkennung:** Die festen Meldungen der Schreibwache, die jede Task treffen (Twin unbekannt oder nicht bestätigt, Scanner fehlt, Scan unvollständig oder fehlgeschlagen, Projektsperre), heißen jetzt Host-Voraussetzung (`_HOST_PRECONDITION_CODES` in `telegram_chat.py`). Der Rückgabegrund lautet `host_precondition:<code>`.
+- **Backoff statt nächster Task:** Der Worker holt keine weitere Task. Er wartet ohne Lease 60 s und verdoppelt bis höchstens 15 min. Der nächste Erwerb nach der Wartezeit ist die Probe. Nach einer erfolgreichen Vorbereitung ist der Zähler wieder 0.
+- **Eskalation:** Nach dem vierten Fehlschlag (etwa 15 min) legt der Worker eine Resolver-Task an. Sie schließt sich selbst, sobald der Worker wieder läuft, auch nach einem zweiten Ausfall im selben Lauf.
+- **Taskeigene Wiederholungen** (`task_scope_unavailable`, `model_failure:*` außer `model_failure:local_reserve_*`, `model_failure:temporary_*` und `model_failure:cloud_call_retry_exhausted`, `worker_returned_open`) blockieren die Task ab der fünften gleichen Rückgabe in Folge (`blocked`, Grund `repeated_return:<grund>`, mit dem üblichen Sperr-Resolver). Host-, Anbieter- und Stoppgründe blockieren nie. Die Regel liegt im Taskkern (`taskplan.return_policy`, `task-returns.v1`), BACH liest nur `task_history` (`hub/_services/task_return_stats.py`).
+- **Anzeige:** `GET /api/tasks/{id}/returns` und `GET /api/task-returns?ids=…` liefern `return_count`, `last_return_reason`, `last_return_at`, `consecutive_identical`, `flapping` und `host_scoped` (`gui/api/task_returns.py`). Ohne Kern liefern sie `available: false`.
+- **Folgetasks:** Wurde im Lauf ein Werkzeug mangels Freigabe abgelehnt (`write_grant_denied`, `tool_not_authorized`, `mode_not_authorized`), lehnt `task_manage(action="add")` ab (`followup_capability_missing`). Das Modell soll dann mit `complete=false` zurückgeben. Ohne solche Ablehnung bleiben mehrere Folgetasks je Lauf erlaubt (gleicher Titel wird wiederverwendet); eine Kaskade endet spätestens an der Regel „fünfte gleiche Rückgabe → blocked“.
+- **`allowed_tools: None`** bedeutet im gebundenen Lauf nur lesen. Schreibwerkzeuge werden nicht mehr angeboten, weil sie ohne ausdrückliche Freigabe ohnehin abgelehnt würden. Achtung: Bekommt `buddha_always_on` wieder Schreibwerkzeuge, braucht er einen Arbeitsbaum und damit einen lesbaren Zwilling.
+- **Fehlerfortsetzung:** Ein `ConnectError` oder `ConnectTimeout` vor der Anfrage (`transient_failure = httpx_connect_error`) wartet bei Cloud-Slots wie ein Rate-Limit, statt den Worker nach drei Fehlern anzuhalten (#3777). Retry-After wird über den #2994-Helfer auf höchstens 3600 s begrenzt; ein gültiger Header hätte vorher bis zu 68 Jahre Wartezeit erlaubt.
+
 ## 8. Review und Abnahme
 
 - Nutzerentscheidungen 25.10.: Reviews werden verzahnt mit neuer Arbeit geholt (PR #519); Aufgaben mit GitHub-PR werden auf GitHub reviewt, Merge = Abnahme (#2453); Reviewweg für Text-Ergebnisse = Ergebnistext gegen die Ausgabeanforderungen der Task (in Arbeit); reviewen und mergen darf jeder frische Lauf, außer eine Nutzerregel schränkt es ein.
@@ -152,3 +166,115 @@ Der Mac-Scanner (`BACH_LOCK_SCAN`) prüft das Live-Repo samt OneDrive-Zwilling u
 ## 10. Offene Aufgaben
 
 #2453 (Abschluss beim PR-Merge), #2454 (Review-Rückstau, Textweg), #2493 (Modul `ellmos-worker`), #2510 (Toolsets), #2518 (Rest: Server-Ablehnung bei decompose beendet die Bindung), #2537 (Lock-Scanner-Scope), #2503 (Cloud-Worker ab 1.11.).
+
+## 11. Interaktiver Start und Talk-Kontinuität (17.11.2026)
+
+### Ressourcenbereitschaft und kontrollierter Start beim Senden
+
+Ein erreichbarer Ollama-Dienst und ein installiertes Modell bedeuten noch nicht,
+dass das lokale Modell starten darf. Beim Befund am 17.11. war Qwen entladen,
+die Chat-Readiness meldete dennoch bereit. Die normale Reserveprüfung verweigerte
+den Start: rund 18,3 GB verfügbar gegenüber 21,9 GB erforderlichem Hostbudget.
+Eine anschließende rein lesende Coldstartprobe erlaubte mit den damaligen
+Hostwerten einen überwachten Ladeversuch. Dieser vorhandene Mechanismus war
+bisher nur an den Always-On-Worker angeschlossen.
+
+Readiness verwendet dieselbe native Ressourcenprüfung wie die Laufzeit und lädt
+selbst kein Modell. Bei regulär freier Reserve ist der Chat bereit. Bei einem
+zulässigen kontrollierten Kaltstart meldet er `readiness_state=startable`,
+`load_required=true` und „Startbar – Modell wird beim Senden geladen“.
+Dafür müssen auch die aktuelle Modell-/Slotbindung, Fackel/Compute-Freigabe und
+der Cooldown desselben Control-Prozesses passen. Andernfalls bleiben
+`available=false` und ein verständlicher Grund erhalten.
+
+Der authentisierte POST lädt erforderlichenfalls zuerst kontrolliert und ohne
+Nutzerprompt. Always-On und Chat verwenden dafür dieselbe überwachte Runtime-
+Funktion mit der vorhandenen Coldstartpolicy. Der temporäre Grant ist an den
+exakten asyncio-Task, Backendgegenstand, Modellnamen und Chat gebunden;
+parallele Requests und Child-Tasks erben keine Startrechte. Vor der eigentlichen
+Promptannahme sind die Sonderrechte zurückgesetzt, Binding und normale
+Ressourcenfreigabe werden erneut geprüft. Ein Ladefehler liefert HTTP 503 mit
+`phase=warmup`, `warmup_state`, `reason_code` und bereinigtem Hinweis.
+Der Prompt wird dann nicht an `runtime.process` übergeben.
+
+Backenddispatch, abschließendes Messsample und erforderliches verifiziertes
+Entladen bleiben vollständig unter derselben Hostownership. Ein anderer Kanal
+kann deshalb nicht vor der Bereinigung übernehmen. Ist das Entladen nicht
+bestätigt, hält ein Beleg im vorhandenen `unload-pending.json`-Format weitere
+Hostbesitzer geschlossen. Gespeicherte RAM-, Druck- und Swapgrenzen werden
+durch den Anschluss nicht abgesenkt; Cloud-/Remote-Backends bekommen keine
+neue lokale RAM-Sperre.
+
+Der Vordergrund-Warmup hat insgesamt höchstens 300 Sekunden einschließlich
+Queuezeit; eine strengere vorhandene Coldstartpolicy gilt weiterhin.
+Wartezeit verkürzt das restliche Ladebudget. Nach Fristablauf wird kein Prompt
+mehr angenommen. Die erforderliche Bereinigung darf länger dauern und behält
+ihre Hostownership. Die bestehenden Always-On-Budgets bleiben unverändert.
+
+Die Vorprüfung ist eine Momentaufnahme; Ressourcenänderungen werden weiterhin
+von der Laufzeit geprüft. Ihr asynchrones Fünfsekunden-Zeitbudget ist keine
+garantierte harte Wallclock-Grenze, weil eine begonnene Hostmessung beim
+Herunterfahren zu Ende läuft. Ebenso ist das Warmupbudget kein vollständiger
+HTTP-Abbruchvertrag: Ein Browser-/Proxy-Disconnect wird derzeit nicht
+automatisch zur Cancellation des synchronen Control-Handlers. Der begonnene
+Load bleibt begrenzt und überwacht. Explizite Coroutine-Cancellation und
+Cleanup sind abgesichert; die Kopplung an HTTP-Disconnect bleibt ein
+gesonderter Lifecycle-Folgeschritt.
+
+### Funkgerät verwendet die vorhandene Chat-Laufzeit
+
+Der Talk-Adapter in `system/gui/server.py` verwendet den gebundenen
+Systemsteckplatz und den authentisierten Chat-Control-Pfad. Eigene
+Ollama-Kandidatenlisten, Talk-Persona-Systemprompts, RAM-Verläufe und ein
+ungebundener globaler Fallback entfallen. Der vorhandene `ChatRuntime` übernimmt
+Modellwahl, Werkzeuge, Gates und den persistenten `SQLiteChatSessionStore`;
+Talk schreibt denselben Turn nicht zusätzlich.
+
+Eine Talk-Konversation ist serverseitig aus der authentisierten Geräte-ID
+und dem gebundenen Slot abgeleitet (`slot:<slot>:<32hex>`). Sie bleibt beim
+Neustart und bei Token-Erneuerung für dasselbe Gerät erhalten. Andere Geräte
+oder Slots erhalten andere Konversationen. Talk-Mutationen erfordern
+Geräteauthentisierung; fremde `chat_id`, `agent_id` und vorgegebene
+`model_response` werden nicht angenommen. Eine nicht bestätigte Auswahl
+Claude/Gemini/Codex wird mit HTTP 409 erklärt, statt ein anderes Modell unter
+diesem Namen antworten zu lassen.
+
+Jeder Turn hat einen isolierten Engine-/Reflexzustand. Die synchrone Inferenz
+läuft außerhalb des ASGI-Eventloops; eine inzwischen geänderte gemeinsame
+Konfiguration wird beim Abschluss nicht überschrieben. Die eingebettete
+Oberfläche und die tatsächlich ausgelieferten Astro-Clients zeigen Fehler,
+erhalten fehlgeschlagene oder inzwischen neu geschriebene Eingaben und
+verhindern doppelte Sendungen während eines laufenden Turns.
+Eine fehlende Antwort ist kein sicherer Nachweis, dass der Server den Auftrag
+nie erhalten hat. Ein späterer Audiofehler lässt die empfangene Textantwort
+sichtbar.
+
+Der Hauptchat beobachtet optional Readiness für dasselbe eingefrorene
+Chat-/Agentenziel wie der anschließende POST und zeigt den bevorstehenden
+Modellstart im vorhandenen Statusbereich. Ein Probeausfall unterbindet den
+maßgeblichen POST nicht. Der GUI-Verbrauch ist an den gemergten Source-Commit
+`bc435e975c2263ae76d2801ac3e28ee5f53eaacc` von
+`ellmos-system-gui` gebunden (PR #144, Version 0.2.40 mit Source-Suffix);
+der Pin allein beweist noch keine Live-Installation.
+
+### Eine persönliche Identität, getrennte Ausführung
+
+Der gemeinsame Runtime-Pfad führt keine globale Personenautorität ein und
+vereinigt keine privaten Chat-, Connector-, Talk- oder Worker-Verläufe.
+Talk-Altverläufe werden nicht automatisch in den neuen gerätegebundenen Thread
+übernommen. Das empfohlene Ziel sind dieselbe persönliche Identität und
+ausdrücklich freigegebene Erinnerungen über alle vier Zugänge.
+Besitzer-/Kanalzuordnung und Leserechte für gemeinsame Erinnerungen müssen
+dafür verbindlich sein. Ausführungsinstanz, Modell, Aufgabenbindung,
+private Kontexte und unabhängige Reviewer bleiben getrennt.
+
+Vorhandene Bausteine (`assistant-core`, `agents-heart`, ChatRuntime,
+SessionStore und MemoryHook) sollen weiterverwendet werden. Memory-Hooks
+werden durch dieses Paket nicht global aktiviert. Ein gemeinsamer
+Ausgabeformatvertrag für die frühere Talk-Sprach-/Kürzevorgabe bleibt ein
+abgegrenzter Folgeschritt.
+
+Nachverfolgung: BACH #4210 / Ocean #36 / T-20261117-737954250 und
+BACH #4211 / Ocean #37 / T-20261117-896285557; BACH PR #738 und GUI PR #144.
+Der größere Gedächtnisvertrag bleibt beim bestehenden Dachthema
+T-20260920-823767362.

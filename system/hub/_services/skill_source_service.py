@@ -30,7 +30,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from hub._services.user_config_store import _exclusive_lock
 from hub._services.display_assets import TICKET_SYMBOL_IDS
@@ -64,7 +64,11 @@ MAX_SOURCE_BYTES = 200_000
 MAX_PROMPT_CHARS = 80_000
 DEFAULT_LOCALE = "de"
 ENGLISH_LOCALE = "en"
-SKIP_DIRS = {"_archive", "archive", "node_modules", "__pycache__", "dist", "build"}
+SKIP_DIRS = {"_archive", "archive", "node_modules", "__pycache__", "dist", "build", "synced"}
+UUID_LIKE_DIR = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:[_-].*)?$",
+    re.I,
+)
 
 
 def user_skills_root() -> Path:
@@ -72,6 +76,16 @@ def user_skills_root() -> Path:
     if not root.is_absolute():
         raise ValueError("Die lokale Skill-Wurzel muss absolut sein")
     return root
+
+
+def _is_macos_tcc_cloudstorage(path: Path) -> bool:
+    """On macOS, unconfigured paths resolving into ~/Library/CloudStorage block launchd daemons in tccd."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        return "/Library/CloudStorage/" in os.path.realpath(path)
+    except OSError:
+        return False
 
 
 def skill_roots() -> list[Path]:
@@ -85,8 +99,12 @@ def skill_roots() -> list[Path]:
             raise ValueError("Skill-Wurzeln müssen absolut sein")
     else:
         home = Path.home()
-        roots = [home / "OneDrive/.TOPICS/.AI/.SKILLS/skills", home / ".agents/skills",
-                 home / ".claude/skills"]
+        candidates = [
+            home / "OneDrive/.TOPICS/.AI/.SKILLS/skills",
+            home / ".agents/skills",
+            home / ".claude/skills",
+        ]
+        roots = [p for p in candidates if not _is_macos_tcc_cloudstorage(p)]
     return list(dict.fromkeys([user_skills_root(), *roots]))
 
 
@@ -102,6 +120,26 @@ def _source_bytes(path: Path, root: Path) -> bytes:
     return data
 
 
+def _resolve_metadata_fields(meta: dict) -> dict:
+    """Resolve `metadata:` block fields with legacy top-level fallback."""
+    if not isinstance(meta, dict):
+        return {}
+    resolved = dict(meta)
+    nested = meta.get("metadata")
+    if not isinstance(nested, dict):
+        return resolved
+    top_only = {"name", "description", "license", "compatibility", "allowed-tools"}
+    for key, val in nested.items():
+        if val in (None, ""):
+            continue
+        if key in top_only:
+            if resolved.get(key) in (None, ""):
+                resolved[key] = val
+        else:
+            resolved[key] = val
+    return resolved
+
+
 def _metadata(content: str) -> dict:
     if not content.startswith("---\n") and not content.startswith("---\r\n"):
         return {}
@@ -110,12 +148,47 @@ def _metadata(content: str) -> dict:
         return {}
     try:
         import yaml
+    except ImportError:
+        return _metadata_flat_fallback(chunks[1])
+    try:
         meta = yaml.safe_load(chunks[1])
-        return meta if isinstance(meta, dict) else {}
-    except (ImportError, ValueError):
-        return dict(re.findall(r"^([A-Za-z_]+):\s*[\"']?([^\r\n]+)", chunks[1], re.M))
+    except (yaml.YAMLError, ValueError):
+        # A handful of existing SKILL.md headers use an unquoted colon in a
+        # plain description. Keep the legacy bounded flat-field reader for
+        # those headers; do not broaden this into a general YAML parser.
+        return _metadata_flat_fallback(chunks[1])
     except Exception:
         return {}
+    return _resolve_metadata_fields(meta) if isinstance(meta, dict) else {}
+
+
+def _metadata_flat_fallback(header: str) -> dict:
+    """Read only simple top-level fields and the existing shallow metadata block."""
+    top: dict = {}
+    nested: dict = {}
+    in_meta = False
+    for raw in header.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            in_meta = False
+            m = re.match(r"^([A-Za-z_]+):\s*(.*)$", raw)
+            if m:
+                key, val = m.group(1), m.group(2).strip().strip("\"'")
+                if key == "metadata" and not val:
+                    in_meta = True
+                elif val:
+                    top[key] = val
+        elif in_meta:
+            m = re.match(r"^([A-Za-z_]+):\s*(.*)$", raw.lstrip())
+            if m:
+                val = m.group(2).strip().strip("\"'")
+                if val:
+                    nested[m.group(1)] = val
+    if nested:
+        top["metadata"] = nested
+    return _resolve_metadata_fields(top)
 
 
 def normalize_locale(value: str | None) -> str | None:
@@ -160,6 +233,61 @@ def _skill_locale(meta: dict) -> tuple[str, bool]:
     # absent marker as English preserves them without treating another locale
     # as an English fallback.
     return ENGLISH_LOCALE, False
+
+
+def _declared_language_parent_id(
+    meta: dict,
+    source_dir: Path,
+    root: Path,
+    locale: str,
+    locale_declared: bool,
+) -> str | None:
+    """Return a verified parent skill ID for an explicitly named locale folder.
+
+    A directory such as ``docs-analysis/EN/SKILL.md`` is a language variant only
+    when the locale folder agrees with the source's declared language, the child
+    identifies itself as the parent's skill, and a safely contained parent
+    ``SKILL.md`` confirms that identity. Explicit ``canonical_skill_id``/``id``
+    values always keep the existing identity path.
+    """
+    if not locale_declared or normalize_locale(source_dir.name) != locale:
+        return None
+    if any(key in meta and meta.get(key) not in (None, "")
+           for key in ("canonical_skill_id", "id")):
+        return None
+
+    parent_dir = source_dir.parent
+    if parent_dir == root or parent_dir.is_symlink() or not SKILL_ID.fullmatch(parent_dir.name):
+        return None
+    parent_path = parent_dir / "SKILL.md"
+    try:
+        parent_bytes = _source_bytes(parent_path, root)
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+    parent_meta = _metadata(parent_bytes.decode("utf-8"))
+    parent_id = _skill_identity(parent_meta, parent_dir.name)
+    child_name = meta.get("name")
+    parent_name = parent_meta.get("name")
+    if not isinstance(child_name, str) or not child_name.strip():
+        return None
+    child_identity = child_name.strip().casefold()
+    accepted_parent_identities = {parent_id.casefold()}
+    if isinstance(parent_name, str) and parent_name.strip():
+        accepted_parent_identities.add(parent_name.strip().casefold())
+    return parent_id if child_identity in accepted_parent_identities else None
+
+
+def _inferred_category(meta: dict, parent: Path, root: Path) -> str:
+    explicit = meta.get("category")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    if parent.parent == root:
+        return "general"
+    folder = parent.parent.name
+    if UUID_LIKE_DIR.fullmatch(folder):
+        return "general"
+    return folder
 
 
 def _relative_source_path(item: dict) -> str:
@@ -215,10 +343,17 @@ def source_catalog(
             locale, locale_declared = _skill_locale(meta)
             if not locale:
                 continue
+            category_parent = parent
+            language_parent_id = _declared_language_parent_id(
+                meta, parent, root, locale, locale_declared
+            )
+            if language_parent_id is not None:
+                canonical_id = language_parent_id
+                category_parent = parent.parent
             item = {
                 "id": canonical_id, "canonical_skill_id": canonical_id,
                 "name": str(meta.get("name") or canonical_id),
-                "category": str(meta.get("category") or (parent.parent.name if parent.parent != root else "general")),
+                "category": _inferred_category(meta, category_parent, root),
                 "role": str(meta.get("description") or "")[:300],
                 "version": str(meta.get("version") or "ohne Versionsnummer"),
                 "symbol": meta.get("symbol") if isinstance(meta.get("symbol"), str) and meta["symbol"] in TICKET_SYMBOL_IDS else "",
@@ -457,7 +592,14 @@ def load_skill_instructions(pins: list[dict], *, roots: list[Path] | None = None
 def check_write_locks(path: Path) -> None:
     """Use the installed canonical scanner, including parent and twin locks."""
     configured = os.environ.get("BACH_LOCK_TOOLS_ROOT")
-    directory = Path(configured).expanduser() if configured else Path.home() / "OneDrive/_scripts"
+    if configured:
+        directory = Path(configured).expanduser()
+    elif os.environ.get("BACH_LOCK_SCAN"):
+        directory = Path(os.environ["BACH_LOCK_SCAN"]).expanduser().parent
+    else:
+        directory = Path.home() / "OneDrive/_scripts"
+        if sys.platform == "darwin" and not (directory / "lock_scan.py").is_file():
+            directory = Path.home() / "services/lock-master/pure-locking"
     scanner = directory / "lock_scan.py"
     config = directory / "lock_roots.json"
     if not scanner.is_file() or not config.is_file():
@@ -467,17 +609,23 @@ def check_write_locks(path: Path) -> None:
         target = target.parent
     # --check-dir already includes all overlapping ancestor and twin locks.
     # Recursively scanning every ancestor also scans unrelated sibling trees.
-    result = subprocess.run([sys.executable, "-S", str(scanner), "--check-dir", str(target),
-                             "--strict", "--json"],
-                            capture_output=True, text=True, encoding="utf-8", timeout=15,
-                            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"})
+    from hub._services.chat.worker_write_guard import _darwin_hydrate_argv, has_blocking_hook_guards
+    argv = _darwin_hydrate_argv(
+        [sys.executable, "-S", str(scanner), "--check-dir", str(target), "--strict", "--json"],
+        run_fn=subprocess.run,
+    )
     try:
+        result = subprocess.run(argv,
+                                capture_output=True, text=True, encoding="utf-8", timeout=15,
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"})
         state = json.loads(result.stdout)
-    except (ValueError, TypeError):
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
         raise PermissionError("Lock-Status konnte nicht bestätigt werden") from None
-    if (not isinstance(state, dict) or result.returncode != 0
+    if (not isinstance(state, dict)
+            or result.returncode not in (0, 2)
+            or (result.returncode == 2 and not state.get("hook_guards"))
             or state.get("checked") != str(target.resolve())
-            or state.get("locks") != [] or state.get("hook_guards") != []
+            or state.get("locks") != [] or has_blocking_hook_guards(state, target)
             or state.get("descendants_complete") is not True
             or state.get("twin_status") not in {"ok", "not-applicable"}):
         raise PermissionError("Skill-Schreibbereich ist gesperrt oder ungeprüft")

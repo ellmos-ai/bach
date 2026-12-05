@@ -8,7 +8,7 @@ from typing import Any
 from .worker_tool_trace import (
     TraceIdentity, digest_json, digest_text, DiagnosticToolText, validate_diagnostic,
 )
-from .worker_tool_errors import ToolErrorText
+from .worker_tool_errors import CONFIRMED_REJECTION_REASONS, ToolErrorText
 
 
 class _TraceAckRejected(Exception):
@@ -41,7 +41,10 @@ def _quarantine_then_invalidate(binding: Any, reason: str) -> None:
     # Do not log arbitrary quarantine details or claim a blocked ACK without one.
     try:
         if getattr(binding, "closed", False) is not True:
-            binding.quarantine_lease()
+            if reason == "task_operation_unconfirmed":
+                binding.quarantine_lease(reason_code=reason)
+            else:
+                binding.quarantine_lease()
     except Exception:  # noqa: BLE001,S110 - redacted quarantine failure; no blocked claim
         # The caller receives only the original failed/unknown outcome. A missing
         # quarantine ACK is not evidence that the canonical task is blocked.
@@ -65,11 +68,19 @@ def _result_diagnostic(name, result):
     if type(result) is DiagnosticToolText:
         return validate_diagnostic(result._trace_diagnostic)
     if type(result) is ToolErrorText:
+        if result._code == "task_operation_unconfirmed" and result._effect_state == "unknown":
+            return validate_diagnostic({"outcome_class": "unconfirmed", "stage": "unknown",
+                "code": "execution_unconfirmed", "sandbox_returncode": None})
         if (name == "execute_command" and result._code == "tool_policy_denied"
                 and result._effect_state == "not_applied"
                 and result._reason in {"invalid_arguments", "command_not_authorized", "mode_not_authorized"}):
             return validate_diagnostic({"outcome_class": "policy_rejected",
                 "stage": "pre_dispatch_validation", "code": result._reason,
+                "sandbox_returncode": None})
+        if (result._effect_state in {"not_applied", "not_started"}
+                and result._reason in CONFIRMED_REJECTION_REASONS):
+            return validate_diagnostic({"outcome_class": "tool_rejected",
+                "stage": "tool_validation", "code": result._reason,
                 "sandbox_returncode": None})
         if result._code == "bach_tool_effect_unconfirmed":
             return validate_diagnostic({"outcome_class": "unconfirmed", "stage": "unknown",
@@ -131,6 +142,14 @@ def execute_normal_tool(
     except Exception:  # noqa: BLE001 - serializer/sink details stay private; outcome is unknown
         _quarantine_then_invalidate(binding, "trace_sink_unavailable")
         return TracedToolOutcome(status="unknown", error_code="trace_sink_unavailable")
+
+    if (type(result) is ToolErrorText and result._code == "task_operation_unconfirmed"
+            and result._effect_state == "unknown"):
+        # A returned display value is not confirmation of an operation. Keep its
+        # durable hash/diagnosis, but never ACK consumption or offer a replay.
+        reason = "task_operation_unconfirmed"
+        _quarantine_then_invalidate(binding, reason)
+        return TracedToolOutcome(status="unknown", error_code=reason)
 
     return TracedToolOutcome(
         status="returned",

@@ -142,6 +142,17 @@ class _ReviewExecutionClient:
         self.recorded_review_answers = []
         self.result_record = None
 
+    def _task_policy_snapshot(self, task_id):
+        from hub._services.worker_policy_settings import CONTRACT, TASK_SCHEMA
+
+        task = self.task_snapshot(task_id)
+        return {
+            "schema": TASK_SCHEMA, "availability": "available", "task_id": task_id,
+            "task_version": task["task_version"], "configuration_version": "a" * 64,
+            "effective": {"contract_version": CONTRACT, "require_assigned_slot": False,
+                          "enforce_model_binding": False},
+        }
+
     def task_snapshot(self, task_id):
         if task_id == TARGET_TASK_ID:
             return copy.deepcopy(self.target_task)
@@ -432,6 +443,80 @@ def test_chat_runtime_captures_second_http_route_and_submits_its_confirmed_answe
     assert client.link_calls[0][1] is client.start_calls[1][2]
 
 
+def test_malformed_review_verdict_is_correctable_without_quarantine(monkeypatch):
+    """#4143/#4244: a verdict that fails the local shape check applied nothing.
+
+    It must surface as a correctable argument denial (lease stays active), not as an
+    unknown tool effect that blocks the review and stops the worker.
+    """
+    from hub._services.chat.worker_lease_binding import WorkerTaskManageArgumentError
+
+    backend = _backend()
+    client, binding, _stop, _ = _review_binding(backend)
+    runtime, session = _runtime_for(
+        backend, binding, allowed_tools=["task_manage", "read_file", "search_text"],
+    )
+    malformed = json.dumps({
+        "status": "approved",
+        "summary": "Zeile eins.\nZeile zwei.",
+        "task_contract_met": True,
+    }, ensure_ascii=False)
+    review_result = json.dumps({
+        "status": "approved",
+        "summary": "Zeile eins. Zeile zwei.",
+        "task_contract_met": True,
+    }, ensure_ascii=False)
+    responses = [
+        _tool_reply(MODEL, "task_manage", {
+            "action": "submit_result", "task_id": REVIEW_TASK_ID, "result": malformed}),
+        _tool_reply(MODEL, "task_manage", {
+            "action": "submit_result", "task_id": REVIEW_TASK_ID, "result": review_result}),
+    ]
+    _mock_openai_http(monkeypatch, responses)
+
+    from hub._services.chat import slots_config, worker_tool_dispatch_trace
+    from hub._services.chat.chat_runtime import _completion_reserve_tools
+    from hub._services.chat.worker_tool_dispatch_trace import TracedToolOutcome
+    denials = []
+
+    def execute_review_tool(active_binding, name, arguments, _execute):
+        assert name == "task_manage"
+        try:
+            result = active_binding.execute_task_manage(arguments)
+        except WorkerTaskManageArgumentError as exc:  # bach_tools maps this to ToolErrorText
+            denials.append(exc.reason)
+            result = exc.user_message
+        return TracedToolOutcome(status="returned", result=result, _binding=active_binding)
+
+    monkeypatch.setattr(worker_tool_dispatch_trace, "execute_normal_tool", execute_review_tool)
+    monkeypatch.setattr(
+        worker_tool_dispatch_trace, "acknowledge_normal_tool_result", lambda *_args: True,
+    )
+    monkeypatch.setattr(slots_config, "update_slot", lambda *_args, **_kwargs: None)
+
+    def bound_worker_tools(_session, _backend, *, enabled, completion_reserve=False):
+        if not enabled:
+            return []
+        tools = [_task_manage_tool()]
+        if completion_reserve:
+            return _completion_reserve_tools(tools, _session.worker_task_binding)
+        return tools
+
+    monkeypatch.setattr(runtime, "_bound_worker_tools_for_request", bound_worker_tools)
+    token = runtime._compute_turn_context.set((CHAT_ID, "background"))
+    try:
+        asyncio.run(runtime._tool_loop(
+            [{"role": "system", "content": "Review only the bound target."},
+             {"role": "user", "content": "Submit the verdict."}],
+            session, [_task_manage_tool()], backend=backend, model=MODEL,
+        ))
+    finally:
+        runtime._compute_turn_context.reset(token)
+
+    assert denials == ["review_verdict_shape"]
+    assert client.result_record["result"] == review_result
+
+
 @pytest.mark.parametrize(
     "denial", ["stopped", "route_mismatch", "unstamped_backend", "mutated_native_route"],
 )
@@ -564,6 +649,21 @@ class _QueueProbeClient:
         self.grant_available = grant_available
         self.events = []
 
+    def _task_policy_snapshot(self, task_id):
+        from hub._services.worker_policy_settings import CONTRACT, TASK_SCHEMA
+
+        task = self.task_snapshot(task_id)
+        return {
+            "schema": TASK_SCHEMA, "availability": "available", "task_id": task_id,
+            "task_version": task["task_version"], "configuration_version": "a" * 64,
+            "effective": {"contract_version": CONTRACT, "require_assigned_slot": False,
+                          "enforce_model_binding": False},
+        }
+
+    def task_snapshot(self, task_id):
+        return copy.deepcopy(next(task for task in self.ordinary + self.review
+                                  if task["id"] == task_id))
+
     def task_candidates(self, *, limit, offset):
         assert limit == 100 and offset == 0
         self.events.append("ordinary_candidates")
@@ -643,7 +743,7 @@ def test_review_queue_is_considered_only_after_no_normal_match_and_needs_grant(
     binding, acquired = _probe_acquire(
         monkeypatch,
         client,
-        {"id": CHAT_ID, "model": MODEL, "pickup_filter": {"enabled": False}},
+        {"id": CHAT_ID, "model": MODEL, "require_assigned_slot": True, "pickup_filter": {"enabled": False}},
     )
 
     assert client.events[:2] == ["ordinary_candidates", "review_candidates"]
@@ -680,3 +780,21 @@ def test_review_turn_takes_a_review_before_new_work(monkeypatch, review_availabl
         assert binding.task_id == REVIEW_TASK_ID and acquired[0][1] is not None
     else:
         assert binding.task_id == normal["id"] and acquired == [(normal["id"], None)]
+
+
+def test_unsuccessful_review_first_scan_does_not_repeat_reviews(monkeypatch):
+    review = _queue_task(REVIEW_TASK_ID, assigned_slot=CHAT_ID, required_model=MODEL)
+    client = _QueueProbeClient(ordinary=[], review=[review], grant_available=False)
+    reports = []
+    binding = WorkerLeaseBinding.acquire_next(
+        client, {"id": CHAT_ID, "model": MODEL, "pickup_filter": {"enabled": False}},
+        review_route={"backend_id": "openai", "route_sha256": "c" * 64},
+        review_requested_model=MODEL, worker_id=WORKER_ID, host=HOST, generation=GENERATION,
+        is_current=lambda: True, stop_event=threading.Event(), review_first=True,
+        observe_queue=reports.append)
+    assert binding is None
+    assert client.events.count("review_candidates") == 1
+    assert client.events.count(("grant", REVIEW_TASK_ID)) == 1
+    assert reports[0]["candidate_count"] == 1
+    assert reports[0]["scanned_pages"] == 2
+    assert reports[0]["rejected_counts"] == {"ownership": 1}

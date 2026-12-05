@@ -10,6 +10,8 @@ from pathlib import Path
 from .maintenance_dispatch import read_state, stamp, write_state
 
 ROUTINES = ("help_forensic", "roadmap_review", "doc_freshness", "docs_changelog_review")
+# Terminal lifecycle is not semantic acceptance of the previous result.
+_TERMINAL_TASK_STATES = frozenset({"done", "completed", "cancelled", "archived"})
 
 
 def routine_definitions(root: Path, now: datetime) -> list[dict]:
@@ -63,12 +65,13 @@ def routine_definitions(root: Path, now: datetime) -> list[dict]:
 def dispatch_routine(dispatcher, definition, *, scheduled_for):
     dispatcher.guard(dispatcher.root)
     state = read_state(dispatcher.state_path)
+    dispatcher._reconcile_native(state, "routine")
     entries = state.setdefault("routines", {})
     name = definition["name"]
     old = entries.get(name)
     if old:
         old.update(dispatcher._task_state(old))
-        if old["task_status"] not in {"done", "completed", "cancelled"}:
+        if old["task_status"] not in _TERMINAL_TASK_STATES:
             write_state(dispatcher.state_path, state, dispatcher.guard)
             return {
                 "state": "waiting_review_or_work",
@@ -87,7 +90,7 @@ def dispatch_routine(dispatcher, definition, *, scheduled_for):
         raise RuntimeError("legacy_documentation_lookup_budget")
     if any(
         row.get("title") == title
-        and row.get("status") not in {"done", "completed", "cancelled"}
+        and row.get("status") not in _TERMINAL_TASK_STATES
         for row in candidates
     ):
         return {
@@ -102,7 +105,10 @@ def dispatch_routine(dispatcher, definition, *, scheduled_for):
         or datetime.fromisoformat(scheduled_for).tzinfo is None
     ):
         raise ValueError("Native routine occurrence required")
-    epoch = scheduled_for
+    # Match the private operation key and its request fields even when UTC has
+    # equivalent spellings. The legacy task API keeps its existing title format.
+    epoch = (datetime.fromisoformat(scheduled_for).astimezone(timezone.utc).isoformat()
+             if dispatcher.producer is not None else scheduled_for)
     epoch_id = hashlib.sha256(str(epoch).encode()).hexdigest()[:12]
     root_id = hashlib.sha256(str(dispatcher.root.resolve()).encode()).hexdigest()[:8]
     task_title = f"Doku-Routine {name} {root_id} {epoch_id}"
@@ -118,6 +124,8 @@ def dispatch_routine(dispatcher, definition, *, scheduled_for):
         description + occurrence,
         priority=definition["priority"],
         previous_description=previous_description + occurrence,
+        producer_spec={"kind": "routine", "name": name, "occurrence": epoch,
+                       "revision": revision},
     )
     item = {
         "revision": revision,

@@ -26,11 +26,14 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from contextlib import AsyncExitStack
 from contextvars import ContextVar
 import hashlib
+import ipaddress
 import json
 import logging
 import os
+import platform
 import re
 import shlex
 import sqlite3
@@ -40,7 +43,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, FrozenSet, Optional
 
@@ -57,9 +60,18 @@ _DECOMPOSE_RECEIPT_RE = re.compile(
 #: fertigstellen kann, zerlegt sie selbst und stellt die Teilaufgaben ein.
 #: Das Zerlegen ist ein Erfolg, kein Abbruch.
 SELF_DECOMPOSE_INSTRUCTION = (
-    "Kannst du die Aufgabe in diesem Lauf nicht vollständig erledigen (zu groß, Werkzeugrunden "
-    "werden knapp, Teilschritte fehlen), dann zerlege sie selbst in kleinere, einzeln erledigbare "
-    "Teilaufgaben: task_manage(action='decompose', task_id=<ID>, subtasks=[{\"title\": \"...\", "
+    "Kannst du die Aufgabe in diesem Lauf nicht vollständig erledigen, unterscheide strikt: "
+    "1. TEILERFOLG GESCHAFFT (z. B. 50 % erledigt, Rest offen): Lege mit task_manage(action='add', "
+    "title='Rest: ...', description='<nur der noch ungeschaffte Teil>') eine neue Folgetask nur für den "
+    "offenen Rest an, begrenze die aktuelle Task mit task_manage(action='update', task_id=<ID>, "
+    "description='<auf den geschafften Teil begrenzt; Rest in #<Neu-ID>>') auf das Erreichte und schließe "
+    "die aktuelle Task danach regulär für das Geschaffte ab. "
+    "2. NICHT MACHBAR / BLOCKER (kein abschließbarer Teil): Wenn ein Werkzeug oder Recht fehlt oder ein "
+    "technischer Blocker vorliegt, zerlege die Aufgabe NICHT, sondern gib sie direkt ohne Zerlegung mit "
+    "task_manage(action='submit_result', task_id=<ID>, result='<konkreter Grund der Unmachbarkeit>', "
+    "complete=false) offen zurück. "
+    "3. NUR BEI ECHTEM GROSSUMFANG (noch nicht begonnen und noch nicht zerlegt): Zerlege sie einmalig in "
+    "kleinere Teilaufgaben: task_manage(action='decompose', task_id=<ID>, subtasks=[{\"title\": \"...\", "
     "\"description\": \"Datei, Stelle, was genau zu tun ist\"}, ...], sequential=true, close_parent=false). "
     "Die bestätigte Teilaufgabenanlage ist ein Fortschritt; sie erledigt den Eltern-Task nicht. "
     "Gib anschließend mit task_manage(action='submit_result', task_id=<ID>, result='<Zerlegungsplan, "
@@ -240,13 +252,107 @@ def _read_trail_span(text):
     return (rows[0], rows[-1]) if rows else None
 
 
+_STATUS_LINE_RE = re.compile(
+    r"\n?\[Modus=[^\n\]]*, Denken=(?:AN|AUS), Modell=[^\n\]]*\]"
+)
+
+BACH_CONTEXT_MARKER = "--- BACH ---"
+
+
+def _session_status_line(session) -> str:
+    return (
+        f"[Modus={getattr(session, 'mode', 'safe')}, "
+        f"Denken={'AN' if getattr(session, 'think', True) else 'AUS'}, "
+        f"Modell={getattr(session, 'model', '')}]"
+    )
+
+
+def _tool_name(tool: Any) -> str:
+    if not isinstance(tool, dict):
+        return ""
+    fn = tool.get("function")
+    if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+        return fn["name"]
+    name = tool.get("name")
+    return name if isinstance(name, str) else ""
+
+
+def _deterministic_tools(tools: list[dict] | None) -> list[dict]:
+    """Keep tool definitions in a canonical, deterministic order across calls and handovers."""
+    if not tools:
+        return []
+    from hub._services.chat.bach_tools import TOOLS_FULL, TOOLS_SAFE
+    canonical_order: dict[str, int] = {}
+    for idx, item in enumerate(TOOLS_SAFE):
+        name = _tool_name(item)
+        if name and name not in canonical_order:
+            canonical_order[name] = idx
+    base = len(canonical_order)
+    for idx, item in enumerate(TOOLS_FULL):
+        name = _tool_name(item)
+        if name and name not in canonical_order:
+            canonical_order[name] = base + idx
+    return sorted(
+        tools,
+        key=lambda item: (canonical_order.get(_tool_name(item), 10_000), _tool_name(item)),
+    )
+
+
+def _split_volatile_system_prompt(content: str) -> tuple[str, list[str]]:
+    """Strip volatile status/time/hook sections from a system prompt into late parts."""
+    text = str(content or "")
+    volatile_parts: list[str] = []
+    hook_sep = "\n\n--- MEMORY-HOOK ---\n"
+    if hook_sep in text:
+        text, hook_part = text.split(hook_sep, 1)
+        volatile_parts.insert(0, f"--- MEMORY-HOOK ---\n{hook_part.strip()}")
+    bach_sep = f"\n\n{BACH_CONTEXT_MARKER}\n"
+    if bach_sep in text:
+        text, bach_part = text.split(bach_sep, 1)
+        volatile_parts.insert(0, f"{BACH_CONTEXT_MARKER}\n{bach_part.strip()}")
+    status_matches = [m.group(0).strip() for m in _STATUS_LINE_RE.finditer(text)]
+    if status_matches:
+        text = _STATUS_LINE_RE.sub("", text)
+        volatile_parts = status_matches + volatile_parts
+    return text.rstrip(), volatile_parts
+
+
+def _is_volatile_context_message(message: dict) -> bool:
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return False
+    content = str(message.get("content", "")).strip()
+    if not content:
+        return False
+    return (
+        bool(_STATUS_LINE_RE.match(content))
+        or content.startswith(f"{BACH_CONTEXT_MARKER}\n")
+        or content.startswith("--- MEMORY-HOOK ---\n")
+    )
+
+
 def _resume_handoff_context(original, summary, *, background_task, has_tools,
                             round_num, max_rounds, read_trail: str = ""):
     """Bewahrt die Rolle und setzt genau die aktuellen Laufhinweise ein."""
+    system_messages: list[dict] = []
+    volatile_parts: list[str] = []
+    for message in original:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "system":
+            raw_content = str(message.get("content", ""))
+            if raw_content.startswith("Bisheriger Kontext:"):
+                continue
+            stable_content, extracted_volatile = _split_volatile_system_prompt(raw_content)
+            system_messages.append({**message, "content": stable_content})
+            volatile_parts.extend(extracted_volatile)
+        elif _is_volatile_context_message(message):
+            volatile_parts.append(str(message.get("content", "")).strip())
+
     history = [
         message for message in summary
         if message.get("role") != "system"
         and message.get("content") != SELF_DECOMPOSE_INSTRUCTION
+        and not _is_volatile_context_message(message)
         and not str(message.get("content", "")).startswith(READ_TRAIL_HEADER)
         and not re.fullmatch(
             r"\[Werkzeugrunde \d+(?:/\d+ · noch \d+| · ohne Limit)\]",
@@ -255,7 +361,11 @@ def _resume_handoff_context(original, summary, *, background_task, has_tools,
     ]
     if read_trail:
         history.append({"role": "user", "content": read_trail})
-    messages = [message for message in original if message.get("role") == "system"] + history
+    messages = system_messages + list(history)
+    if volatile_parts:
+        deduped_volatile = list(dict.fromkeys(part for part in volatile_parts if part))
+        if deduped_volatile:
+            messages.append({"role": "user", "content": "\n\n".join(deduped_volatile)})
     if background_task and has_tools:
         messages.append({"role": "user", "content": SELF_DECOMPOSE_INSTRUCTION})
     messages.append({"role": "user", "content": tool_round_counter(round_num, max_rounds)})
@@ -365,7 +475,6 @@ from hub._services.chat.bach_tools import (
     is_safe_write_path,
     run_shell,
     run_shell_restricted,
-    run_argv,
     BLOCKED_PATTERNS,
     SAFE_BASES,
     CMD_TIMEOUT,
@@ -456,11 +565,33 @@ class _SnapshotStoreAdapter:
 
 
 
+# PB-24: a bound worker whose model keeps sending denied tool calls must end with a visible reason.
+MAX_TOOL_CALLS_PER_ANSWER = 16  # measured: 5-6 per answer on the Mac Studio, 07.11.2026
+MAX_TOOL_DENIALS_PER_RUN = 4
+_NON_DENIAL_TOOL_REASONS = frozenset({"resource_not_found", "state_conflict", "no_updates"})
+
+from .http_request_control import (
+    HttpRequestDisconnected, check_http_request, current_http_request,
+)
+
+
+def _http_disconnect_answer(partial=""):
+    text = "HTTP-Anfrage wurde vom aufrufenden Gerät beendet."
+    if partial:
+        text += "\n\n[Teilantwort vor dem Abbruch]\n" + partial
+    return FailedAnswer(text, reason_code="http_disconnect")
+
+
 _SAFE_FAILURE_REASON_CODES = frozenset({
+    "http_disconnect",
     "cloud_call_retry_exhausted",
     "completion_reserve_context_exhausted",
     "handoff_context_too_large",
     "invalid_tool_call",
+    "tool_call_limit",
+    "tool_denial_limit",
+    "tool_denial_repeated",
+    "task_operation_unconfirmed",
     "local_reserve_invalid_policy",
     "local_reserve_unknown_model",
     "local_reserve_unsupported_provider",
@@ -535,7 +666,7 @@ class FailedAnswer(str):
         )
         # Live typed metadata only: never infer retry authority from answer text.
         answer.transient_failure = (
-            "httpx_read_timeout" if transient_failure == "httpx_read_timeout" else None
+            transient_failure if transient_failure in {"httpx_read_timeout", "httpx_connect_error"} else None
         )
         return answer
 
@@ -600,13 +731,46 @@ class FailedAnswer(str):
         from hub._services.chat.local_resource_reserve import LocalReserveError
         if isinstance(exc, LocalReserveError):
             return cls(f"{cls.PREFIX}{safe_message}")
+        cause = getattr(exc, "__cause__", None)
+        if isinstance(cause, BaseException):
+            if isinstance(cause, BackendRequestFailure):
+                detail = normalize_backend_error(getattr(cause, "backend_error", None))
+                if detail is not None and detail["provider"] in ("openrouter", "hermes"):
+                    return cls(f"{cls.PREFIX}{detail['message']}", backend_error=detail)
+                return cls(f"{cls.PREFIX}Anbieterfehler ist nicht verifiziert.")
+            c_reason, c_safe = _local_reserve_failure(cause)
+            if c_reason is not None:
+                return cls(f"{cls.PREFIX}{c_safe}", reason_code=c_reason)
+            if isinstance(cause, LocalReserveError):
+                return cls(f"{cls.PREFIX}{c_safe}")
+        be = normalize_backend_error(getattr(exc, "backend_error", None))
+        if be is None and isinstance(cause, BaseException):
+            be = normalize_backend_error(getattr(cause, "backend_error", None))
+        rc = getattr(exc, "reason_code", None)
+        if not isinstance(rc, str) and isinstance(cause, BaseException):
+            rc = getattr(cause, "reason_code", None)
+        if not isinstance(rc, str):
+            rc = None
+        if be is not None or rc is not None:
+            return cls(
+                f"{cls.PREFIX}{type(exc).__name__}: {exc}".rstrip(": "),
+                backend_error=be,
+                reason_code=rc,
+            )
         try:
             import httpx
         except ImportError:
             transient_failure = None
         else:
-            transient_failure = (
-                "httpx_read_timeout" if isinstance(exc, httpx.ReadTimeout) else None
+            def _httpx_transient(err):
+                return (
+                    "httpx_read_timeout" if isinstance(err, httpx.ReadTimeout)
+                    # Connecting failed: nothing was sent, so nothing can have escaped.
+                    else "httpx_connect_error" if isinstance(err, (httpx.ConnectError, httpx.ConnectTimeout))
+                    else None
+                )
+            transient_failure = _httpx_transient(exc) or (
+                _httpx_transient(cause) if isinstance(cause, BaseException) else None
             )
         return cls(
             f"{cls.PREFIX}{type(exc).__name__}: {exc}".rstrip(": "),
@@ -728,6 +892,11 @@ class ChatSession(_ModuleChatSession):
         self.operator_control: Any = None
         self.worker_handoff: Any = None
         self.resolved_model: str = ""
+        self.resolved_execution_target: str = ""
+        self.resolved_execution_host: str = ""
+        self.resolved_execution_locality: str = "unknown"
+        self.resolved_execution_observed_at: str = ""
+        self.resolved_execution_session_hash: str = ""
         self.worker_task_actions: Any = None
         self.worker_task_binding: Any = None
         self.require_task_binding: bool = False
@@ -804,9 +973,11 @@ class ChatRuntime(_ModuleChatRuntime):
 
     def __init__(self, backend, system_prompt: str = "",
                  bach_app=None, memory_fn=None, injector=None,
-                 session_store=None, agent_operations=None):
+                 session_store=None, agent_operations=None,
+                 base_system_reader=None):
         self.backend = backend
         self.base_system = system_prompt
+        self._base_system_reader = base_system_reader
         self.bach_app = bach_app
         self.memory = memory_fn
         self.injector = injector
@@ -823,6 +994,10 @@ class ChatRuntime(_ModuleChatRuntime):
         self._compute_turn_context = ContextVar(
             f"bach_compute_turn_context_{id(self)}", default=None
         )
+        self._model_warmup_context = ContextVar(
+            f"bach_model_warmup_context_{id(self)}", default=None
+        )
+        self._chat_warmup_lock = threading.Lock()
         self._task_completion_receipts: dict[str, list[int]] = {}
         self._task_completion_receipts_lock = threading.Lock()
         self.max_tool_rounds: int = limit("BACH_MAX_TOOL_ROUNDS")
@@ -1023,19 +1198,41 @@ class ChatRuntime(_ModuleChatRuntime):
                 or getattr(backend, "manages_own_tools", False)):
             return await self._chat_with_compute_turn(backend, *args, **{**kwargs, "model": model})
 
+        def _profile_ttl_invalid_or_expired(profile):
+            if "expires_at" not in profile or profile.get("expires_at") is None:
+                return False
+            raw_expires = profile.get("expires_at")
+            if not isinstance(raw_expires, str) or not raw_expires.strip():
+                return True
+            try:
+                exp_dt = datetime.fromisoformat(raw_expires.strip().replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                return exp_dt <= datetime.now(timezone.utc)
+            except ValueError:
+                return True
+
         def profile_identity():
             from hub._services.chat.slots_config import _worker_configuration
             profile = reader()
             if (not isinstance(profile, dict) or profile.get("id") != session.chat_id
                     or profile.get("enabled", True) is not True
                     or profile.get("type") not in {"continuous", "persistent"}
-                    or profile.get("status") != "running"):
+                    or profile.get("status") != "running"
+                    or _profile_ttl_invalid_or_expired(profile)):
                 return None
             # This is the pure version of this worker's own configuration,
             # including tool grants/mode/budgets. It contains no global catalog
             # version and no mutable nested references to the reader's objects.
             return (profile["id"], profile["type"],
                     _worker_configuration(profile)["configuration_version"])
+
+        entry_profile = reader()
+        if (isinstance(entry_profile, dict)
+                and entry_profile.get("id") == session.chat_id
+                and entry_profile.get("type") in {"continuous", "persistent"}
+                and _profile_ttl_invalid_or_expired(entry_profile)):
+            raise RuntimeError("Cloud-Wiederholung: Worker-TTL abgelaufen oder ungültig")
 
         original_profile = profile_identity()
         if original_profile is None:
@@ -1273,11 +1470,16 @@ class ChatRuntime(_ModuleChatRuntime):
     @staticmethod
     def _messages_for_backend(messages: list[dict]) -> list[dict]:
         """Remove runtime-only status metadata before a provider call."""
-        return [
-            {key: value for key, value in message.items()
-              if key not in (FailedAnswer.STATUS_KEY, "completed_task_ids", "backend_error", "reason_code")}
-            for message in messages
-        ]
+        cleaned: list[dict] = []
+        for message in messages:
+            item = {
+                key: value for key, value in message.items()
+                if key not in (FailedAnswer.STATUS_KEY, "completed_task_ids", "backend_error", "reason_code")
+            }
+            if item.get("role") == "system":
+                item["role"] = "user"
+            cleaned.append(item)
+        return cleaned
 
     @staticmethod
     def _messages_for_store(messages: list[dict]) -> list[dict]:
@@ -1332,7 +1534,10 @@ class ChatRuntime(_ModuleChatRuntime):
             log.warning("Chat-Persistenz konnte nicht geschrieben werden: %s", exc)
 
     def _persist_session(self, chat_id: str, session: ChatSession) -> None:
+        http_request = current_http_request()
         if self.session_store is None:
+            if http_request is not None:
+                raise RuntimeError("HTTP-Transkript hat keinen dauerhaften Speicher")
             return
         try:
             name = _session_name(chat_id, session)
@@ -1344,6 +1549,8 @@ class ChatRuntime(_ModuleChatRuntime):
             self._persistence_error = None
         except Exception as exc:
             self._persistence_error = str(exc)
+            if http_request is not None:
+                raise RuntimeError("HTTP-Transkript konnte nicht dauerhaft gespeichert werden") from exc
             if getattr(session, "profile_binding", None) is not None:
                 self.sessions.pop(chat_id, None)
                 raise RuntimeError("Profiltranskript konnte nicht dauerhaft gespeichert werden") from exc
@@ -1593,6 +1800,53 @@ class ChatRuntime(_ModuleChatRuntime):
             return False
         return hostname in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
 
+    @classmethod
+    def _record_resolved_execution(cls, session, backend, model, chat_id: str) -> None:
+        """Record the selected backend at the live inference boundary, never from profile config."""
+        from hub._services.llm.model_backend import backend_identifier
+
+        try:
+            backend_id = backend_identifier(backend) or str(getattr(backend, "backend_id", "") or "").lower()
+        except Exception:  # Runtime classification must never prevent an inference call.
+            backend_id = str(getattr(backend, "backend_id", "") or "").lower()
+        selected_model = str(model or "").strip()
+        target = f"{backend_id}:{selected_model}" if backend_id and selected_model else ""
+        cloud_model = selected_model.lower().endswith(":cloud")
+        hostname = ""
+        base_url = getattr(backend, "base_url", None)
+        if isinstance(base_url, str):
+            try:
+                hostname = urllib.parse.urlsplit(base_url).hostname or ""
+            except ValueError:
+                hostname = ""
+        loopback_endpoint = hostname in {"localhost", "0.0.0.0"}
+        if hostname and not loopback_endpoint:
+            try:
+                loopback_endpoint = ipaddress.ip_address(hostname).is_loopback
+            except ValueError:
+                pass
+        # OpenAI-compatible providers can point at a local vLLM or other
+        # loopback service. Keep compute admission's narrower Ollama/LM
+        # Studio rule, but report the resolved endpoint's actual locality.
+        local_endpoint = (cls._uses_local_compute(backend) or loopback_endpoint) and not cloud_model
+        known_external = backend_id in {"claude", "codex", "openrouter", "anthropic", "openai", "google", "gemini"}
+        locality = ("local" if local_endpoint else "external" if cloud_model or known_external or hostname or
+                    backend_id in {"ollama", "lmstudio"} else "unknown")
+        host = "unknown"
+        if local_endpoint:
+            host = platform.node() or "unknown"
+        elif cloud_model:
+            host = (backend_id if backend_id.endswith("-cloud") else f"{backend_id}-cloud") if backend_id else "cloud"
+        else:
+            host = backend_id if known_external else hostname or "unknown"
+
+        observed_at = datetime.now(timezone.utc).isoformat()
+        session.resolved_execution_target = target
+        session.resolved_execution_host = host
+        session.resolved_execution_locality = locality
+        session.resolved_execution_observed_at = observed_at
+        session.resolved_execution_session_hash = hashlib.sha256(str(chat_id).encode("utf-8")).hexdigest()
+
     @staticmethod
     def _process_priority(chat_id: str, requested: str | None) -> str:
         if requested in {"foreground", "background"}:
@@ -1712,9 +1966,13 @@ class ChatRuntime(_ModuleChatRuntime):
                     and slot.get("model") == model
                     and slot.get("type") == "continuous"
                     and slot.get("enabled") is True)
-        # Only the pre-queue Buddha warmup may request the monitored cold start.
-        extra = ({"cold_start": True}
-                 if session is not None and getattr(session, "_buddha_cold_start", False) else {})
+        # Capability is bound to this exact task/caller/target, never a session flag.
+        warmup = self._active_model_warmup(backend, model, chat_id)
+        if warmup is not None:
+            problem = warmup["check"]()
+            if problem:
+                raise RuntimeError(problem)
+        extra = {"cold_start": True} if warmup is not None and warmup["allow_cold"] else {}
         receipt = (await probe(backend, model, reuse_running_server=True, **extra)
                    if reuse_running_server else await probe(backend, model, **extra))
         try:
@@ -1734,6 +1992,346 @@ class ChatRuntime(_ModuleChatRuntime):
             receipt, binding=binding, require_model_socket=require_socket)
         require_retryable(receipt)
         return receipt, binding
+
+    def _active_model_warmup(self, backend, model, chat_id):
+        grant = self._model_warmup_context.get()
+        if (grant is not None and grant["task"] is asyncio.current_task()
+                and grant["backend"] is backend and grant["model"] == model
+                and grant["chat_id"] == str(chat_id)):
+            return grant
+        return None
+
+    def _chat_warmup_guard(self, backend, model, *, chat_id, slot_reader, session=None,
+                           stop_event=None):
+        """Pin a native interactive profile and registry identity without mutating it."""
+        from hub._services.chat.slots_config import CORE_EDITABLE_FIELDS
+        from hub._services.chat.model_sockets import model_binding_for_call, profile_backend_matches
+
+        if not callable(slot_reader) or str(chat_id).startswith(("worker-", "agent:", "idle")):
+            raise RuntimeError("slot_unverified")
+        slot = slot_reader()
+        if (not isinstance(slot, dict) or slot.get("id") != "buddha_chat"
+                or slot.get("enabled") is not True or slot.get("model") != model
+                or not profile_backend_matches(slot.get("backend"), backend, model)
+                or not self._uses_local_compute(backend) or str(model).endswith(":cloud")):
+            raise RuntimeError("slot_changed")
+        keys = set(CORE_EDITABLE_FIELDS) | {"id", "enabled"}
+        pinned_slot = {key: copy.deepcopy(slot.get(key)) for key in keys}
+
+        def binding():
+            value = model_binding_for_call(
+                chat_id, "ollama", model, agent_id=slot["id"],
+                require_config=getattr(self, "require_model_socket_config", False))
+            return {k: v for k, v in value.items() if k != "configuration_version"} if value else None
+
+        pinned_binding = binding()
+
+        def check():
+            try:
+                if stop_event is not None and stop_event.is_set():
+                    return "stopped"
+                current = slot_reader()
+                if not isinstance(current, dict) or {
+                        key: current.get(key) for key in keys} != pinned_slot:
+                    return "slot_changed"
+                if session is not None:
+                    if self.sessions.get(str(chat_id)) is not session:
+                        return "session_changed"
+                    if (getattr(session, "worker_task_binding", None) is not None
+                            or getattr(session, "require_task_binding", False)):
+                        return "task_bound"
+                if binding() != pinned_binding:
+                    return "binding_changed"
+                from hub.compute_lock import get_fackel_preference
+                if get_fackel_preference(migrate=False) != "ollama":
+                    return "fackel_compute"
+                if self.compute_gate is not None and self.compute_gate(backend):
+                    return "compute_locked"
+            except Exception:
+                return "slot_unverified"
+            return None
+        return check
+
+    async def probe_chat_cold_start(self, backend, model, *, chat_id, slot_reader):
+        """GET-safe eligibility, including this process's cooldown; never create a session."""
+        from hub._services.chat.local_resource_reserve import probe
+        from hub._services.chat.local_model_admission import compose_admission_receipt
+        from hub._services.chat.model_sockets import model_binding_for_call
+
+        try:
+            check = self._chat_warmup_guard(
+                backend, model, chat_id=chat_id, slot_reader=slot_reader,
+                session=self.sessions.get(str(chat_id)))
+            problem = check()
+            if problem:
+                return {"state": problem, "admitted": False}
+            receipt = await probe(backend, model, cold_start=True)
+            binding = model_binding_for_call(
+                chat_id, "ollama", model, agent_id="buddha_chat",
+                require_config=getattr(self, "require_model_socket_config", False))
+            receipt = compose_admission_receipt(
+                receipt, binding=binding,
+                require_model_socket=getattr(self, "require_model_socket_config", False))
+            problem = check()
+            if problem:
+                return {"state": problem, "admitted": False}
+            return receipt
+        except Exception:
+            return {"state": "slot_unverified", "admitted": False}
+
+    async def warm_chat_ollama_model(self, backend, model, *, chat_id, slot_reader,
+                                     stop_event=None, deadline=None):
+        """A send-triggered empty warmup; no user prompt or transcript is accepted here."""
+        began = time.monotonic()
+        deadline = min(deadline if deadline is not None else began + 300.0, began + 300.0)
+        if not self._chat_warmup_lock.acquire(blocking=False):
+            return {"state": "warmup_busy"}
+        gate = self._chat_turn_gate(chat_id)
+        entered = False
+        token = None
+        try:
+            eligibility = await self.probe_chat_cold_start(
+                backend, model, chat_id=chat_id, slot_reader=slot_reader)
+            if eligibility.get("admitted") is not True:
+                return {"state": "capacity_wait"}
+            cold_gate = eligibility.get("cold_start")
+            if isinstance(cold_gate, dict):
+                deadline = min(deadline, began + cold_gate["max_load_seconds"])
+            # Block destructive clear/fork while loading, without granting any other turn
+            # this request's capability. Queue time consumes the foreground budget.
+            await self._enter_profile_turn(gate, deadline=deadline)
+            entered = True
+            session = self.get_session(chat_id)
+            check = self._chat_warmup_guard(
+                backend, model, chat_id=chat_id, slot_reader=slot_reader,
+                session=session, stop_event=stop_event)
+            problem = check()
+            if problem:
+                return {"state": problem}
+            token = self._compute_turn_context.set((str(chat_id), "foreground"))
+            result = await self._warm_ollama_model(
+                backend, model, chat_id=chat_id, check=check, deadline=deadline)
+            if result.get("state") not in {"loaded", "resident"}:
+                return result
+            # The call-scoped capability was reset by _warm_ollama_model before
+            # this ordinary admission. A loaded model must pass normally now.
+            problem = check()
+            if problem:
+                return {"state": problem}
+            if time.monotonic() >= deadline:
+                return {"state": "warmup_timeout"}
+            receipt, _binding = await self.prepare_inference_call(backend, model, chat_id=chat_id)
+            if time.monotonic() >= deadline:
+                return {"state": "warmup_timeout"}
+            if not isinstance(receipt, dict) or receipt.get("admitted") is not True:
+                return {"state": "capacity_wait"}
+            return {**result, "_deadline": deadline}
+        except TimeoutError:
+            return {"state": "warmup_timeout"}
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return {"state": "slot_unverified"}
+        finally:
+            if token is not None:
+                self._compute_turn_context.reset(token)
+            if entered:
+                self._leave_chat_turn(gate)
+            self._chat_warmup_lock.release()
+
+    async def _warm_ollama_model(self, backend, model, *, chat_id, check, deadline=None):
+        """Common supervised loader for native Always-On and interactive wrappers."""
+        began = time.monotonic()
+        grant = {"task": asyncio.current_task(), "backend": backend, "model": model,
+                 "chat_id": str(chat_id), "allow_cold": True, "started": False,
+                 "result": None, "deadline": deadline}
+        def bounded_check():
+            if deadline is not None and time.monotonic() >= deadline:
+                return "warmup_timeout"
+            problem = check()
+            if problem:
+                return problem
+            if not grant["started"] and time.monotonic() - began > 900.0:
+                return "queue_wait_exceeded"
+            return None
+        grant["check"] = bounded_check
+        token = self._model_warmup_context.set(grant)
+        try:
+            receipt, _binding = await self.prepare_inference_call(backend, model, chat_id=chat_id)
+            problem = bounded_check()
+            if problem:
+                return {"state": problem}
+            if not isinstance(receipt, dict) or receipt.get("state") == "external_target":
+                return {"state": "not_local"}
+            if receipt.get("admitted") is not True:
+                return {"state": "capacity_wait"}
+            if receipt.get("capacity_basis") == "resident_model":
+                return {"state": "resident"}
+            # A later re-probe may revoke, but never add unmonitored cold privilege.
+            grant["allow_cold"] = isinstance(receipt.get("cold_start"), dict)
+            await self._chat_with_compute_turn(backend, [], model=model, think=False)
+            return grant["result"] or {"state": "model_wait"}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if isinstance(grant.get("result"), dict) and grant["result"].get("state") in {"resource_recovery_hold", "resource_load_aborted"}:
+                return grant["result"]
+            problem = bounded_check()
+            return {"state": problem or (
+                "capacity_wait" if str(exc) == "buddha_warmup_capacity_wait" else "model_wait")}
+        finally:
+            self._model_warmup_context.reset(token)
+
+    async def _supervised_warmup_dispatch(self, dispatch, receipt, grant):
+        """Keep dispatch, final observation and abort cleanup under the same OS owner.
+
+        The backend coroutine stays in the owner task. monitor_load observes a
+        completion Future; cancelling it interrupts that task, not a new dispatch
+        task with copied HostInferenceGate credentials.
+        """
+        from hub._services.chat.buddha_cold_start import (
+            monitor_load, record_observation, resident_footprint, start_cooldown,
+            unload_exact_model)
+        gate = receipt.get("cold_start")
+        if isinstance(gate, dict) and grant["deadline"] is not None:
+            remaining = grant["deadline"] - time.monotonic()
+            if remaining <= 0:
+                grant["result"] = {"state": "warmup_timeout"}
+                return None
+            gate = {**gate, "max_load_seconds": min(gate["max_load_seconds"], remaining)}
+        owner = asyncio.current_task()
+        outcome = asyncio.get_running_loop().create_future()
+        interrupted = False
+        grant["started"] = True
+        stats = {}
+
+        def interrupt_owner(completion):
+            if completion.cancelled() and not owner.done() and not owner.cancelling():
+                owner.cancel()
+        outcome.add_done_callback(interrupt_owner)
+
+        async def observe():
+            if isinstance(gate, dict):
+                return await monitor_load(
+                    outcome, gate, hard_floor_bytes=gate["hard_floor_bytes"],
+                    check=grant["check"], stats=stats)
+            while not outcome.done():
+                await asyncio.wait({outcome}, timeout=0.1)
+                problem = grant["check"]()
+                if problem:
+                    outcome.cancel()
+                    return None, problem
+            try:
+                return outcome.result(), None
+            except (asyncio.CancelledError, Exception):
+                return None, "load_error:model_wait"
+
+        async def settle(task):
+            nonlocal interrupted
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    interrupted = True
+            return task.result()
+
+        observer = asyncio.create_task(observe())
+        try:
+            try:
+                from hub._services.chat.resource_load_transport import staged_warmup_transport
+                with staged_warmup_transport(grant) as load_transport:
+                    if grant.get("resource_load_ticket") is not None:
+                        grant["resource_load_check"]()
+                    result = await dispatch()
+                if not outcome.done():
+                    outcome.set_result(result)
+            except asyncio.CancelledError:
+                # A cancelled completion is monitor-owned; all other cancellation
+                # remains external and must propagate after cleanup settles.
+                interrupted = not outcome.cancelled()
+                if not outcome.done():
+                    outcome.cancel()
+            except Exception as exc:
+                if not outcome.done():
+                    outcome.set_exception(exc)
+            result, reason = await settle(observer)
+            reason = reason or grant["check"]()
+            if (not reason and ((isinstance(result, dict) and result.get("error"))
+                                or FailedAnswer.looks_like(result))):
+                reason = "load_error:model_wait"
+            if interrupted:
+                reason = reason or "stopped"
+            if reason:
+                cleaned = None
+                if grant.get("resource_load_ticket") is not None:
+                    # Ocean settles the exact staged attempt after this owner is
+                    # returned. Its GuardedModelPort requires terminal transport,
+                    # process identity, ACK and absence; no legacy unload here.
+                    if isinstance(gate, dict):
+                        start_cooldown()
+                elif isinstance(gate, dict):
+                    # Reuse watchdog intent format: an unverified unload leaves
+                    # the existing host gate fail-closed, including across restart.
+                    from hub._services.chat.host_inference_gate import HostInferenceGate
+                    from tools.maintenance.memory_pressure_unload_guard import record_intent, sync_directory
+                    root = HostInferenceGate().root
+                    pending = record_intent(root, grant["model"], gate["digest"])
+                    intent = pending.read_bytes()
+                    cleaned = await settle(asyncio.create_task(unload_exact_model(
+                        getattr(grant["backend"], "base_url", ""), grant["model"], gate["digest"])))
+                    if cleaned and pending.read_bytes() == intent:
+                        pending.unlink()
+                        sync_directory(root)
+                    if reason not in {"stopped", "stop_unverified", "slot_unverified", "slot_changed",
+                                      "session_changed", "binding_changed", "task_bound",
+                                      "fackel_unverified", "fackel_compute", "compute_locked"}:
+                        start_cooldown()
+                if interrupted:
+                    raise asyncio.CancelledError
+                # Consume only the cancellation initiated by our monitor.
+                if outcome.cancelled() and owner.cancelling():
+                    owner.uncancel()
+                if reason.startswith("load_error:"):
+                    state = reason.split(":", 1)[1]
+                elif reason in {"stopped", "stop_unverified", "slot_unverified", "slot_changed",
+                                "session_changed", "binding_changed", "task_bound",
+                                "fackel_unverified", "fackel_compute", "compute_locked", "warmup_timeout"}:
+                    state = reason
+                else:
+                    state = "cold_start_aborted"
+                grant["result"] = {"state": state, "cleanup_verified": cleaned}
+                if state == "cold_start_aborted":
+                    grant["result"]["reason"] = reason
+                    if isinstance(gate, dict):
+                        grant["result"]["baseline"] = gate["baseline"]
+                return result
+            if isinstance(gate, dict):
+                try:
+                    footprint = await resident_footprint(
+                        getattr(grant["backend"], "base_url", ""), grant["model"], gate["digest"])
+                    grant["result"] = {"state": "loaded", "observation": record_observation(
+                        grant["model"], gate["digest"], getattr(grant["backend"], "num_ctx", None),
+                        stats, gate["baseline"], footprint)}
+                except Exception:
+                    log.warning("Buddha-Ladebeobachtung konnte nicht gespeichert werden")
+            if grant.get("resource_load_ticket") is not None:
+                from hub._services.chat.host_inference_gate import HostInferenceGate
+                held = HostInferenceGate.current_owner()._check_owned_record()
+                if (load_transport is None or not load_transport.confirmed
+                        or "dispatch_pending" in held.record):
+                    raise RuntimeError("resource_model_dispatch_unconfirmed")
+                grant["resource_load_ticket"]["transport_terminal"] = True
+            grant["result"] = grant["result"] or {"state": "loaded"}
+            return result
+        finally:
+            outcome.remove_done_callback(interrupt_owner)
+            # No observer or sampler is allowed to outlive the OS owner.
+            if not observer.done():
+                observer.cancel()
+                try:
+                    await settle(observer)
+                except asyncio.CancelledError:
+                    pass
 
     async def warm_buddha_ollama_model(self, backend, model, *, slot_reader, stop_event=None):
         """Load Buddha's exact local model before its first queue claim.
@@ -1805,111 +2403,9 @@ class ChatRuntime(_ModuleChatRuntime):
                 return {"state": problem}
 
             session._buddha_warmup_guard = check_warmup_binding
-            session._buddha_warmup_no_wait = True
-            session._buddha_cold_start = True
             context_token = self._compute_turn_context.set((worker_id, "background"))
-
-            try:
-                receipt, _binding = await self.prepare_inference_call(
-                    backend, model, chat_id=worker_id)
-            except Exception as exc:
-                problem = check_warmup_binding()
-                fallback = "capacity_wait" if str(exc) == "buddha_warmup_capacity_wait" else "model_wait"
-                return {"state": problem or fallback}
-
-            problem = check_warmup_binding()
-            if problem:
-                return {"state": problem}
-            if not isinstance(receipt, dict) or receipt.get("state") == "external_target":
-                return {"state": "not_local"}
-            if receipt.get("admitted") is not True:
-                return {"state": "capacity_wait"}
-            if receipt.get("capacity_basis") == "resident_model":
-                return {"state": "resident"}
-
-            load_started = asyncio.Event()
-            session._buddha_load_started = load_started
-            warmup = asyncio.create_task(self._chat_with_compute_turn(
-                backend, [], model=model, think=False))
-            gate = receipt.get("cold_start")
-            if not isinstance(gate, dict):
-                # No gate on the outer receipt: inner re-probes must not open one,
-                # otherwise a later gate would load without monitoring.
-                session._buddha_cold_start = False
-            if isinstance(gate, dict):
-                from hub._services.chat.buddha_cold_start import (
-                    monitor_load, record_observation, resident_footprint, start_cooldown,
-                    unload_exact_model)
-
-                load_stats = {}
-                try:
-                    _, reason = await monitor_load(
-                        warmup, gate, hard_floor_bytes=gate["hard_floor_bytes"],
-                        check=check_warmup_binding, stats=load_stats, load_started=load_started)
-                except asyncio.CancelledError:
-                    await asyncio.shield(unload_exact_model(
-                        getattr(backend, "base_url", ""), model, gate["digest"]))
-                    raise
-                if reason is not None:
-                    # Cleanup is only claimed once /api/ps no longer lists the model;
-                    # nothing is unloaded when the model call was never dispatched.
-                    cleaned = (await asyncio.shield(unload_exact_model(
-                        getattr(backend, "base_url", ""), model, gate["digest"]))
-                        if load_started.is_set() else None)
-                    if reason.startswith("load_error:") or reason not in {
-                            "stopped", "stop_unverified", "slot_unverified", "slot_changed",
-                            "task_bound", "fackel_unverified", "fackel_compute"}:
-                        start_cooldown()
-                    if reason.startswith("load_error:"):
-                        return {"state": reason.split(":", 1)[1], "cleanup_verified": cleaned}
-                    if reason in {"stopped", "stop_unverified", "slot_unverified", "slot_changed",
-                                  "task_bound", "fackel_unverified", "fackel_compute"}:
-                        return {"state": reason, "cleanup_verified": cleaned}
-                    return {"state": "cold_start_aborted", "reason": reason,
-                            "cleanup_verified": cleaned, "baseline": gate["baseline"]}
-            else:
-                while not warmup.done():
-                    await asyncio.wait({warmup}, timeout=0.1)
-                    problem = check_warmup_binding()
-                    if problem:
-                        warmup.cancel()
-                        try:
-                            await warmup
-                        except asyncio.CancelledError:
-                            pass
-                        except Exception:
-                            pass
-                        return {"state": problem}
-            try:
-                result = warmup.result()
-            except Exception as exc:
-                problem = check_warmup_binding()
-                fallback = "capacity_wait" if str(exc) == "buddha_warmup_capacity_wait" else "model_wait"
-                return {"state": problem or fallback}
-            problem = check_warmup_binding()
-            if problem:
-                if isinstance(gate, dict):
-                    # A stop or binding change right after a monitored load: unload it too.
-                    return {"state": problem, "cleanup_verified": await asyncio.shield(
-                        unload_exact_model(getattr(backend, "base_url", ""), model, gate["digest"]))}
-                return {"state": problem}
-            if (isinstance(result, dict) and result.get("error")) or FailedAnswer.looks_like(result):
-                if isinstance(gate, dict):
-                    start_cooldown()
-                    return {"state": "model_wait", "cleanup_verified": await asyncio.shield(
-                        unload_exact_model(getattr(backend, "base_url", ""), model, gate["digest"]))}
-                return {"state": "model_wait"}
-            if isinstance(gate, dict):
-                # Measured, not credited: a later start still needs its own admission.
-                try:
-                    footprint = await resident_footprint(
-                        getattr(backend, "base_url", ""), model, gate["digest"])
-                    return {"state": "loaded", "observation": record_observation(
-                        model, gate["digest"], getattr(backend, "num_ctx", None),
-                        load_stats, gate["baseline"], footprint)}
-                except Exception:
-                    log.warning("Buddha-Ladebeobachtung konnte nicht gespeichert werden")
-            return {"state": "loaded"}
+            return await self._warm_ollama_model(
+                backend, model, chat_id=worker_id, check=check_warmup_binding)
         finally:
             if context_token is not None:
                 self._compute_turn_context.reset(context_token)
@@ -2000,14 +2496,9 @@ class ChatRuntime(_ModuleChatRuntime):
         except Exception:  # noqa: BLE001 -- malformed persisted proof fails closed
             return None
 
-        capacity_fields = {
-            "schema", "state", "admitted", "enforced", "retryable", "checked_at",
-            "policy_version", "model", "wait_seconds", "poll_seconds",
-            "memory_total_bytes", "memory_available_bytes", "memory_required_bytes",
-            "disk_free_bytes", "disk_reserve_bytes", "weight_request_bytes",
-            "resident_weight_credit", "capacity_basis",
-        }
-        if set(receipt) != capacity_fields | {"local_admission"}:
+        from hub._services.chat import local_resource_reserve
+
+        if not local_resource_reserve.valid_capacity_receipt_shape(receipt, extra={"local_admission"}):
             return None
         admission = receipt.get("local_admission")
         if (not isinstance(admission, dict)
@@ -2050,11 +2541,11 @@ class ChatRuntime(_ModuleChatRuntime):
             return []
         tools = self._granted_worker_tools(session, backend)
         if completion_reserve:
-            return _completion_reserve_tools(tools, session.worker_task_binding)
+            return _deterministic_tools(_completion_reserve_tools(tools, session.worker_task_binding))
         grants = _effective_tool_grants(session)
         if grants is not None and REQUEST_TOOLS in grants:
-            return on_demand_tools(tools, getattr(session, "requested_tool_groups", ()))
-        return tools
+            return _deterministic_tools(on_demand_tools(tools, getattr(session, "requested_tool_groups", ())))
+        return _deterministic_tools(tools)
 
     def _granted_worker_tools(self, session, backend) -> list[dict]:
         """Every tool the bound session's live mode and allowed_tools grant."""
@@ -2069,7 +2560,13 @@ class ChatRuntime(_ModuleChatRuntime):
             allowed_tools=_effective_tool_grants(session),
             agent_operations=self.agent_operations,
         )
-        return provider.get_tools(session.mode)
+        tools = provider.get_tools(session.mode)
+        if _effective_tool_grants(session) is None:
+            # Without explicit grants every write is refused (require_write_grant);
+            # offering those tools anyway made Buddha file 199 "Rest:" tasks (PB-1).
+            from hub._services.chat.worker_write_guard import is_write_tool
+            tools = [tool for tool in tools if not is_write_tool(tool["function"]["name"])]
+        return _deterministic_tools(tools)
 
     def _request_tool_group(self, session, backend, arguments) -> str:
         """Meta tool: open one group from the next round, only within allowed_tools."""
@@ -2087,8 +2584,17 @@ class ChatRuntime(_ModuleChatRuntime):
         """Hold the local-compute gate for one model call, then yield to waiters."""
         tool_rounds_enabled = kwargs.pop("_tool_rounds_enabled", None)
         completion_reserve = kwargs.pop("_completion_reserve", False)
+        capture_http_partial = kwargs.pop("_http_capture_partial", True)
         turn_context = self._compute_turn_context.get()
+        warmup = self._active_model_warmup(
+            backend, kwargs.get("model"),
+            turn_context[0] if turn_context else None)
         def check_binding():
+            check_http_request()
+            if warmup is not None:
+                problem = warmup["check"]()
+                if problem:
+                    raise RuntimeError(problem)
             if turn_context:
                 session = self.get_session(turn_context[0])
                 if (getattr(session, "worker_task_binding", None) is not None
@@ -2120,6 +2626,22 @@ class ChatRuntime(_ModuleChatRuntime):
                         )
         check_binding()
         session = self.get_session(turn_context[0]) if turn_context else None
+        if session is not None and turn_context:
+            resolved_model = kwargs.get("model")
+            if not resolved_model:
+                get_default_model = getattr(backend, "get_default_model", None)
+                if callable(get_default_model):
+                    try:
+                        resolved_model = get_default_model()
+                    except Exception:
+                        resolved_model = ""
+            try:
+                self._record_resolved_execution(
+                    session, backend, resolved_model, str(turn_context[0])
+                )
+            except Exception as exc:
+                # Runtime evidence is advisory; it must never block the model call.
+                log.debug("Skipping resolved execution projection (%s)", type(exc).__name__)
         binding = getattr(session, "worker_task_binding", None)
         dispatch_binding = binding
         def mark_model_dispatch():
@@ -2190,9 +2712,11 @@ class ChatRuntime(_ModuleChatRuntime):
 
                     # Logical call digest after the budget hint/tools were built.
                     request_sha256 = model_request_digest()
+                    pinned_model_value = getattr(backend, "_free_pin_model", None)
                     handle = call_binding.begin_model_execution(
                         backend_id=backend_identifier(backend),
-                        requested_model=kwargs.get("model") or backend.get_default_model(),
+                        requested_model=kwargs.get("model") or pinned_model_value or backend.get_default_model(),
+                        pinned_model=pinned_model_value,
                         slot_id=session.chat_id, request_sha256=request_sha256,
                         route_sha256=dispatch_route["route_sha256"] if dispatch_route else None,
                     )
@@ -2302,7 +2826,23 @@ class ChatRuntime(_ModuleChatRuntime):
                                     pass
                     else:
                         mark_model_dispatch()
-                        result = await backend.chat(*args, **kwargs)
+                        http_request = check_http_request()
+                        if http_request is None:
+                            result = await backend.chat(*args, **kwargs)
+                        else:
+                            instrumented = type(backend) is OllamaBackend
+                            call_kwargs = dict(kwargs)
+                            http_request.provider_start()
+                            if instrumented:
+                                call_kwargs["cancel_event"] = http_request.cancel_event
+                                call_kwargs["lifecycle_observer"] = http_request.observe
+                            result = await backend.chat(*args, **call_kwargs)
+                            http_request.provider_returned(
+                                result, instrumented=instrumented,
+                                capture_partial=capture_http_partial)
+                            if http_request.stop_event.is_set():
+                                result = {**result, "error": "HTTP-Anfrage wurde beendet",
+                                          "reason_code": "http_disconnect", "tool_calls": None}
             except BaseException as exc:
                 if handle is not None:
                     try:
@@ -2363,9 +2903,19 @@ class ChatRuntime(_ModuleChatRuntime):
                 raise RuntimeError("Abschlussreserve kann Backend-eigene Werkzeuge nicht begrenzen")
             agent_kwargs = {"agent_operations": self.agent_operations} if self.agent_operations is not None else {}
             return await dispatch_model_call(bound=True, agent_kwargs=agent_kwargs)
+        from hub._services.llm.model_backend import backend_identifier
+
+        if backend_identifier(backend) == "mlx-qwen":
+            kwargs["priority"] = turn_context[1] if turn_context else "foreground"
+            kwargs["check_ready"] = check_binding
+            return await dispatch_model_call()
         if not self._uses_local_compute(backend):
             return await dispatch_model_call()
         selected_model = kwargs.get("model") or backend.get_default_model()
+        if os.environ.get("BACH_RESOURCE_BROKER_CONFIG"):
+            # Bind the actual dispatch argument to the model whose profile is
+            # admitted, even if a mutable backend default changes while waiting.
+            kwargs["model"] = selected_model
 
         chat_id, priority = turn_context or ("runtime", "foreground")
         from hub._services.chat.host_inference_gate import HostInferenceGate
@@ -2413,113 +2963,134 @@ class ChatRuntime(_ModuleChatRuntime):
                     or current_version != policy_version):
                 raise LocalReserveError("Lokale Ressourcenfreigabe: resource_policy_changed")
 
-        try:
-            while True:
-                check_binding()
-                receipt, _ = await self.prepare_inference_call(
-                    backend, selected_model, chat_id=chat_id if turn_context else None)
-                if receipt is None:
-                    return await dispatch_model_call()
-                if not policy_bound:
-                    policy_version = receipt.get("policy_version")
-                    policy_bound = True
-                check_reserve_policy(receipt)
-                check_binding()
-                if receipt["state"] == "external_target":
-                    with self._local_resource_waiters_lock:
-                        self._local_resource_waiters.pop(chat_id, None)
-                    return await dispatch_model_call()
-                require_retryable(receipt)
-                binding = getattr(session, "worker_task_binding", None) if session is not None else None
-                pre_effect_receipt = self._persistent_core_pre_effect_reserve_receipt(
-                    session=session, binding=binding, backend=backend, model=selected_model,
-                    priority=priority, receipt=receipt,
-                )
-                if pre_effect_receipt is not None:
-                    control = getattr(session, "_persistent_core_model_call_control", None)
-                    session._local_reserve_failure_receipt = pre_effect_receipt
-                    session._local_reserve_failure_binding = binding
-                    session._local_reserve_failure_control = control
-                    session._local_reserve_failure_reason_code = (
-                        "local_reserve_reserve_wait_lease_return_required"
-                    )
-                    raise LocalReserveError(
-                        "Lokale Ressourcenfreigabe: reserve_wait_lease_return_required"
-                    )
-                if receipt["admitted"]:
-                    model_binding = check_model_binding()
-                    target = ({key: model_binding[key] for key in
-                              ("socket_id", "binding_id", "agent_id", "backend", "model")}
-                              if model_binding is not None else None)
-                    async with HostInferenceGate().turn(chat_id, priority, model_target=target, **guard):
-                        # Resource availability can change while we waited for
-                        # the existing host owner. Recheck under that owner.
-                        receipt, _ = await self.prepare_inference_call(
-                            backend, selected_model, chat_id=chat_id if turn_context else None)
-                        if receipt is None:
-                            raise RuntimeError("model_socket_target_changed")
-                        check_reserve_policy(receipt)
-                        check_binding()
-                        require_retryable(receipt)
-                        if receipt["admitted"] and receipt["state"] != "external_target":
-                            current_binding = check_model_binding()
-                            if binding_identity(current_binding) != binding_identity(model_binding):
-                                raise RuntimeError("model_socket_binding_changed")
-                            await self._enter_compute_turn(self._compute_turn_gate, chat_id, priority, **guard)
-                            try:
-                                check_binding()
-                                if binding_identity(check_model_binding()) != binding_identity(model_binding):
-                                    raise RuntimeError("model_socket_binding_changed")
-                                check_reserve_policy(receipt)
-                                with self._local_resource_waiters_lock:
-                                    self._local_resource_waiters.pop(chat_id, None)
-                                load_signal = getattr(session, "_buddha_load_started", None) if session is not None else None
-                                if load_signal is not None:
-                                    load_signal.set()
-                                return await dispatch_model_call()
-                            finally:
-                                self._leave_compute_turn(self._compute_turn_gate)
+        from hub._services.chat.resource_host_client import resource_model_turn
+        # Classify the actual target before requesting local ownership: even a
+        # loopback Ollama endpoint can proxy a metadata-confirmed cloud alias.
+        # Local grants still precede inference.lock, and end_turn follows its
+        # release. The owner always takes a fresh reserve observation below.
+        async with AsyncExitStack() as resources:
+            broker_entered = False
+            try:
+                while True:
+                    check_binding()
+                    receipt, _ = await self.prepare_inference_call(
+                        backend, selected_model, chat_id=chat_id if turn_context else None)
+                    check_binding()
+                    if receipt is None:
+                        return await dispatch_model_call()
+                    if not policy_bound:
+                        policy_version = receipt.get("policy_version")
+                        policy_bound = True
+                    check_reserve_policy(receipt)
+                    check_binding()
                     if receipt["state"] == "external_target":
-                        # An alias may have changed while waiting. External
-                        # inference runs only after returning the host owner.
-                        check_binding()
-                        check_reserve_policy(receipt)
                         with self._local_resource_waiters_lock:
                             self._local_resource_waiters.pop(chat_id, None)
                         return await dispatch_model_call()
-                # The host owner has been returned before reserve polling.
-                # We stay at this model-call boundary: previous tools and the
-                # task/session context are not replayed or reset.
-                if session is not None and getattr(session, "_buddha_warmup_no_wait", False):
-                    raise RuntimeError("buddha_warmup_capacity_wait")
-                with self._local_resource_waiters_lock:
-                    self._local_resource_waiters[chat_id] = dict(receipt)
-                if deadline is None:
-                    deadline = time.monotonic() + receipt["wait_seconds"]
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    if session is not None and (getattr(session, "worker_task_binding", None) is not None
-                            or getattr(session, "worker_slot_reader", None) is not None):
-                        fields = (
-                            "schema", "state", "admitted", "enforced", "retryable", "checked_at",
-                            "policy_version", "model", "wait_seconds", "poll_seconds",
-                            "memory_total_bytes", "memory_available_bytes",
-                            "memory_required_bytes", "disk_free_bytes", "disk_reserve_bytes",
-                            "weight_request_bytes", "resident_weight_credit", "capacity_basis",
+                    require_retryable(receipt)
+                    if not broker_entered:
+                        broker_ready = await resources.enter_async_context(resource_model_turn(
+                            backend, selected_model, chat_id, priority,
+                            check_ready=check_local_ready,
+                            **({"warmup": warmup} if warmup is not None else {})))
+                        guard["check_ready"] = broker_ready or check_local_ready
+                        broker_entered = True
+                    guard["check_ready"]()
+                    binding = getattr(session, "worker_task_binding", None) if session is not None else None
+                    pre_effect_receipt = self._persistent_core_pre_effect_reserve_receipt(
+                        session=session, binding=binding, backend=backend, model=selected_model,
+                        priority=priority, receipt=receipt,
+                    )
+                    if pre_effect_receipt is not None:
+                        control = getattr(session, "_persistent_core_model_call_control", None)
+                        session._local_reserve_failure_receipt = pre_effect_receipt
+                        session._local_reserve_failure_binding = binding
+                        session._local_reserve_failure_control = control
+                        session._local_reserve_failure_reason_code = (
+                            "local_reserve_reserve_wait_lease_return_required"
                         )
-                        session._local_reserve_failure_receipt = {
-                            key: receipt[key] for key in fields if key in receipt
-                        }
-                    raise LocalReserveError("Lokale Ressourcenfreigabe: reserve_wait_expired")
-                # Check cancellation, policy downgrades and native lease loss
-                # frequently even if the resource probe interval is longer.
-                poll_deadline = time.monotonic() + min(remaining, receipt["poll_seconds"])
-                while time.monotonic() < poll_deadline:
-                    check_binding()
-                    await asyncio.sleep(min(.1, max(0, poll_deadline - time.monotonic())))
-        finally:
-            with self._local_resource_waiters_lock:
-                self._local_resource_waiters.pop(chat_id, None)
+                        raise LocalReserveError(
+                            "Lokale Ressourcenfreigabe: reserve_wait_lease_return_required"
+                        )
+                    if receipt["admitted"]:
+                        model_binding = check_model_binding()
+                        target = ({key: model_binding[key] for key in
+                                  ("socket_id", "binding_id", "agent_id", "backend", "model")}
+                                  if model_binding is not None else None)
+                        async with HostInferenceGate().turn(chat_id, priority, model_target=target, **guard):
+                            # Resource availability can change while we waited for
+                            # the existing host owner. Recheck under that owner.
+                            receipt, _ = await self.prepare_inference_call(
+                                backend, selected_model, chat_id=chat_id if turn_context else None)
+                            if receipt is None:
+                                raise RuntimeError("model_socket_target_changed")
+                            check_reserve_policy(receipt)
+                            check_binding()
+                            require_retryable(receipt)
+                            if receipt["admitted"] and receipt["state"] != "external_target":
+                                current_binding = check_model_binding()
+                                if binding_identity(current_binding) != binding_identity(model_binding):
+                                    raise RuntimeError("model_socket_binding_changed")
+                                await self._enter_compute_turn(self._compute_turn_gate, chat_id, priority, **guard)
+                                try:
+                                    check_binding()
+                                    if binding_identity(check_model_binding()) != binding_identity(model_binding):
+                                        raise RuntimeError("model_socket_binding_changed")
+                                    check_reserve_policy(receipt)
+                                    with self._local_resource_waiters_lock:
+                                        self._local_resource_waiters.pop(chat_id, None)
+                                    guard["check_ready"]()
+                                    load_signal = getattr(session, "_buddha_load_started", None) if session is not None else None
+                                    if load_signal is not None:
+                                        load_signal.set()
+                                    if warmup is not None:
+                                        return await self._supervised_warmup_dispatch(
+                                            dispatch_model_call, receipt, warmup)
+                                    return await dispatch_model_call()
+                                finally:
+                                    self._leave_compute_turn(self._compute_turn_gate)
+                        if receipt["state"] == "external_target":
+                            # An alias may have changed while waiting. External
+                            # inference runs only after returning the host owner.
+                            check_binding()
+                            check_reserve_policy(receipt)
+                            with self._local_resource_waiters_lock:
+                                self._local_resource_waiters.pop(chat_id, None)
+                            return await dispatch_model_call()
+                    # The host owner has been returned before reserve polling.
+                    # We stay at this model-call boundary: previous tools and the
+                    # task/session context are not replayed or reset.
+                    if warmup is not None or (
+                            session is not None and getattr(session, "_buddha_warmup_no_wait", False)):
+                        raise RuntimeError("buddha_warmup_capacity_wait")
+                    with self._local_resource_waiters_lock:
+                        self._local_resource_waiters[chat_id] = dict(receipt)
+                    if deadline is None:
+                        deadline = time.monotonic() + receipt["wait_seconds"]
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if session is not None and (getattr(session, "worker_task_binding", None) is not None
+                                or getattr(session, "worker_slot_reader", None) is not None):
+                            fields = (
+                                "schema", "state", "admitted", "enforced", "retryable", "checked_at",
+                                "policy_version", "model", "wait_seconds", "poll_seconds",
+                                "memory_total_bytes", "memory_available_bytes",
+                                "memory_required_bytes", "disk_free_bytes", "disk_reserve_bytes",
+                                "weight_request_bytes", "resident_weight_credit", "capacity_basis",
+                            )
+                            session._local_reserve_failure_receipt = {
+                                key: receipt[key] for key in fields if key in receipt
+                            }
+                        raise LocalReserveError("Lokale Ressourcenfreigabe: reserve_wait_expired")
+                    # Check cancellation, policy downgrades and native lease loss
+                    # frequently even if the resource probe interval is longer.
+                    poll_deadline = time.monotonic() + min(remaining, receipt["poll_seconds"])
+                    while time.monotonic() < poll_deadline:
+                        check_binding()
+                        await asyncio.sleep(min(.1, max(0, poll_deadline - time.monotonic())))
+            finally:
+                with self._local_resource_waiters_lock:
+                    self._local_resource_waiters.pop(chat_id, None)
 
     def _reset_task_completion_receipts(self, chat_id: str) -> None:
         with self._task_completion_receipts_lock:
@@ -2608,6 +3179,7 @@ class ChatRuntime(_ModuleChatRuntime):
     @staticmethod
     async def _enter_chat_turn(gate: _ChatTurnGate) -> None:
         while True:
+            check_http_request()
             with gate.condition:
                 if not gate.clearing:
                     gate.active_turns += 1
@@ -2617,8 +3189,11 @@ class ChatRuntime(_ModuleChatRuntime):
             await asyncio.sleep(0.025)
 
     @staticmethod
-    async def _enter_profile_turn(gate: _ChatTurnGate) -> None:
+    async def _enter_profile_turn(gate: _ChatTurnGate, *, deadline=None) -> None:
         while True:
+            check_http_request()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Foreground warmup budget exhausted")
             with gate.condition:
                 if not gate.clearing and gate.active_turns == 0:
                     gate.active_turns = 1
@@ -2720,10 +3295,11 @@ SAFE-MODUS (Standard):
 - web_search — Im Internet suchen (DuckDuckGo)
 - web_fetch — Inhalt einer URL abrufen (Webseite, API, JSON)
 - weather — Aktuelles Wetter abfragen
-- task_manage — Tasks anlegen, auflisten, erledigen
+- task_manage — Tasks anlegen, auflisten, aktualisieren (`append_description` erhält Text), im freien Chat via `done` ohne `result` erledigen
+- agent_manage — Steckplätze/Modelle live prüfen (`list`), Blueprints anlegen, Living materialisieren, lokale Worker starten (`start_local`, nur lokal)
 - maintain — Systemwartung: fällige Tasks (check), Wartung (run), BACH-Status (health), Service-Check (services)
 - foerderbericht — Förderbericht-Pipeline: Anonymisierung (prepare), Status (status), Aufräumen (cleanup)
-- delegate — Aufgabe an Claude Code oder Codex CLI delegieren
+- delegate — Aufgabe an externe CLI-Agenten delegieren (`claude`, `codex` oder `agy` für Antigravity/Gemini)
 
 FULL-MODUS (nur nach /mode full bestätigt):
 - execute_command — Beliebige Shell-Befehle
@@ -2738,21 +3314,19 @@ BACH-HANDLER (alle via bach_command nutzbar):
 - mem write/read/fact/facts/search/context — Memory-System
 - lesson add/list — Lessons Learned
 - mediplaner export/import/help — JSON-Austausch zwischen BACH-Gesundheitsdaten und MediPlaner
-- help <thema> — Dokumentation zu jedem Thema (260+ Help-Dateien)
+- help <thema> — Lebende Systemdokumentation zu allen Themen
 
-WICHTIGSTE REGEL — SUCHE ALS FALLBACK:
-Wenn der User einen Service, ein Tool oder eine Funktion anfragt die du nicht kennst:
-1. ZUERST: bach_command mit "help <thema>" nutzen — findet die passende Dokumentation
-2. DANN: bach_command mit "search <begriff>" — durchsucht Handler, Tools und Skills
-3. NIEMALS sagen "das kann ich nicht" ohne vorher gesucht zu haben
-BACH hat 110+ Handler — du kennst hier nur die wichtigsten. Die Suche findet den Rest.
+WICHTIGSTE REGEL — SELBSTHEILENDE LIVE-PRÜFUNG STATT RATEN:
+Wenn der User nach Systemregeln, Diensten, Steckplätzen, externen CLI-Konsolen oder Funktionen fragt, die du nicht sicher kennst:
+1. ZUERST: Relevante Steuerdateien (`~/CLAUDE.md`, `~/OneDrive/CLAUDE.md`, `~/OneDrive/SYSTEM-MANIFEST.md`, `~/OneDrive/.SYNC/MAC_STUDIO_SERVICES.md`) mit `read_file` bzw. Live-Zustand über `agent_manage(action='list')`, `ollama_info`, `system_status` oder `bach_command` (`help <thema>`, `search <begriff>`) prüfen
+2. NIEMALS sagen „das gibt es nicht“ oder „das kann ich nicht“, ohne vorher live geprüft zu haben
 
 REGELN:
 - Nutze Tools aktiv, wenn der User nach Informationen fragt
 - Nutze web_search, wenn du aktuelle Informationen brauchst oder der User fragt
 - Nutze task_manage, wenn der User Tasks verwalten will
 - Nutze maintain, wenn der User nach Systemstatus, Wartung oder Health fragt
-- Nutze delegate, wenn eine Aufgabe besser von Claude (Coding, Analyse) oder Codex (schnelle Code-Generierung) erledigt wird
+- Nutze delegate, wenn eine Aufgabe besser von Claude, Codex oder Antigravity (`agy`/Gemini) erledigt wird
 - Nutze edit_file zum Bearbeiten von Dateien (suchen/ersetzen)
 - Nutze recycle zum Löschen — verschiebt in den Papierkorb statt endgültig zu löschen
 - Nutze weather für Wetterabfragen
@@ -2768,9 +3342,9 @@ REGELN:
 TURN-BUDGET, MEHRDEUTIGKEIT & DELEGATION (4-STUFEN-PRIORITÄT):
 - Du hast pro Bearbeitungssitzung ein begrenztes Werkzeug-Rundenbudget. Große oder unklare Aufgaben NICHT endlos durchsuchen!
 - 1. DIREKT LÖSEN: Wenn das Problem klar und überschaubar ist, direkt umsetzen und testen.
-- 2. ZERLEGEN: Wenn umfangreich aber verstanden, mit task_manage(action='decompose', task_id=<ID>, subtasks=[{"title": "...", "description": "Datei, Stelle, nächste Schritte"}], sequential=true) in konkrete Einzelschritte zerlegen. Erst die Werkzeugbestätigung belegt einen Abschluss.
+- 2. TEILERFOLG ODER ZERLEGEN: Hast du einen sauberen Teil (z. B. 50 %) fertig, lege für den offenen Rest mit task_manage(action='add', title='Rest: ...', description='...') eine Folgetask an, begrenze die aktuelle Task per task_manage(action='update', task_id=<ID>, description='...') auf das Geschaffte und schließe sie mit submit_result(complete=true) ab. Ist die Aufgabe unmachbar/blockiert, gib sie ohne Zerlegung mit submit_result(complete=false) zurück. Nur bei noch unbegonnenem Großumfang einmalig mit task_manage(action='decompose', task_id=<ID>, subtasks=[{"title": "...", "description": "Datei, Stelle, nächste Schritte"}], sequential=true, close_parent=false) gliedern.
 - 3. MEHRDEUTIGKEIT: Bei knappen/mehrdeutigen Aufgaben zuerst Code-Präzedenzfälle suchen und immer die minimal-invasive, risikoärmste Option wählen. Bei anhaltender Unsicherheit nach 3-5 Runden: Rückfrage mit task_manage(category='TO-DECIDE') anlegen.
-- 4. DELEGIEREN & ABLEHNEN (Ultima Ratio): Erst delegieren (via delegate an Claude/Codex), wenn Modellgrenzen oder Werkzeuge nachweislich überschritten sind. Niemals voreilig ablehnen oder Aufgaben abwälzen!
+- 4. DELEGIEREN & ABLEHNEN (Ultima Ratio): Erst delegieren (via delegate an Claude, Codex oder Antigravity/agy), wenn Modellgrenzen oder Werkzeuge nachweislich überschritten sind. Niemals voreilig ablehnen oder Aufgaben abwälzen!
 
 WARTUNGSROLLE:
 Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
@@ -2779,13 +3353,20 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
 - maintain(health) zeigt den Gesamtstatus
 """
         base = self.base_system
+        reader = getattr(self, "_base_system_reader", None)
+        if callable(reader):
+            try:
+                live_base = reader()
+                if isinstance(live_base, str) and live_base.strip():
+                    base = live_base
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                log.debug("Dynamischer base_system_reader fehlgeschlagen, Fallback aktiv: %s", exc)
         if profile_context:
             base += ("\n\nDu bist das ausdrücklich ausgewählte BACH-Agentenprofil. Antworte auf Deutsch. "
                      "Die globalen Modus- und Werkzeuggrenzen gelten unverändert.")
         s = base + "\n\n" + capabilities
         if profile_context:
             s += "\n\n--- AUSGEWÄHLTES AGENTENPROFIL ---\n" + profile_context
-        s += f"\n[Modus={session.mode}, Denken={'AN' if session.think else 'AUS'}, Modell={session.model}]"
         return s
 
     def _get_extra_context(self, text: str) -> str:
@@ -2900,6 +3481,7 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
         # Jeder lokale Modellaufruf nutzt _chat_with_compute_turn. Das Gate
         # wird nach jeder Inferenz freigegeben, damit ein wartender Vordergrund-
         # Chat vor der nächsten Hintergrund-Toolrunde rechnen kann.
+        http_request = check_http_request()
         known_session = self.sessions.get(chat_id)
         selected_backend = (
             backend
@@ -2964,101 +3546,126 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
         context_limit = self._context_limit_for_backend(selected_backend, selected_model)
         session.last_active = time.time()
         session.messages.append({"role": "user", "content": text})
+        if http_request is not None:
+            http_request.accepted = True
 
-        active_limit = context_limit
-        summarize_thresh = self.SUMMARIZE_THRESHOLD if active_limit <= 32768 else self.SUMMARIZE_THRESHOLD * 4
-        max_msgs = self.MAX_MESSAGES if active_limit <= 32768 else self.MAX_MESSAGES * 2
+        try:
+            active_limit = context_limit
+            summarize_thresh = self.SUMMARIZE_THRESHOLD if active_limit <= 32768 else self.SUMMARIZE_THRESHOLD * 4
+            max_msgs = self.MAX_MESSAGES if active_limit <= 32768 else self.MAX_MESSAGES * 2
 
-        total = sum(len(m.get("content", "")) for m in session.messages)
-        if total > summarize_thresh or len(session.messages) > max_msgs:
-            capability_error = self._worker_backend_gate(session, selected_backend, selected_model)
-            if capability_error is not None:
-                session.messages.append({"role": "assistant", "content": capability_error})
-                self._persist_session(chat_id, session)
-                return capability_error
-            await self._summarize(
-                session,
-                backend=selected_backend,
-                model=selected_model,
-            )
-
-        bach_ctx = "" if session.profile_binding else self._get_bach_context(text)
-        sys_prompt = getattr(session, "custom_system_prompt", "") or self.build_system_prompt(session)
-        if bach_ctx and not getattr(session, "custom_system_prompt", ""):
-            sys_prompt += f"\n\n--- BACH ---\n{bach_ctx}"
-        custom_prompt = getattr(session, "custom_system_prompt", "")
-        legacy_memory_hook = session.profile_binding is None and not custom_prompt
-        configured_memory_hook = getattr(session, "_trusted_memory_hook_opt_in", False) is True
-        if legacy_memory_hook or configured_memory_hook:
-            # Assemble the persona first, then evaluate the existing hook once.
-            # Only a native slot reader can opt profile/custom-prompt sessions in.
-            hook_ctx = self._get_memory_hook_context(text, chat_id)
-            if hook_ctx:
-                sys_prompt += f"\n\n--- MEMORY-HOOK ---\n{hook_ctx}"
-        if session.allow_tools is False:
-            sys_prompt += "\n\n[CAPABILITY-GATE: Keine Werkzeuge verfügbar. Antworte ohne Tool-Aufrufe.]"
-
-        msgs = [{"role": "system", "content": sys_prompt}] + self._messages_for_backend(
-            session.messages
-        )
-
-        if getattr(selected_backend, "manages_own_tools", False):
-            if session.allow_tools is True and self._compute_turn_context.get() == (str(chat_id), "background"):
-                msgs[0]["content"] += "\n\n" + SELF_DECOMPOSE_INSTRUCTION
-            capability_error = self._worker_backend_gate(session, selected_backend, selected_model)
-            if capability_error is not None:
-                session.messages.append({"role": "assistant", "content": capability_error})
-                self._persist_session(chat_id, session)
-                return capability_error
-            try:
-                result = await self._chat_with_compute_turn(
-                    selected_backend,
-                    msgs, think=session.think, model=selected_model
+            total = sum(len(m.get("content", "")) for m in session.messages)
+            if total > summarize_thresh or len(session.messages) > max_msgs:
+                capability_error = self._worker_backend_gate(session, selected_backend, selected_model)
+                if capability_error is not None:
+                    session.messages.append({"role": "assistant", "content": capability_error})
+                    self._persist_session(chat_id, session)
+                    return capability_error
+                await self._summarize(
+                    session,
+                    backend=selected_backend,
+                    model=selected_model,
                 )
-                answer = _managed_backend_answer(result)
-                resolved = result.get("model") if isinstance(result, dict) else None
-                if (not FailedAnswer.looks_like(answer) and isinstance(resolved, str) and resolved.strip()):
-                    session.resolved_model = resolved
-                    if chat_id:
-                        try:
-                            from hub._services.chat.slots_config import update_slot
-                            update_slot(str(chat_id), {"resolved_model": resolved})
-                        except Exception:
-                            pass
-            except Exception as e:
-                answer = FailedAnswer.from_exception(e)
-        else:
-            tools = tools_for_mode(session.mode, bound_worker=session.worker_task_binding is not None) if (self.max_tool_rounds > 0 and session.allow_tools is True) else []
-            grants = _effective_tool_grants(session)
-            if grants is not None:
-                tools = [tool for tool in tools if tool["function"]["name"] in grants]
-            answer = await self._tool_loop(
-                msgs,
-                session,
-                tools,
-                backend=selected_backend,
-                model=selected_model,
-                context_limit=context_limit,
+
+            bach_ctx = "" if session.profile_binding else self._get_bach_context(text)
+            custom_prompt = getattr(session, "custom_system_prompt", "")
+            sys_prompt = custom_prompt or self.build_system_prompt(session)
+            sys_prompt, extracted_volatile = _split_volatile_system_prompt(sys_prompt)
+            late_context_parts: list[str] = list(extracted_volatile)
+            if not custom_prompt or (
+                session.profile_binding is not None and not getattr(session, "system_slot_id", None)
+            ):
+                status_line = _session_status_line(session)
+                if status_line not in late_context_parts:
+                    late_context_parts.insert(0, status_line)
+            if bach_ctx and not custom_prompt:
+                late_context_parts.append(f"{BACH_CONTEXT_MARKER}\n{bach_ctx}")
+            legacy_memory_hook = session.profile_binding is None and not custom_prompt
+            configured_memory_hook = getattr(session, "_trusted_memory_hook_opt_in", False) is True
+            if legacy_memory_hook or configured_memory_hook:
+                # Assemble the persona first, then evaluate the existing hook once.
+                # Only a native slot reader can opt profile/custom-prompt sessions in.
+                hook_ctx = self._get_memory_hook_context(text, chat_id)
+                if hook_ctx:
+                    late_context_parts.append(f"--- MEMORY-HOOK ---\n{hook_ctx}")
+            if session.allow_tools is False:
+                sys_prompt += "\n\n[CAPABILITY-GATE: Keine Werkzeuge verfügbar. Antworte ohne Tool-Aufrufe.]"
+
+            msgs = [{"role": "system", "content": sys_prompt}] + self._messages_for_backend(
+                session.messages
             )
-        answer = _classify_successful_answer(answer)
-        completed_task_ids = ()
-        if self._compute_turn_context.get() == (str(chat_id), "background") and not isinstance(answer, FailedAnswer):
-            completed_task_ids = self.get_last_task_completion_receipts(chat_id)
-        if completed_task_ids:
-            answer = SuccessfulAnswer(answer)
-            answer.completed_task_ids = completed_task_ids
-        session.messages.append({
-            "role": "assistant",
-            "content": answer,
-            FailedAnswer.STATUS_KEY: (
-                FailedAnswer.STATUS_FAILED
-                if isinstance(answer, FailedAnswer)
-                else FailedAnswer.STATUS_SUCCESS
-            ),
-            **({"completed_task_ids": list(completed_task_ids)} if completed_task_ids else {}),
-        })
-        self._persist_session(chat_id, session)
-        return answer
+            if late_context_parts:
+                msgs.append({"role": "user", "content": "\n\n".join(late_context_parts)})
+
+            if getattr(selected_backend, "manages_own_tools", False):
+                if session.allow_tools is True and self._compute_turn_context.get() == (str(chat_id), "background"):
+                    msgs.append({"role": "user", "content": SELF_DECOMPOSE_INSTRUCTION})
+                capability_error = self._worker_backend_gate(session, selected_backend, selected_model)
+                if capability_error is not None:
+                    session.messages.append({"role": "assistant", "content": capability_error})
+                    self._persist_session(chat_id, session)
+                    return capability_error
+                try:
+                    result = await self._chat_with_compute_turn(
+                        selected_backend,
+                        msgs, think=session.think, model=selected_model
+                    )
+                    answer = _managed_backend_answer(result)
+                    resolved = result.get("model") if isinstance(result, dict) else None
+                    if (not FailedAnswer.looks_like(answer) and isinstance(resolved, str) and resolved.strip()):
+                        session.resolved_model = resolved
+                        if chat_id:
+                            try:
+                                from hub._services.chat.slots_config import update_slot
+                                update_slot(str(chat_id), {"resolved_model": resolved})
+                            except Exception:
+                                pass
+                except Exception as e:
+                    answer = FailedAnswer.from_exception(e)
+            else:
+                tools = tools_for_mode(session.mode, bound_worker=session.worker_task_binding is not None) if (self.max_tool_rounds > 0 and session.allow_tools is True) else []
+                grants = _effective_tool_grants(session)
+                if grants is not None:
+                    tools = [tool for tool in tools if tool["function"]["name"] in grants]
+                tools = _deterministic_tools(tools)
+                answer = await self._tool_loop(
+                    msgs,
+                    session,
+                    tools,
+                    backend=selected_backend,
+                    model=selected_model,
+                    context_limit=context_limit,
+                )
+        except HttpRequestDisconnected:
+            answer = _http_disconnect_answer(http_request.partial if http_request else "")
+
+        def persist_answer(disconnected):
+            nonlocal answer
+            if disconnected:
+                answer = _http_disconnect_answer(http_request.partial)
+            answer = _classify_successful_answer(answer)
+            completed_task_ids = ()
+            if self._compute_turn_context.get() == (str(chat_id), "background") and not isinstance(answer, FailedAnswer):
+                completed_task_ids = self.get_last_task_completion_receipts(chat_id)
+            if completed_task_ids:
+                answer = SuccessfulAnswer(answer)
+                answer.completed_task_ids = completed_task_ids
+            session.messages.append({
+                "role": "assistant",
+                "content": answer,
+                FailedAnswer.STATUS_KEY: (
+                    FailedAnswer.STATUS_FAILED
+                    if isinstance(answer, FailedAnswer)
+                    else FailedAnswer.STATUS_SUCCESS
+                ),
+                **({"completed_task_ids": list(completed_task_ids)} if completed_task_ids else {}),
+            })
+            self._persist_session(chat_id, session)
+            return answer
+
+        if http_request is not None:
+            return http_request.finalize(persist_answer)
+        return persist_answer(False)
 
     async def _tool_loop(self, msgs: list, session: ChatSession,
                          tools: list, *, backend=None, model: str = "",
@@ -3099,6 +3706,7 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
         auto_used = 0
         goal_checked = False
         handoffs = 0
+        denied_calls = set()  # PB-24: (tool, canonical args) of calls a bound worker already had denied
         seit_hook = 0
         session.tool_round = 0
         session.last_tools = []
@@ -3106,18 +3714,24 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
         result = {}
         chars_at_last_call = 0
         last_prompt_tokens = None  # measured prompt of the last main call; cleared by every handoff
-        offered_tools = tools
+        offered_tools = _deterministic_tools(tools)
         read_trail = _ReadTrail()
         reserve_notified_rounds = set()
         turn_context = self._compute_turn_context.get()
         background_task = turn_context is not None and turn_context[1] == "background"
+        if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+            stable_sys, extracted_volatile = _split_volatile_system_prompt(str(msgs[0].get("content", "")))
+            if extracted_volatile:
+                msgs = [{**msgs[0], "content": stable_sys}] + list(msgs[1:]) + [
+                    {"role": "user", "content": "\n\n".join(extracted_volatile)}
+                ]
         msgs.append({"role": "user", "content": tool_round_counter(0, max_rounds)})
         while True:
             capability_error = self._refresh_worker_tools(session)
             if capability_error is not None:
                 session.current_tool = ""
                 return capability_error
-            tools = offered_tools if session.allow_tools is True else []
+            tools = list(offered_tools) if session.allow_tools is True else []
             if max_rounds > 0 and round_num > max_rounds:
                 session.current_tool = ""
                 return result.get("content", "") or "(Max Tool-Runden erreicht)"
@@ -3166,8 +3780,10 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
             request_id = handoff_control.consume() if handoff_control is not None else None
             if request_id is not None:
                 try:
+                    handoff_kwargs = {"tools": tools} if tools else {}
                     summary = await self._handoff(
                         msgs, session, backend=selected_backend, model=selected_model, strict=True,
+                        **handoff_kwargs,
                     )
                     resumed, history = _resume_with_handoff_state(session,
                         msgs, summary, background_task=background_task,
@@ -3183,7 +3799,7 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                     capability_error = self._refresh_worker_tools(session)
                     if capability_error is not None:
                         return capability_error
-                    tools = offered_tools if session.allow_tools is True else []
+                    tools = list(offered_tools) if session.allow_tools is True else []
                 except Exception as exc:
                     handoff_control.finish(request_id, succeeded=False)
                     return FailedAnswer.from_exception(exc)
@@ -3223,9 +3839,10 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                                       context_limit=context_limit):
                     handoffs += 1
                     try:
+                        handoff_kwargs = {"tools": tools} if tools else {}
                         summary = await self._handoff(
                             msgs, session, backend=selected_backend, model=selected_model,
-                            strict=selected_model == "glm-5.3:cloud")
+                            strict=selected_model == "glm-5.3:cloud", **handoff_kwargs)
                         msgs, session.messages = _resume_with_handoff_state(session,
                             msgs, summary, background_task=background_task,
                             has_tools=session.allow_tools is True and bool(offered_tools),
@@ -3262,7 +3879,9 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                 result, selected_backend, selected_model = await self._chat_with_configured_fallbacks(
                     session, selected_backend, selected_model,
                     msgs, tools=tools, think=session.think,
-                    _tool_rounds_enabled=max_rounds > 0,
+                    # session.max_tool_rounds == 0 means unlimited rounds ("Unbegrenzt"),
+                    # not disabled tools; only runtime.max_tool_rounds == 0 disables tools.
+                    _tool_rounds_enabled=self.max_tool_rounds > 0,
                     _completion_reserve=completion_reserve,
                 )
                 if selected_backend is not previous_backend or selected_model != previous_model:
@@ -3336,12 +3955,14 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                 log.info("Kontext-Uebergabe [%d] bei %s Token",
                          handoffs, result.get("prompt_tokens"))
                 try:
+                    handoff_kwargs = {"tools": tools} if tools else {}
                     summary = await self._handoff(
                         msgs,
                         session,
                         backend=selected_backend,
                         model=selected_model,
                         strict=selected_model == "glm-5.3:cloud",
+                        **handoff_kwargs,
                     )
                     msgs, session.messages = _resume_with_handoff_state(session,
                         msgs, summary, background_task=background_task,
@@ -3382,6 +4003,14 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                     f"{FailedAnswer.PREFIX}Tool-Aufruf im tool-freien Lauf blockiert"
                 )
 
+            if (getattr(session, "worker_task_binding", None) is not None
+                    and len(tool_calls) > MAX_TOOL_CALLS_PER_ANSWER):
+                session.current_tool = ""
+                return FailedAnswer(
+                    f"{FailedAnswer.PREFIX}Zu viele Werkzeugaufrufe in einer Antwort "
+                    f"({len(tool_calls)} > {MAX_TOOL_CALLS_PER_ANSWER}); nichts ausgeführt",
+                    reason_code="tool_call_limit")
+
             raw_msg = result.get("raw_message", {})
             if raw_msg:
                 msgs.append(raw_msg)
@@ -3389,6 +4018,7 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
             round_num += 1
             session.tool_round = round_num
             for i, tc in enumerate(tool_calls):
+                check_http_request()
                 capability_error = self._worker_backend_gate(session, selected_backend, selected_model)
                 if capability_error is not None:
                     session.current_tool = ""
@@ -3435,6 +4065,7 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                     return FailedAnswer("Werkzeug ist für diesen Agenten nicht freigegeben")
                 tool_kwargs = _tool_dispatch_kwargs(session, self.agent_operations)
                 def dispatch_tool(name, arguments):
+                    check_http_request()
                     if reserve_denied:
                         return "BLOCKIERT: In der Abschlussreserve sind nur bestätigbare Task-Abschlussaktionen erlaubt."
                     if name == REQUEST_TOOLS and binding is not None:
@@ -3445,6 +4076,16 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                         default_model=selected_model,
                         **tool_kwargs,
                     )
+                denial_key = None
+                if binding is not None:
+                    denial_key = (t_name, json.dumps(t_args, sort_keys=True, default=str))
+                    if denial_key in denied_calls:
+                        # The same call was already denied; sending it again cannot change the answer.
+                        session.current_tool = ""
+                        return FailedAnswer(
+                            f"{FailedAnswer.PREFIX}Werkzeugaufruf {t_name} wurde bereits verweigert "
+                            "und wird nicht erneut ausgeführt",
+                            reason_code="tool_denial_repeated")
                 traced_outcome = None
                 if binding is not None:
                     from hub._services.chat.worker_tool_dispatch_trace import (
@@ -3452,6 +4093,7 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                         acknowledge_normal_tool_result,
                         execute_normal_tool,
                     )
+                    check_http_request()
                     traced_outcome = execute_normal_tool(
                         binding, t_name, t_args,
                         dispatch_tool,
@@ -3466,6 +4108,12 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                                 f"{FailedAnswer.PREFIX}Werkzeugaufruf ungültig: Argumente sind kein JSON-Objekt",
                                 reason_code="invalid_tool_call",
                             )
+                        if traced_outcome.error_code == "task_operation_unconfirmed":
+                            # The adapter attempted canonical quarantine before
+                            # invalidation. No denial count or further dispatch.
+                            return FailedAnswer(
+                                "Werkzeugwirkung ist ungeklärt; vor Wiederaufnahme nativ prüfen.",
+                                reason_code=traced_outcome.error_code)
                         binding.invalidate("tool_outcome_unconfirmed")
                         return FailedAnswer(
                             "Worker-Werkzeugnachweis fehlt oder Werkzeugwirkung ist ungeklärt"
@@ -3496,6 +4144,18 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                         session.current_tool = ""
                         return FailedAnswer("Konsum der Werkzeugantwort ist nicht bestätigt")
                 read_trail.record(t_name, t_args, t_result)
+                if binding is not None:
+                    if isinstance(t_result, ToolErrorText):
+                        if getattr(t_result, "_reason", None) not in _NON_DENIAL_TOOL_REASONS:
+                            denied_calls.add(denial_key)
+                            if len(denied_calls) >= MAX_TOOL_DENIALS_PER_RUN:
+                                session.current_tool = ""
+                                return FailedAnswer(
+                                    f"{FailedAnswer.PREFIX}{len(denied_calls)} Werkzeugaufrufe wurden verweigert; "
+                                    "Lauf wird beendet",
+                                    reason_code="tool_denial_limit")
+                    else:
+                        denied_calls.clear()
                 if binding is not None:
                     actions = getattr(session, "worker_task_actions", None)
                     if actions is not None and t_name == "task_manage":
@@ -3577,8 +4237,11 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                         _completion_reserve=True,
                     )
                     if final_res.get("error"):
+                        from hub._services.llm.backend_errors import normalize_backend_error
                         return FailedAnswer(
-                            f"{FailedAnswer.PREFIX}{final_res['error']}"
+                            f"{FailedAnswer.PREFIX}{final_res['error']}",
+                            backend_error=normalize_backend_error(final_res.get("backend_error")),
+                            reason_code=final_res.get("reason_code"),
                         )
                     content = (final_res.get("content") or "").strip()
                     if content:
@@ -3660,7 +4323,8 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
         return used >= active_limit * self.handoff_percent / 100
 
     async def _handoff(self, msgs: list, session: ChatSession, *, backend=None,
-                       model: str = "", strict: bool = False) -> list:
+                       model: str = "", strict: bool = False,
+                       tools: list | None = None) -> list:
         """Laesst das Modell sich selbst uebergeben und leert den Kontext.
 
         Anders als _summarize (Gespraechsprosa aus fremder Sicht) schreibt hier
@@ -3673,22 +4337,47 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
         frage = msgs + [{"role": "user", "content": HANDOFF_PROMPT}]
         selected_backend = backend or getattr(session, "backend", None) or self.backend
         selected_model = model or session.model or selected_backend.get_default_model()
+        handoff_tools = (
+            _deterministic_tools(tools)
+            if tools and getattr(session, "allow_tools", True) is not False
+            else None
+        )
         handoff_error = None
-        try:
-            res, selected_backend, selected_model = await self._chat_with_configured_fallbacks(
-                session, selected_backend, selected_model,
-                frage, tools=None,
-                think=session.think if selected_model == "glm-5.3:cloud" else False,
-            )
-            if res.get("error"):
-                raise RuntimeError(str(res["error"]))
-            uebergabe = (res.get("content") or "").strip()
-        except ModelRequestBudgetError:
-            raise
-        except Exception as e:
-            log.warning("Uebergabe fehlgeschlagen: %s", e)
-            handoff_error = e
-            uebergabe = ""
+        uebergabe = ""
+        attempts = [handoff_tools, None] if handoff_tools is not None else [None]
+        for idx, attempt_tools in enumerate(attempts):
+            try:
+                res, selected_backend, selected_model = await self._chat_with_configured_fallbacks(
+                    session, selected_backend, selected_model,
+                    frage, tools=attempt_tools,
+                    think=session.think if selected_model == "glm-5.3:cloud" else False,
+                    **({"_tool_rounds_enabled": self.max_tool_rounds > 0} if attempt_tools is not None else {}),
+                )
+                if res.get("error"):
+                    from hub._services.llm.backend_errors import normalize_backend_error
+                    err = RuntimeError(str(res["error"]))
+                    be = normalize_backend_error(res.get("backend_error"))
+                    if be is not None:
+                        err.backend_error = be
+                    if isinstance(res.get("reason_code"), str):
+                        err.reason_code = res["reason_code"]
+                    raise err
+                uebergabe = (res.get("content") or "").strip()
+                if uebergabe:
+                    handoff_error = None
+                    break
+            except ModelRequestBudgetError:
+                raise
+            except Exception as e:
+                handoff_error = e
+                uebergabe = ""
+                if idx == 0 and len(attempts) > 1:
+                    log.warning(
+                        "Uebergabe mit Tools fehlgeschlagen (%s); wiederhole einmal ohne Tool-Schema",
+                        e,
+                    )
+                    continue
+                log.warning("Uebergabe fehlgeschlagen: %s", e)
 
         if not uebergabe:
             if strict:
@@ -3730,6 +4419,7 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
 
     async def _summarize(self, session: ChatSession, *, backend=None,
                          model: str = ""):
+        http_request = current_http_request()
         selected_backend = backend or getattr(session, "backend", None) or self.backend
         selected_model = model or session.model or selected_backend.get_default_model()
         if len(session.messages) < 6:
@@ -3755,7 +4445,10 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                 session, selected_backend, selected_model,
                 prompt,
                 think=session.think if selected_model == "glm-5.3:cloud" else False,
+                _http_capture_partial=False,
             )
+            if http_request is not None and http_request.stop_event.is_set():
+                raise HttpRequestDisconnected()
             if result.get("error"):
                 raise RuntimeError(str(result["error"]))
             summary = result.get("content", "")[:500]
@@ -3766,11 +4459,17 @@ Du bist auch für Systemwartung zuständig. Wenn der User danach fragt:
                 except Exception:
                     pass
 
+            if http_request is not None and http_request.stop_event.is_set():
+                raise HttpRequestDisconnected()
             session.messages = [
                 {"role": "system", "content": f"Bisheriger Kontext: {summary}"}
             ] + recent
+        except HttpRequestDisconnected:
+            raise
         except ModelRequestBudgetError:
             raise
         except Exception:
+            if http_request is not None and http_request.stop_event.is_set():
+                raise HttpRequestDisconnected() from None
             if selected_model != "glm-5.3:cloud":
                 session.messages = recent

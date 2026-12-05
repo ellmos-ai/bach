@@ -25,18 +25,37 @@ _EXTERNAL_PROFILE_BACKENDS = frozenset({"openrouter", "ollama-cloud"})
 _REPOSITORY_REJECTIONS = frozenset({"repository_capability_missing", "repository_unverified",
                                     "repository_not_allowed", "repository_changed"})
 
+# Native block resolvers are created inside their origin's block transaction and
+# therefore miss creation-time repo enrollment. A bounded, throttled sweep before
+# queue selection completes it from the origin's trusted binding (never blocks
+# concurrent workers; a failure leaves the fail-closed gate unchanged).
+_RESOLVER_HEAL_INTERVAL_SECONDS = 120.0
+_RESOLVER_HEAL_LIMIT = 3
+_resolver_heal_lock = threading.Lock()
+_resolver_heal_last = [0.0]
 
-def _external_profile_backend(slot):
-    """Return the canonical cloud profile backend, including Ollama's :cloud alias."""
-    if not isinstance(slot, dict):
+
+def _heal_resolver_repository_bindings(client, *, monotonic=None):
+    import time
+    try:
+        # Only the canonical host lead (no borrowed/test connection) may heal.
+        from .worker_repo_registry import _canonical_review_client
+        _canonical_review_client(client)
+    except Exception:  # noqa: BLE001
         return None
-    backend = str(slot.get("backend") or "").strip().casefold()
-    model = str(slot.get("model") or "").strip().casefold()
-    if backend in _EXTERNAL_PROFILE_BACKENDS:
-        return backend
-    if backend == "ollama" and model.endswith(":cloud"):
-        return "ollama-cloud"
-    return None
+    now = (monotonic or time.monotonic)()
+    if now - _resolver_heal_last[0] < _RESOLVER_HEAL_INTERVAL_SECONDS:
+        return None
+    if not _resolver_heal_lock.acquire(blocking=False):
+        return None
+    try:
+        _resolver_heal_last[0] = now
+        from .worker_repo_registry import enroll_pending_resolver_tasks
+        return enroll_pending_resolver_tasks(limit=_RESOLVER_HEAL_LIMIT)
+    except Exception:  # noqa: BLE001 -- never disturb task selection.
+        return None
+    finally:
+        _resolver_heal_lock.release()
 
 
 def _external_profile_backend(slot):
@@ -58,11 +77,6 @@ class _TaskDoesNotMatch(LeaseProtocolError):
     def __init__(self, message, *, reason="changed_selection"):
         self.reason = reason
         super().__init__(message)
-
-
-class WorkerSubmissionScopeError(LeaseProtocolError):
-    """Raised when a worker attempts to submit a result with uncommitted worktree changes."""
-    user_message = "Task-Arbeitsbaum enthält ungecommittete Änderungen; zuerst finish_task ausführen."
 
 
 class WorkerResultLimitLockedError(LeaseProtocolError):
@@ -103,16 +117,46 @@ class WorkerTaskManageArgumentError(LeaseProtocolError):
         "update_status": 'Status allein ändern: task_manage(action="update", task_id=<ID>, status=<pending|open|blocked>); Inhaltsfelder separat aktualisieren.',
         "update_completion": 'Fertiges Ergebnis mit submit_result und complete=true abgeben; Inhaltsfelder vorher separat aktualisieren.',
         "decompose_fields": 'Zerlegung: task_manage(action="decompose", task_id=<ID>, subtasks=[{"title":"Kind","description":"Arbeit"}], close_parent=false); keine fremden Felder. ' + TASK_CUT_RULE_SHORT,
-        "decompose_parent": 'Bei decompose close_parent=false verwenden; danach offenen Rest mit update(status="pending") zurückgeben.',
+        "decompose_parent": 'Bei decompose close_parent=false verwenden; danach offenen Rest mit submit_result(..., complete=false) zurückgeben.',
+        "decomposed_parent_completion": 'Zerlegung ist kein Abschluss: Gib für einen zerlegten Eltern-Task complete=false mit dem Teilstand an.',
+        "review_detail_shape": 'Reviewdetail nur mit action="detail" und numerischer task_id der eigenen oder Zieltask anfordern; keine weiteren Felder.',
+        "review_submit_shape": 'Review erlaubt nur detail oder eigenes submit_result mit genau action, task_id und result; complete und andere Taskaktionen sind hier nicht erlaubt.',
+        "review_verdict_shape": 'Reviewurteil abgelehnt, nichts gespeichert. In einer eigenen Antwort genau einen Aufruf task_manage(action="submit_result", task_id=<eigene ID>, result=<JSON>) senden; result ist ein JSON-Objekt mit genau status ("approved", "findings" oder "rejected"), summary (einzeilig ohne Zeilenumbrüche, höchstens 1200 Zeichen) und task_contract_met (true/false; approved nur mit true).',
         "detail_scope": 'Im gebundenen Lauf ist nur task_manage(action="detail", task_id=<eigene ID>) lesbar; andere Tasks sind hier nicht einsehbar.',
         "decompose_assignee": 'Teilaufgaben ohne assigned_to anlegen oder einen bekannten Bearbeiter wie OLLAMA nennen; Themen gehören in category.',
+        "decompose_already_decomposed": 'Diese Aufgabe wurde bereits in Teilaufgaben zerlegt; keine erneute Zerlegung anlegen, sondern Zwischenstand mit submit_result(complete=false) zurückgeben.',
         "mutation_scope": 'Änderungen nur an der gebundenen Task: task_id ist die eigene ID als Zahl, nicht als Text.',
+        "followup_depth_exceeded": 'Diese Aufgabe wurde selbst von einem Worker angelegt; daraus entstehen keine weiteren Folgetasks. Offenen Rest mit task_manage(action="submit_result", task_id=<ID>, result="<Stand und Blocker>", complete=false) zurückgeben.',
+        "followup_capability_missing": 'Ein Werkzeug wurde abgelehnt, weil diesem Worker die Freigabe fehlt. Das ist ein Blocker, kein Rest: keine Folgetask anlegen, sondern task_manage(action="submit_result", task_id=<ID>, result="<fehlende Freigabe>", complete=false) zurückgeben.',
     }
 
     def __init__(self, reason):
         self.reason = reason
         self.user_message = self._GUIDANCE[reason]
         super().__init__(self.user_message)
+
+
+# PB-1 rotation fix: a worker `update` never replaces the assignment. Text that does not extend it is
+# appended as a dated interim block; only the newest few are kept (ponytail: fixed bounds, no setting).
+_INTERIM_RE = re.compile(r"\n\n\[Worker-Zwischenstand [^\]\n]*\]\n.*?\n\[/Worker-Zwischenstand\]", re.S)
+_INTERIM_START = "\n\n[Worker-Zwischenstand "
+_PARTIAL_MARK = "\n\nTeilstand (Worker, "  # same text as bach_tools._PARTIAL_STATE_MARK
+_INTERIM_KEEP, _INTERIM_MAX_CHARS = 5, 3000
+
+
+def _keep_assignment(current, new, now):
+    """(description, appended): ``new`` as is if it extends the assignment, else appended to ``current``."""
+    current, new = str(current or ""), str(new)
+    base = current
+    for mark in (_PARTIAL_MARK, _INTERIM_START):
+        base = base.split(mark, 1)[0]
+    if new.startswith(base.rstrip()):
+        return new, False
+    blocks = list(_INTERIM_RE.finditer(current))
+    for block in blocks[:max(0, len(blocks) - _INTERIM_KEEP + 1)]:
+        current = current.replace(block.group(0), "", 1)
+    stamp = now.strftime("%Y-%m-%d %H:%M")
+    return (f"{current}{_INTERIM_START}{stamp}]\n{new[:_INTERIM_MAX_CHARS]}\n[/Worker-Zwischenstand]", True)
 
 
 # Owners a worker may name for a subtask; anything else (e.g. a topic) leaves the child unpickable.
@@ -127,6 +171,9 @@ class WorkerLeaseBinding:
         self._client = client
         self._snapshot = copy.deepcopy(snapshot)
         self._ack = ack
+        self.resume_after_429 = getattr(ack, "resume_after_429", False)
+        self.cooldown_scope_id = getattr(ack, "cooldown_scope_id", None)
+        self.cooldown_session = None
         self._generation = generation
         self._is_current = is_current
         self._stop_event = stop_event
@@ -150,11 +197,20 @@ class WorkerLeaseBinding:
         self._scope_captured_result_id = None
         self._renew_exhausted = False
         self._decomposition_receipt = None
+        self._repository_inheritance_state = None
         # Only native, versioned update ACKs may move a running budget's task pin.
         self._budget_version_transitions = []
         # Cumulative for this lease, not reset by model block boundaries.
         # Starting a tool can have an effect even when its response is lost.
         self._tool_dispatch_count = 0
+        # PB-1: a refused capability is a blocker, never a reason for a follow-up.
+        self._capability_denials = set()
+        self.before_return = None  # PB-14: controller hook run before every return
+        self._progress = False  # PB-1: a commit (or result) happened in this lease
+
+    def note_progress(self):
+        """A confirmed commit in the task tree: this lease did real work."""
+        self._progress = True
 
     @classmethod
     def acquire(cls, client, task_id, *, worker_id, host, generation, is_current,
@@ -186,7 +242,8 @@ class WorkerLeaseBinding:
                     or getattr(_review_grant, "slot_id", None) != slot.get("id")):
                 raise _TaskDoesNotMatch("Reviewtask passt nicht zur gebundenen Reviewerroute")
             review_slot = {**slot, "pickup_filter": {"enabled": False}}
-            reason = cls._selection_rejection_reason(snapshot, review_slot, selection_policy=selection_policy_pin["policy"])
+            reason = cls._selection_rejection_reason(snapshot, review_slot,
+                selection_policy=selection_policy_pin["policy"], review_grant=_review_grant)
             if reason:
                 raise _TaskDoesNotMatch("Reviewtask passt nicht zur gebundenen Reviewerroute",
                     reason="repository_changed" if reason in _REPOSITORY_REJECTIONS else "changed_selection")
@@ -226,16 +283,18 @@ class WorkerLeaseBinding:
 
     @staticmethod
     def _selection_profile_snapshot(slot):
+        model = slot.get("model") if isinstance(slot, dict) else None
         if (not isinstance(slot, dict) or type(slot.get("id")) is not str
-                or not slot["id"] or type(slot.get("model")) is not str
-                or not slot["model"].strip()):
+                or not slot["id"]
+                or (model is not None and (type(model) is not str or not model.strip()))):
             return None
         fields = ("id", "model", "backend", "role_id", "sub_mode",
-                  "require_assigned_slot", "enforce_model_binding", "pickup_filter", "allowed_repositories")
+                  "require_assigned_slot", "enforce_model_binding", "pickup_filter",
+                  "allowed_repositories", "allowed_tools")
         return {key: copy.deepcopy(slot[key]) for key in fields if key in slot}
 
     @staticmethod
-    def _effective_selection_policy_snapshot(client, snapshot, slot):
+    def _effective_selection_policy_snapshot(client, snapshot, slot, *, _read_only=False):
         """Read the stored global/task policy and bind its exact digest to this task version."""
         if (getattr(client, "mode", None) not in {"local", "remote"}
                 or not isinstance(snapshot, dict) or not isinstance(slot, dict)
@@ -249,7 +308,8 @@ class WorkerLeaseBinding:
             reader = getattr(client, "_task_policy_snapshot", None)
             if not callable(reader):
                 return None
-            stored = reader(snapshot["id"])
+            stored = (reader(snapshot["id"], _read_only=True) if _read_only
+                      else reader(snapshot["id"]))
             if (not isinstance(stored, dict) or stored.get("schema") != TASK_SCHEMA
                     or stored.get("availability") != "available"
                     or type(stored.get("task_id")) is not int
@@ -285,6 +345,9 @@ class WorkerLeaseBinding:
                 "configuration_version": configuration_version,
             }
         except Exception:
+            if _read_only:
+                # Observation failures must keep the prospective scan incomplete.
+                raise
             return None
 
 
@@ -299,6 +362,12 @@ class WorkerLeaseBinding:
 
     @staticmethod
     def _matches_slot(snapshot, slot, *, selection_policy=None):
+        if selection_policy is None and isinstance(slot, dict):
+            try:
+                from .worker_queue_status import worker_selection_policy
+                selection_policy = worker_selection_policy(slot)
+            except Exception:
+                return False
         if selection_policy is None:
             return False
         from .slots_config import task_matches_slot_binding, pickup_filter_rejection
@@ -353,7 +422,14 @@ class WorkerLeaseBinding:
         return cls._selection_rejection_reason(snapshot, slot,selection_policy=selection_policy) is None
 
     @classmethod
-    def _selection_rejection_reason(cls, snapshot, slot, *, selection_policy=None):
+    def _selection_rejection_reason(cls, snapshot, slot, *, selection_policy=None,
+                                    review_grant=None):
+        if selection_policy is None and isinstance(slot, dict):
+            try:
+                from .worker_queue_status import worker_selection_policy
+                selection_policy = worker_selection_policy(slot)
+            except Exception:
+                return 'selection_policy_unavailable'
         if not isinstance(slot,dict) or not isinstance(selection_policy,dict):
             return 'selection_policy_unavailable'
         try:
@@ -369,10 +445,10 @@ class WorkerLeaseBinding:
         if not cls._matches_slot(snapshot,slot,selection_policy=selection_policy):
             from .slots_config import pickup_filter_rejection
             return pickup_filter_rejection(snapshot,cls._effective_pickup_slot(snapshot,slot),selection_policy=selection_policy) or 'pickup_filter'
-        return cls._repository_rejection_reason(snapshot,slot)
+        return cls._repository_rejection_reason(snapshot, slot, review_grant=review_grant)
 
     @classmethod
-    def _repository_rejection_reason(cls, snapshot, slot):
+    def _repository_rejection_reason(cls, snapshot, slot, *, review_grant=None):
         """Require trusted task source authority, then apply an optional repo list."""
         if not isinstance(slot, dict):
             return "repository_capability_missing"
@@ -382,18 +458,49 @@ class WorkerLeaseBinding:
         except Exception:  # noqa: BLE001 -- malformed worker policy fails closed.
             return "repository_capability_missing"
         try:
-            from .worker_repo_registry import resolve_task_repository
+            from .worker_repo_registry import is_verified_result_only_task, registry_path, resolve_task_repository
+            if is_verified_result_only_task(snapshot, slot, repositories):
+                return None
             binding = resolve_task_repository(snapshot.get("id"))
         except Exception:  # noqa: BLE001 -- unreadable/malformed registry fails closed.
+            from .worker_repo_registry import registry_path
+            if cls._valid_result_only_review_grant(snapshot, slot, repositories, review_grant):
+                return None
+            if not repositories and not registry_path().exists():
+                return None
             return "repository_unverified"
         from hub._services.worker_policy_settings import _selection_kernel
         return _selection_kernel().repository_rejection(binding.repository,repositories)
+
+    @staticmethod
+    def _valid_result_only_review_grant(snapshot, slot, repositories, grant):
+        """Narrow repo-gate bridge for a sealed submission-bound result-only review."""
+        if (not isinstance(snapshot, dict) or not isinstance(slot, dict)
+                or slot.get("allowed_tools") != ["task_manage"] or repositories):
+            return False
+        try:
+            from ..worker_result_review import review_grant_allows_repo_free_task
+            return bool(
+                getattr(grant, "target_kind", None) == "submission"
+                and isinstance(grant.target_tree, dict)
+                and grant.target_tree.get("availability") in {"result_only", "absent"}
+                and grant.task_id == snapshot.get("id")
+                and grant.slot_id == slot.get("id")
+                and type(grant.target_task_id) is int and grant.target_task_id > 0
+                and snapshot.get("github_pr_review_required") in (None, False, 0)
+                and snapshot.get("completion_contract_json") is None
+                and review_grant_allows_repo_free_task(
+                    grant, snapshot.get("id"), slot.get("id"), reviewer_slot=slot))
+        except Exception:
+            return False
 
     @classmethod
     def acquire_next(cls, client, slot, *, observe_queue=None, review_route=None,
                      review_requested_model=None, **kwargs):
         """Acquire the actual configured/next canonical task before any inference."""
         from .worker_queue_status import QueueObservation
+        if getattr(client, "mode", None) == "local":
+            _heal_resolver_repository_bindings(client)
         observation = QueueObservation(client, observe_queue, kwargs.get("clock"))
         try:
             return cls._acquire_next_observed(client, slot, observation,
@@ -414,13 +521,6 @@ class WorkerLeaseBinding:
                 explicit = int(explicit)
             observation.candidate(explicit)
             fixed_snapshot = client.task_snapshot(explicit)
-            repository_reason = cls._repository_rejection_reason(fixed_snapshot, slot)
-            if repository_reason:
-                observation.reject(repository_reason)
-                observation.waiting()
-                return None
-            observation.record["matched_count"] += 1
-            observation.record["attempted_count"] += 1
             fixed_version = fixed_snapshot.get("task_version") if isinstance(fixed_snapshot, dict) else None
             review_grant = None
             if getattr(client, "mode", None) == "local":
@@ -444,19 +544,29 @@ class WorkerLeaseBinding:
                             stop_event=kwargs.get("stop_event"), clock=clock)
                     except Exception:
                         review_grant = None
+            repository_reason = cls._repository_rejection_reason(
+                fixed_snapshot, slot, review_grant=review_grant)
+            if repository_reason:
+                observation.reject(repository_reason)
+                observation.waiting()
+                return None
+            observation.record["matched_count"] += 1
+            observation.record["attempted_count"] += 1
             try:
                 acquire_kwargs = dict(kwargs)
                 if review_grant is not None:
                     acquire_kwargs["_review_grant"] = review_grant
                 binding = cls.acquire(client, explicit, slot=slot, **acquire_kwargs)
             except _TaskDoesNotMatch as exc:
-                observation.reject(exc.reason if exc.reason in _REPOSITORY_REJECTIONS else "changed_selection")
-                observation.waiting()
-                return None
+                if exc.reason in _REPOSITORY_REJECTIONS:
+                    observation.reject(exc.reason)
+                    observation.waiting()
+                    return None
+                raise
             except LeaseDeniedError as exc:
                 if exc.reason not in ACQUIRE_DENIALS:
                     raise
-                observation.denied(exc.reason)
+                observation.denied(exc.reason, payload=exc.payload)
                 if exc.reason == "conflict":
                     raise  # A native no-grant conflict still stops this run.
                 if not callable(on_fixed_task_rejected):
@@ -517,18 +627,21 @@ class WorkerLeaseBinding:
                     continue
                 except LeaseDeniedError as exc:
                     if exc.reason == "conflict":
-                        observation.denied(exc.reason)
+                        observation.denied(exc.reason, payload=exc.payload)
                         raise  # A native no-grant conflict still stops this run.
                     # Task-specific denials (incl. an unresolved prior trace) skip only this task.
                     if exc.reason not in ACQUIRE_DENIALS:
                         raise
-                    observation.reject(exc.reason)
+                    observation.reject(exc.reason, payload=exc.payload)
             if not page["has_more"]:
-                reviewed = cls._acquire_review_next(client, slot, observation,
-                    review_route=review_route, review_requested_model=review_requested_model,
-                    **kwargs)
-                if reviewed is not None:
-                    return reviewed
+                # A review-first turn already exhausted this same canonical queue.
+                # Retrying it here duplicates denials and private grant checks.
+                if not review_first:
+                    reviewed = cls._acquire_review_next(client, slot, observation,
+                        review_route=review_route, review_requested_model=review_requested_model,
+                        **kwargs)
+                    if reviewed is not None:
+                        return reviewed
                 observation.waiting()
                 return None
             if not page["tasks"]:
@@ -575,11 +688,8 @@ class WorkerLeaseBinding:
                     continue
                 observation.candidate(task["id"])
                 policy_pin = cls._effective_selection_policy_snapshot(client,task,cls._selection_profile_snapshot(slot))
-                reason = ("selection_policy_unavailable" if policy_pin is None else cls._selection_rejection_reason(
-                    task, {**slot, "pickup_filter": {"enabled": False}},selection_policy=policy_pin["policy"]))
-                if reason:
-                    observation.reject(reason if reason in {"slot_binding", "model_binding",
-                        "explicit_slot_required", "selection_policy_unavailable", "ownership", *_REPOSITORY_REJECTIONS} else "ownership")
+                if policy_pin is None:
+                    observation.reject("selection_policy_unavailable")
                     continue
                 if deferred_versions.get(task["id"]) == task.get("task_version"):
                     observation.reject("deferred_version")
@@ -594,6 +704,13 @@ class WorkerLeaseBinding:
                 if grant is None:
                     observation.reject("ownership")
                     continue
+                reason = cls._selection_rejection_reason(
+                    task, {**slot, "pickup_filter": {"enabled": False}},
+                    selection_policy=policy_pin["policy"], review_grant=grant)
+                if reason:
+                    observation.reject(reason if reason in {"slot_binding", "model_binding",
+                        "explicit_slot_required", "selection_policy_unavailable", "ownership", *_REPOSITORY_REJECTIONS} else "ownership")
+                    continue
                 observation.record["matched_count"] += 1
                 observation.record["attempted_count"] += 1
                 try:
@@ -605,11 +722,11 @@ class WorkerLeaseBinding:
                     observation.reject(exc.reason if exc.reason in _REPOSITORY_REJECTIONS else "changed_selection")
                 except LeaseDeniedError as exc:
                     if exc.reason == "conflict":
-                        observation.denied(exc.reason)
+                        observation.denied(exc.reason, payload=exc.payload)
                         raise
                     if exc.reason not in ACQUIRE_DENIALS:
                         raise
-                    observation.reject(exc.reason)
+                    observation.reject(exc.reason, payload=exc.payload)
             if not page["has_more"]:
                 return None
             if offset >= 100_000:
@@ -630,6 +747,11 @@ class WorkerLeaseBinding:
         with self._lock:
             self.assert_active(soft=soft)
             self._tool_dispatch_count += 1
+
+    def record_capability_denial(self, code):
+        """A tool this worker may not use was refused (fixed denial code)."""
+        with self._lock:
+            self._capability_denials.add(code)
 
     @property
     def decomposition_receipt(self):
@@ -759,8 +881,17 @@ class WorkerLeaseBinding:
         if self._selection_profile is None:
             return
         pin = self._effective_selection_policy_snapshot(self._client,self._snapshot,self._selection_profile)
+        if pin is None:
+            try:
+                reader = getattr(self._client, "_task_policy_snapshot", None)
+                stored = reader(self._snapshot["id"]) if callable(reader) else None
+                if (isinstance(stored, dict) and stored.get("task_id") == self._snapshot.get("id")
+                        and isinstance(stored.get("task_version"), str)
+                        and stored["task_version"] != self._snapshot.get("task_version")):
+                    self._deactivate("task_version_mismatch")
+            except Exception:
+                pass
         if (pin is None or self._selection_policy_pin is None or
-                pin['configuration_version'] != self._selection_policy_pin['configuration_version'] or
                 pin['policy'] != self._selection_policy_pin['policy'] or
                 self._selection_constraints_changed(pin)):
             raise LeaseProtocolError('Gespeicherte Task-Auswahlpolicy ist nicht mehr zugelassen')
@@ -770,7 +901,8 @@ class WorkerLeaseBinding:
             profile = self._selection_profile
             if self._review_grant is not None:
                 profile = {**profile, 'pickup_filter': {'enabled': False}}
-            return self._selection_rejection_reason(self._snapshot,profile,selection_policy=pin['policy']) is not None
+            return self._selection_rejection_reason(self._snapshot, profile,
+                selection_policy=pin['policy'], review_grant=self._review_grant) is not None
         from hub._services.worker_policy_settings import _selection_kernel
         policy = _selection_kernel().SelectionPolicy(**{
             key:pin['policy'][key] for key in ('require_assigned_slot','enforce_model_binding')})
@@ -779,12 +911,19 @@ class WorkerLeaseBinding:
     def matches_execution_slot(self, slot):
         """Actual dispatch uses the same private canonical policy, not preferences."""
         self.assert_active()
-        if self._selection_profile is None or slot.get('id') != self._selection_profile.get('id'):
+        if self._selection_profile is None:
+            return False
+        if not self._selection_profile:
+            from .slots_config import task_matches_slot_binding
+            return task_matches_slot_binding(self._snapshot, slot if isinstance(slot, dict) else {})
+        if slot.get('id') != self._selection_profile.get('id'):
             return False
         actual = {**self._selection_profile, 'id':slot['id'], 'model':slot.get('model')}
         if self._review_grant is not None:
             actual['pickup_filter'] = {'enabled': False}
-        return self._selection_rejection_reason(self._snapshot,actual,selection_policy=self._selection_policy_pin['policy']) is None
+        return self._selection_rejection_reason(self._snapshot, actual,
+            selection_policy=self._selection_policy_pin['policy'],
+            review_grant=self._review_grant) is None
 
     def assert_active(self, soft=False):
         with self._lock:
@@ -898,7 +1037,7 @@ class WorkerLeaseBinding:
                 self._review_grant._last_answer_sha256 = None
 
     def begin_model_execution(self, *, backend_id, requested_model, slot_id, request_sha256,
-                              route_sha256=None):
+                              route_sha256=None, pinned_model=None):
         """Start optional private evidence for this exact live binding and call."""
         with self._lock:
             # A new attempt, including a fallback, supersedes the prior answer.
@@ -924,6 +1063,8 @@ class WorkerLeaseBinding:
                                 "slot_id": slot_id, "request_sha256": request_sha256}
                 if route_sha256 is not None:
                     start_kwargs["route_sha256"] = route_sha256
+                if pinned_model is not None:
+                    start_kwargs["pinned_model"] = pinned_model
                 handle = start(self, **start_kwargs)
             except Exception:
                 # Evidence is optional for the existing personal review path.
@@ -1149,13 +1290,37 @@ class WorkerLeaseBinding:
         with self._lock:
             if not self._active or self._closed or not self._is_current():
                 return False
+            outcome, note = self._return_outcome(note)
             try:
-                self._operation(self._client.release, outcome="return", note=note,
+                self._operation(self._client.release, outcome=outcome, note=note,
                                 check_policy=False)
             except LeaseError:
                 return False
             self._deactivate("lease_returned", close=True)
             return True
+
+    def _before_release(self, note):
+        """PB-14 (#3999): controller hook, e.g. a local WIP commit of the task tree."""
+        hook = getattr(self, "before_return", None)
+        if callable(hook):
+            try:
+                hook(note)
+            except Exception as exc:  # noqa: BLE001 -- the release must still happen
+                log.warning("before_return_failed task_id=%s reason=%s", self.task_id, type(exc).__name__)
+
+    def _return_outcome(self, note):
+        """The n-th identical task-scoped return blocks the task (PB-1, #3985)."""
+        self._before_release(note)
+        if note == "worker_returned_open" and not self._progress:
+            # Handing a task back without a commit is a distinct, faster-blocking reason.
+            note = "worker_returned_open:no_progress"
+        from hub._services.task_return_stats import block_reason_for_next_return
+        try:
+            reason = block_reason_for_next_return(self._client, self.task_id, note)
+        except Exception as exc:  # noqa: BLE001 -- accounting never prevents a return
+            log.warning("return_accounting_unavailable task_id=%s reason=%s", self.task_id, type(exc).__name__)
+            reason = None
+        return ("blocked", reason) if reason else ("return", note)
 
     def execute_task_command(self, operation, arguments):
         from .bound_task_command import bound_task_command
@@ -1163,7 +1328,7 @@ class WorkerLeaseBinding:
             self.assert_active()
             return bound_task_command(operation, arguments, self)
 
-    def quarantine_lease(self):
+    def quarantine_lease(self, *, reason_code=None):
         """Block uncertain tool work canonically; never requeue it as pending."""
         with self._lock:
             if not self._active or self._closed or not self._is_current():
@@ -1171,7 +1336,10 @@ class WorkerLeaseBinding:
             try:
                 ack = self._operation(
                     self._client.release, outcome="blocked", check_policy=False,
-                    note="backend_error_after_tool_dispatch: Toolwirkungen vor Wiederaufnahme prüfen",
+                    note=("backend_error_after_tool_dispatch: task_operation_unconfirmed; "
+                          "Toolwirkungen vor Wiederaufnahme prüfen"
+                          if reason_code == "task_operation_unconfirmed" else
+                          "backend_error_after_tool_dispatch: Toolwirkungen vor Wiederaufnahme prüfen"),
                 )
                 if (not isinstance(ack, LeaseReleaseAck) or ack.released is not True
                         or type(ack.task_id) is not int or type(ack.fence) is not int
@@ -1262,7 +1430,7 @@ class WorkerLeaseBinding:
                     and not self._trace_completion_tokens
                     and self._model_execution_pending is None)
 
-    def record_worktree_result(self, task_id, annotation, *, review=False, result_ref=""):
+    def record_worktree_result(self, task_id, annotation, *, review=False, result_ref="", needs_split=False):
         """Fence a Git result's content; review releases ownership without Done."""
         with self._lock:
             self.assert_active()
@@ -1322,8 +1490,7 @@ class WorkerLeaseBinding:
             # Explicitly valid registry absence and a non-Git contract preserve
             # the existing non-repository result path. Unknown is never absence.
             return None
-        from hub._services.chat.worker_write_guard import snapshot_task_scope
-        from hub._services.worker_scope_evidence import _snapshot_valid
+        from hub._services.worker_scope_evidence import _snapshot_valid, snapshot_task_scope
         try:
             scope = snapshot_task_scope(self.task_id)
         except Exception:
@@ -1370,13 +1537,7 @@ class WorkerLeaseBinding:
             if (not callable(guard) or not guard(self, route=grant.route,
                                                 requested_model=grant.requested_model)):
                 raise LeaseProtocolError("Review-Ziel ist vor der Abgabe nicht mehr aktuell")
-        submitting = (grant is None and isinstance(args, dict) and (
-            args.get("action") in {"done", "submit_result"}
-            or (args.get("action") == "update" and args.get("status") in {"done", "completed"})))
-        prepared_scope = self._prepare_submission_scope() if submitting else None
         result = self._execute_task_manage_locked(args, _dispatch_marked=_dispatch_marked)
-        if prepared_scope is not None:
-            self._confirm_submission_scope(prepared_scope)
         with self._lock:
             submitted_review = (self._review_grant is not None
                 and self._completion_result is not None and self._review_ack is not None)
@@ -1408,7 +1569,7 @@ class WorkerLeaseBinding:
                     if (set(args) != {"action", "task_id"}
                             or type(args.get("task_id")) is not int
                             or args["task_id"] not in {self.task_id, self._review_grant.target_task_id}):
-                        raise LeaseProtocolError("Reviewdetail ist auf die eigene und Zieltask begrenzt")
+                        raise WorkerTaskManageArgumentError("review_detail_shape")
                     snapshot = (self.task_snapshot() if args["task_id"] == self.task_id
                                 else self._client.task_snapshot(args["task_id"]))
                     allowed = ("id", "title", "description", "category", "priority", "project", "status")
@@ -1417,7 +1578,7 @@ class WorkerLeaseBinding:
                         or set(args) != {"action", "task_id", "result"}
                         or type(args.get("task_id")) is not int
                         or args["task_id"] != self.task_id):
-                    raise LeaseProtocolError("Reviewtask erlaubt nur eigenes Detail oder eigenes submit_result")
+                    raise WorkerTaskManageArgumentError("review_submit_shape")
                 # A review child must not be released for arbitrary prose. The
                 # actual backend return was confirmed before normal tool dispatch;
                 # its one submit call must match the proposed result byte for byte.
@@ -1429,10 +1590,14 @@ class WorkerLeaseBinding:
                             or self._model_execution_candidate is None
                             or self._review_grant._last_answer_sha256 is None
                             or answer_digest(self._review_grant._last_answer) !=
-                               self._review_grant._last_answer_sha256
-                            or _verdict_from_answer(self._review_grant._last_answer,
-                                                    self.task_id, args.get("result")) is None):
+                               self._review_grant._last_answer_sha256):
                         raise LeaseProtocolError("Reviewurteil ist nicht durch die bestätigte Modellantwort belegt")
+                    if _verdict_from_answer(self._review_grant._last_answer,
+                                            self.task_id, args.get("result")) is None:
+                        # Checked locally before any dispatch: nothing was applied, so this is
+                        # a correctable shape denial, not an unknown tool effect that would
+                        # quarantine the review and stop the worker (#4143, #4244).
+                        raise WorkerTaskManageArgumentError("review_verdict_shape")
             if action == "list":
                 if set(args) - {"action"}:
                     raise WorkerTaskManageArgumentError("list_fields")
@@ -1450,6 +1615,8 @@ class WorkerLeaseBinding:
                                     or args["task_id"] != self.task_id):
                 raise WorkerTaskManageArgumentError("mutation_scope")
             if action in {"done", "submit_result"}:
+                if self._decomposition_receipt is not None:
+                    raise WorkerTaskManageArgumentError("decomposed_parent_completion")
                 if set(args) - {"action", "task_id", "result"}:
                     raise LeaseProtocolError("Unbekannte Abschlussfelder")
                 from hub._services.task_result_service import validate_submission
@@ -1468,8 +1635,21 @@ class WorkerLeaseBinding:
                 # auf dem Task-Zweig gesichert statt zur Abweisung zu führen.
                 try:
                     from hub import worker_git as _worker_git
-                    auto_commit = _worker_git.auto_commit_task_worktree(
-                        self.task_id, worker_task_binding=self)
+                    from .worker_repo_registry import registry_path, resolve_task_repository
+                    if registry_path().exists():
+                        try:
+                            resolve_task_repository(self.task_id)
+                            has_repo_binding = True
+                        except Exception:
+                            has_repo_binding = False
+                    else:
+                        has_repo_binding = False
+                    auto_commit = (
+                        _worker_git.auto_commit_task_worktree(
+                            self.task_id, worker_task_binding=self)
+                        if has_repo_binding
+                        else {"committed": False, "reason": "no-repo-binding"}
+                    )
                 except Exception as _exc:
                     auto_commit = {"committed": False, "error": str(_exc)}
                 if auto_commit.get("error"):
@@ -1480,6 +1660,8 @@ class WorkerLeaseBinding:
                 try:
                     release = self._operation(self._client.submit_result,
                                               generation=self._generation, result=text,
+                                              **({"cooldown_scope_id": self.cooldown_scope_id}
+                                                 if self.cooldown_session is not None else {}),
                                               **({"_review_binding": self} if self._review_grant is not None else {}))
                 except LeaseDeniedError:
                     # A correlated explicit denial is not an ambiguous commit.
@@ -1510,6 +1692,10 @@ class WorkerLeaseBinding:
                 if set(args) - allowed - {"action", "task_id", "result"}:
                     raise WorkerTaskManageArgumentError("update_fields")
                 changes = {key: value for key, value in args.items() if key in allowed}
+                interim_appended = False
+                if isinstance(changes.get("description"), str):
+                    changes["description"], interim_appended = _keep_assignment(
+                        self._snapshot.get("description"), changes["description"], datetime.now())
                 if "result_max_chars" in changes:
                     value = changes["result_max_chars"]
                     if value is not None and (type(value) is not int or not 1 <= value <= 3000):
@@ -1535,20 +1721,31 @@ class WorkerLeaseBinding:
                         raise WorkerTaskManageArgumentError("update_status")
                     outcome = outcomes[changes["status"]]
                     # Fixed reason codes; a saved partial state stays in the description.
-                    note = "worker_returned_open" if outcome == "return" else "worker_blocked"
+                    if outcome == "return":
+                        outcome, note = self._return_outcome("worker_returned_open")
+                    else:
+                        note = "worker_blocked"
+                        self._before_release(note)
                     self._operation(self._client.release, outcome=outcome, note=note)
                     self._deactivate("status_released", close=True)
                 else:
                     ack = self._operation(self._client.update, changes=changes)
                     self._adopt_task_version(ack.task_version, previous_version=ack.previous_task_version)
                     self._snapshot.update(changes)
-                return f"Task #{self.task_id} aktualisiert: {', '.join(changes)}"
+                return (f"Task #{self.task_id} aktualisiert: {', '.join(changes)}"
+                        + (" (Beschreibung ersetzt den Auftrag nicht; als Zwischenstand angehängt)"
+                           if interim_appended else ""))
             if action in {"decompose", "add"}:
+                if self._snapshot.get("creation_origin") == "worker":
+                    # PB-1 rotation fix: follow-ups of worker-made follow-ups only feed the cascade.
+                    raise WorkerTaskManageArgumentError("followup_depth_exceeded")
                 if action == "add":
                     fields = {"title", "description", "priority", "depends_on", "assigned_to",
                               "category", "required_model", "assigned_slot", "result_max_chars"}
                     if set(args) - fields - {"action"}:
                         raise LeaseProtocolError("Unbekannte Teilaufgabenfelder")
+                    if self._capability_denials:
+                        raise WorkerTaskManageArgumentError("followup_capability_missing")
                     subtasks = [{key: value for key, value in args.items() if key in fields}]
                     close_parent = False
                 else:
@@ -1571,24 +1768,132 @@ class WorkerLeaseBinding:
                     # a blank one would be stored verbatim and leave the child unpickable.
                     if owner is not None and owner != "" and str(owner).strip().casefold() not in _SUBTASK_ASSIGNEES:
                         raise WorkerTaskManageArgumentError("decompose_assignee")
+                prior_decomposition = (self._decomposition_receipt is not None
+                    or re.search(r"\[In \d+ Teilaufgaben zerlegt: \[",
+                                 str(self._snapshot.get("description") or "")))
+                # Add consults native history even when a description marker was
+                # removed; legacy marker text alone is never a pending receipt.
+                if (action == "add" or prior_decomposition
+                        or self._repository_inheritance_state in {"pending", "unavailable"}):
+                    recovery = self._resume_repository_inheritance(
+                        {"subtasks": subtasks, "close_parent": close_parent,
+                         "sequential": args.get("sequential", False)},
+                        allow_new_operation=action == "add")
+                    if recovery is not None:
+                        return recovery
+                    if action == "decompose":
+                        raise WorkerTaskManageArgumentError("decompose_already_decomposed")
                 previous_version = self._snapshot["task_version"]
                 ack = self._operation(self._client.decompose, subtasks=subtasks,
                                       close_parent=close_parent, sequential=args.get("sequential", False),
                                       keep_denied=(action == "decompose"),
                                       soft=(action == "decompose"))
                 if action == "decompose":
+                    if ack.created_ids and not ack.reused_ids:
+                        self._progress = True  # new child tasks are real work; a bare `add` is not
                     self._decomposition_receipt = {
                         "task_id": self.task_id, "previous_version": previous_version,
                         "created_ids": tuple(ack.created_ids), "parent_closed": ack.parent_closed,
                     }
                 self._adopt_task_version(ack.task_version, previous_version=previous_version)
-                self._snapshot["description"] = (self._snapshot.get("description") or "") + (
-                    f"\n[In {ack.created_count} Teilaufgaben zerlegt: {list(ack.created_ids)}]")
+                new_ids = [value for value in ack.created_ids if value not in ack.reused_ids]
+                notes = f"\n[In {len(new_ids)} Teilaufgaben zerlegt: {new_ids}]" if new_ids else ""
+                if ack.reused_ids:
+                    notes += f"\n[Teilaufgabe bereits offen, nicht erneut angelegt: {list(ack.reused_ids)}]"
+                self._snapshot["description"] = (self._snapshot.get("description") or "") + notes
                 if ack.parent_closed:
                     self.invalidate("decompose_closed_parent")
                     raise LeaseProtocolError("Zerlegung hat unerlaubt den Parent abgeschlossen")
+                self._inherit_decomposed_subtask_bindings(ack.created_ids)
+                if self._repository_inheritance_state == "unavailable":
+                    return self._repository_inheritance_message()
                 if action == "add":
+                    if ack.created_ids[0] in ack.reused_ids:
+                        return (f"Task #{ack.created_ids[0]} besteht bereits als offene Teilaufgabe mit gleichem "
+                                f"Titel; nicht erneut angelegt: {subtasks[0]['title']}")
                     return f"Task #{ack.created_ids[0]} erstellt: {subtasks[0]['title']}"
+                reused_note = (f"; bereits offen und wiederverwendet: IDs {list(ack.reused_ids)}"
+                               if ack.reused_ids else "")
                 return (f"Task #{self.task_id} in {ack.created_count} Teilaufgaben zerlegt: "
-                        f"IDs {list(ack.created_ids)}")
+                        f"IDs {list(ack.created_ids)}{reused_note}")
             raise LeaseProtocolError("Unbekannte Task-Aktion")
+
+    def _resume_repository_inheritance(self, operation, *, allow_new_operation):
+        """Inspect completion before deciding whether this request is a retry."""
+        self._inherit_decomposed_subtask_bindings(None, operation=operation, inspect_only=True)
+        state = self._repository_inheritance_state
+        if state == "not_required":
+            return None
+        if (state == "absent" and allow_new_operation
+                and self._decomposition_receipt is None):
+            return None
+        matches = self._repository_inheritance_request_matches
+        if state == "bound":
+            if allow_new_operation:
+                return None
+            if matches:
+                return self._repository_inheritance_message()
+            raise WorkerTaskManageArgumentError("decompose_already_decomposed")
+        if state == "pending":
+            if matches:
+                self._inherit_decomposed_subtask_bindings(None, operation=operation)
+                return self._repository_inheritance_message()
+            self._repository_inheritance_reason = "repository_inheritance_pending"
+            return (f"Task #{self.task_id}: Vorherige Repository-Vererbung ist noch offen "
+                    "(repository_inheritance_pending). Die neue Operation wurde nicht ausgeführt "
+                    "und nicht als Wiederholung behandelt. Zuerst den passenden ursprünglichen "
+                    "Aufruf wiederaufnehmen oder den bestehenden Lead-Operatorpfad verwenden.")
+        return self._repository_inheritance_message()
+
+    def _repository_inheritance_message(self):
+        if getattr(self, "_repository_inheritance_state", None) == "bound":
+            return (f"Task #{self.task_id}: Repository-Bindungen bestätigt für native Teilaufgaben "
+                    f"{list(self._repository_inheritance_ids)}; keine neuen Teilaufgaben angelegt.")
+        reason = getattr(self, "_repository_inheritance_reason", "repository_inheritance_unavailable")
+        return (f"Task #{self.task_id}: Teilaufgaben sind bereits angelegt; Repository-Bindungen noch nicht bestätigt "
+                f"({reason}). Nach Behebung des Blockers den identischen Aufruf wiederholen; "
+                "es werden dabei keine neuen Teilaufgaben erzeugt. Historische Belege ohne Kind-Pins "
+                "benötigen die bestehende Lead-Operator-Reparatur.")
+
+    def _inherit_decomposed_subtask_bindings(self, created_ids, *, registry_file=None,
+                                             operation=None, inspect_only=False):
+        """Retry only the durable native decomposition, with current holder/child CAS."""
+        from pathlib import Path
+        from hub._services.task_lease_client import TaskLeaseClient
+        from .worker_repo_registry import registry_path, inherit_decomposed_task_repositories
+        self._repository_inheritance_state = "not_required"
+        self._repository_inheritance_reason = None
+        self._repository_inheritance_ids = ()
+        self._repository_inheritance_changed = False
+        self._repository_inheritance_request_matches = False
+        path = registry_path()
+        if (registry_file is not None and Path(registry_file) != path
+                or created_ids is not None and not created_ids
+                or type(self._client) is not TaskLeaseClient
+                or self._client.mode != "local" or self._client._conn is not None
+                or not path.exists() and not path.is_symlink()):
+            return False  # No positive binding claim on unsupported or legacy routes.
+        try:
+            from hub._services.task_lease import _decomposition_request_digest
+            request_digest = (_decomposition_request_digest(**operation)
+                              if isinstance(operation, dict) else None)
+            result = inherit_decomposed_task_repositories(self, expected_child_ids=created_ids,
+                request_sha256=request_digest, inspect_only=inspect_only)
+            self._repository_inheritance_state = result["state"]
+            self._repository_inheritance_request_matches = result.get("request_matches") is True
+            self._repository_inheritance_ids = result["created_ids"]
+            self._repository_inheritance_changed = result["changed"]
+            if created_ids is None and result["changed"]:
+                self._progress = True  # Confirmed repair, never a repeated bare add.
+            return result["state"] == "bound"
+        except Exception as exc:
+            self._repository_inheritance_state = "unavailable"
+            self._repository_inheritance_reason = getattr(
+                exc, "reason_code", "repository_inheritance_unavailable")
+            if (inspect_only
+                    and self._repository_inheritance_reason == "decomposition_receipt_missing"):
+                self._repository_inheritance_state = "absent"
+                return False
+            log.warning("worker_repository_inheritance task_id=%s reason_code=%s",
+                        self.task_id, self._repository_inheritance_reason)
+            return False

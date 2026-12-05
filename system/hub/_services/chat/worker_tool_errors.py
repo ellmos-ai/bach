@@ -49,6 +49,7 @@ _POLICY_REASONS = {
     "task_binding_required": frozenset({"not_started"}),
     "worker_context_denied": frozenset({"not_applied"}),
     "write_grant_denied": frozenset({"not_applied"}),
+    "bound_check_denied": frozenset({"not_applied"}),
     "mode_not_authorized": frozenset({"not_applied"}),
     "mode_unavailable": frozenset({"not_applied"}),
     "provider_unavailable": frozenset({"not_applied"}),
@@ -68,6 +69,16 @@ _POLICY_REASONS = {
     "no_updates": frozenset({"not_applied"}),
     "unsupported_action": frozenset({"not_applied"}),
 }
+
+# Closed public causes whose producer can prove that no operation was applied.
+# Trace consumers may display these; they are never effect/lease authority.
+CONFIRMED_REJECTION_REASONS = frozenset(
+    [reason for reason, effects in _POLICY_REASONS.items()
+     if effects <= {"not_applied", "not_started"}]
+    + [reason for _, reason, effects in _ERRORS.values()
+       if effects <= {"not_applied", "not_started"}]
+)
+
 
 def _error_spec(code, reason=None):
     if not isinstance(code, str):

@@ -34,6 +34,7 @@ import importlib
 import importlib.util
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -69,8 +70,34 @@ _REQUIRED_SYMBOLS = {
     "CompositeStateSource": ("sources", "CompositeStateSource"),
     "FilesStateSource": ("sources", "FilesStateSource"),
     "GitStateSource": ("sources", "GitStateSource"),
-    "_run_active_checks": ("cli", "_run_active_checks"),
 }
+
+
+def _fallback_run_active_checks(resolved: dict, build_state_source):
+    """Mirror the supported CheckRunner contract when the CLI helper is absent."""
+    def _runner(config, project_dir: Path, state, *, now: float | None = None):
+        now = time.time() if now is None else now
+        if state.messages_sent >= config.mode.max_messages_per_session:
+            return None
+        if (
+            state.last_message_ts is not None
+            and (now - state.last_message_ts) < config.mode.cooldown_minutes * 60
+        ):
+            return None
+
+        project_state = build_state_source(config, project_dir).snapshot()
+        runner = resolved["CheckRunner"](resolved["CHECK_REGISTRY"])
+        for check_name in config.mode.checks:
+            message = runner.run(
+                check_name, project_state, config, state.runtime_for(check_name)
+            )
+            if message is not None:
+                state.messages_sent += 1
+                state.last_message_ts = now
+                return message
+        return None
+
+    return _runner
 
 _INTERCEPTOR_NAME = "external-workflowhooker"
 
@@ -114,6 +141,27 @@ class ExternalWorkflowInterceptor:
         if missing:
             raise RuntimeError(
                 f"workflowhooker-Contract verletzt, fehlende Symbole: {missing}"
+            )
+        try:
+            cli_mod = importlib.import_module(f"{WORKFLOWHOOKER_MODULE}.cli")
+        except ImportError as exc:
+            raise RuntimeError(
+                "workflowhooker.cli konnte nicht importiert werden "
+                f"(Abhängigkeit fehlt oder Paket inkompatibel): {exc}"
+            ) from exc
+
+        active_checks = getattr(cli_mod, "_run_active_checks", None)
+        if callable(active_checks):
+            resolved["_run_active_checks"] = active_checks
+        else:
+            build_state_source = getattr(cli_mod, "_build_state_source", None)
+            if not callable(build_state_source):
+                raise RuntimeError(
+                    "workflowhooker.cli verletzt den Contract: "
+                    "_run_active_checks und _build_state_source fehlen"
+                )
+            resolved["_run_active_checks"] = _fallback_run_active_checks(
+                resolved, build_state_source
             )
         self._mod = resolved
         self._runner = resolved["_run_active_checks"]

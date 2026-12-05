@@ -35,10 +35,13 @@ from .base import BaseHandler
 from .scheduler_provider import (
     ROLLBACK_ENV_VAR,
     create_external_scheduler_adapter,
+    external_scheduler_state_db,
     probe_scheduler_provider,
 )
 
 
+from hub._services.ocean_stack_bridge import deprecated_legacy_bach
+@deprecated_legacy_bach("ellmos-scheduler")
 class SchedulerHandler(BaseHandler):
     """Handler fuer scheduler Operationen (ehemals DaemonHandler)."""
 
@@ -1097,10 +1100,7 @@ class SchedulerHandler(BaseHandler):
 
     def _external_state_db(self) -> Path:
         """Isolierter State-Store des externenSchedulers (nie die Legacy-DB)."""
-        env_path = os.environ.get("BACH_EXTERNAL_SCHEDULER_DB")
-        if env_path:
-            return Path(env_path).expanduser().resolve()
-        return self.data_dir / "scheduler_external" / "state.db"
+        return external_scheduler_state_db(self.data_dir)
 
     def _external_provider_gate(self) -> tuple | None:
         """Fail-Closed-Gate fuer explizite external-Befehle (kein stiller Fallback)."""

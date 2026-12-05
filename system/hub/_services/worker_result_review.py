@@ -30,6 +30,9 @@ _INTENT_SCHEMA = "bach.worker-result-review-intent.v1"
 _REVIEW_SCHEMA = "bach.worker-result-model-review.v1"
 _EXTERNAL_INTENT_SCHEMA = "bach.worker-result-review-intent.external-attested.v1"
 _EXTERNAL_REVIEW_SCHEMA = "bach.worker-result-model-review.external-attested.v1"
+_UNSCOPED_INTENT_SCHEMA = "bach.worker-result-review-intent.submission-bound.v1"
+_UNSCOPED_REVIEW_SCHEMA = "bach.worker-result-model-review.submission-bound.v1"
+_UNSCOPED_REVISION_SCHEMA = "bach.worker-submission-bound-revision.v1"
 _INVALID_SCHEMA = "bach.worker-review-invalid-result.v1"
 _OBSOLETE_SCHEMA = "bach.worker-review-obsolete-child.v1"
 _READ_SCHEMA = "bach.worker-result-review-evidence.v1"
@@ -40,6 +43,14 @@ _PR_REFERENCE = re.compile(r"github\.com/[^/\s]+/[^/\s]+/pull/\d+", re.IGNORECAS
 # Bounded for small local reviewer contexts; a cut diff can never be approved.
 _TREE_DIFF_LIMIT = 40000
 _SOURCE = "worker-result-review:v1:"
+_HASHBOUND_INTENT_SCHEMA = "bach.worker-result-review-intent.hash-bound.v1"
+_HASHBOUND_REVIEW_SCHEMA = "bach.worker-result-model-review.hash-bound.v1"
+REVIEW_INTENT_SCHEMAS = frozenset({
+    _INTENT_SCHEMA,
+    _EXTERNAL_INTENT_SCHEMA,
+    _UNSCOPED_INTENT_SCHEMA,
+    _HASHBOUND_INTENT_SCHEMA,
+})
 
 
 class ReviewGrant:
@@ -49,6 +60,7 @@ class ReviewGrant:
                  "target_revision", "target_kind", "target_tree", "worker_id", "host",
                  "generation", "slot_id", "route",
                  "requested_model", "principal_id", "policy_version", "identity_version",
+                 "_repo_free",
                  "_is_current", "_stop_event", "_last_answer", "_last_answer_sha256")
 
     def __init__(self, *, _seal=None, **values):
@@ -86,22 +98,61 @@ def _table(conn, name):
                         (name,)).fetchone() is not None
 
 
+_INTENTS_DDL = """CREATE TABLE IF NOT EXISTS worker_result_review_intents (
+    review_task_id INTEGER PRIMARY KEY, target_task_id INTEGER NOT NULL,
+    target_result_id INTEGER, target_revision TEXT NOT NULL,
+    intent TEXT NOT NULL, intent_sha256 TEXT NOT NULL, event_id INTEGER NOT NULL,
+    UNIQUE(target_result_id, target_revision))"""
+
+_REVIEWS_DDL = """CREATE TABLE IF NOT EXISTS worker_result_model_reviews (
+    review_task_id INTEGER PRIMARY KEY, target_task_id INTEGER NOT NULL,
+    target_result_id INTEGER, target_revision TEXT NOT NULL,
+    child_result_id INTEGER NOT NULL UNIQUE, receipt TEXT NOT NULL,
+    receipt_sha256 TEXT NOT NULL, event_id INTEGER NOT NULL,
+    UNIQUE(target_result_id, target_revision))"""
+
+_HASHBOUND_TABLES = {
+    "worker_result_review_intents": (
+        _INTENTS_DDL,
+        "review_task_id, target_task_id, target_result_id, target_revision, "
+        "intent, intent_sha256, event_id",
+    ),
+    "worker_result_model_reviews": (
+        _REVIEWS_DDL,
+        "review_task_id, target_task_id, target_result_id, target_revision, "
+        "child_result_id, receipt, receipt_sha256, event_id",
+    ),
+}
+
+
+def _rebuild_hashbound_table(conn, table):
+    ddl, columns = _HASHBOUND_TABLES[table]
+    legacy = table + "_hashbound_legacy"
+    conn.execute("ALTER TABLE " + table + " RENAME TO " + legacy)
+    conn.execute(ddl)
+    conn.execute("INSERT INTO " + table + " (" + columns + ") SELECT " + columns
+                 + " FROM " + legacy)
+    conn.execute("DROP TABLE " + legacy)
+    if table == "worker_result_review_intents":
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_worker_review_target "
+                     "ON worker_result_review_intents(target_task_id, target_result_id)")
+
+
+def _rebuild_hashbound_schema(conn):
+    for table in _HASHBOUND_TABLES:
+        info = conn.execute("PRAGMA table_info(" + table + ")").fetchall()
+        if any(row[1] == "target_result_id" and row[3] for row in info):
+            _rebuild_hashbound_table(conn, table)
+
+
 def _ensure_schema(conn):
     if not conn.in_transaction:
         raise RuntimeError("Review-Schema benötigt einen Writer")
-    conn.execute("""CREATE TABLE IF NOT EXISTS worker_result_review_intents (
-        review_task_id INTEGER PRIMARY KEY, target_task_id INTEGER NOT NULL,
-        target_result_id INTEGER NOT NULL, target_revision TEXT NOT NULL,
-        intent TEXT NOT NULL, intent_sha256 TEXT NOT NULL, event_id INTEGER NOT NULL,
-        UNIQUE(target_result_id,target_revision))""")
+    conn.execute(_INTENTS_DDL)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_worker_review_target "
                  "ON worker_result_review_intents(target_task_id,target_result_id)")
-    conn.execute("""CREATE TABLE IF NOT EXISTS worker_result_model_reviews (
-        review_task_id INTEGER PRIMARY KEY, target_task_id INTEGER NOT NULL,
-        target_result_id INTEGER NOT NULL, target_revision TEXT NOT NULL,
-        child_result_id INTEGER NOT NULL UNIQUE, receipt TEXT NOT NULL,
-        receipt_sha256 TEXT NOT NULL, event_id INTEGER NOT NULL,
-        UNIQUE(target_result_id,target_revision))""")
+    conn.execute(_REVIEWS_DDL)
+    _rebuild_hashbound_schema(conn)
 
 
 def _policy_snapshot(conn, task_id):
@@ -166,14 +217,25 @@ def _target_record(conn, task_id, *, repo_root=None, worktrees_dir=None):
         projected = project_scope_evidence(
             read_result(conn, task_id), repo_root=repo_root, worktrees_dir=worktrees_dir)
         record = projected.get("result")
-        if (projected.get("status") != "review" or not isinstance(record, dict)
+        if not isinstance(record, dict):
+            return None
+        if type(record.get("submission_revision")) is not str:
+            if (type(record.get("result_sha256")) is not str
+                    or not _HEX.fullmatch(record["result_sha256"])
+                    or projected.get("status") != "review"
+                    or record.get("reason") != "awaiting_review"
+                    or record.get("scope", {}).get("availability") != "available"
+                    or not isinstance(record.get("result"), (str, bytes))
+                    or hashlib.sha256(record["result"]).hexdigest() != record["result_sha256"]):
+                return None
+            return record
+        if (projected.get("status") != "review"
                 or record.get("reason") != "awaiting_review"
                 or record.get("submission", {}).get("availability") != "available"
                 or source_pin(record) is None
                 or (source_kind(record) == "native" and
                     (type(author_slot(record)) is not str or not author_slot(record)))
                 or record.get("scope", {}).get("availability") != "available"
-                or type(record.get("submission_revision")) is not str
                 or not _SUBMISSION_REVISION.fullmatch(record["submission_revision"])
                 or not isinstance(record.get("result_revision"), str)
                 or not _HEX.fullmatch(record["result_revision"])):
@@ -206,6 +268,14 @@ def _review_pin(record):
 def _tree_state_valid(state):
     if state == {"availability": "absent"}:
         return True
+    if (type(state) is dict and set(state) == {
+            "availability", "preflight_event_id", "preflight_sha256"}
+            and state.get("availability") == "result_only"
+            and type(state.get("preflight_event_id")) is int
+            and state["preflight_event_id"] > 0
+            and type(state.get("preflight_sha256")) is str
+            and _HEX.fullmatch(state["preflight_sha256"])):
+        return True
     return (type(state) is dict
             and set(state) == {"availability", "base_oid", "head_oid", "diff", "diff_sha256",
                                "diff_chars", "truncated"}
@@ -228,18 +298,163 @@ def submission_bound_revision(record, tree_state):
                     "tree_sha256": _digest(tree_state)})
 
 
-def _tree_state(task_id, *, repo_root=None, worktrees_dir=None):
-    """Observe the task tree once, before an intent exists; None if unproven."""
+def _verified_result_only_author(conn, task_id, record):
+    """Revalidate the current author profile and task registry without Git roots."""
+    from .chat.worker_queue_status import worker_selection_policy
+    from .chat.worker_repo_registry import is_verified_result_only_task
+
+    task = _row(conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)))
+    slot_id = author_slot(record)
+    if task is None or type(slot_id) is not str or not slot_id:
+        return None
+    profile = _configured_slot(slot_id)
+    if profile is None:
+        return None
+    slot = {**profile, "id": slot_id}
+    allowed_repositories = worker_selection_policy(slot)["allowed_repositories"]
+    if not is_verified_result_only_task(task, slot, allowed_repositories):
+        return False
+    return True
+
+
+def _result_only_repo_scope(conn, task_id, record, *, repo_root=None, worktrees_dir=None):
+    """Resolve canonical Git roots only for a currently verified task_manage-only task."""
+    from pathlib import Path
+    from hub import worker_git
+    if not _verified_result_only_author(conn, task_id, record):
+        return None
+    canonical_repo = Path(worker_git.get_live_repo_root()).expanduser().resolve(strict=True)
+    canonical_worktrees = Path(worker_git.get_worktrees_dir()).expanduser().resolve(strict=True)
+    selected_repo = Path(repo_root or canonical_repo).expanduser().resolve(strict=True)
+    selected_worktrees = Path(worktrees_dir or canonical_worktrees).expanduser().resolve(strict=True)
+    if selected_repo != canonical_repo or selected_worktrees != canonical_worktrees:
+        return None
+    return canonical_repo, canonical_worktrees
+
+
+def _configured_slot(slot_id):
+    """Resolve one unambiguous current local slot profile."""
+    from .chat.slots_config import load_slots_config
+    if type(slot_id) is not str or not slot_id or slot_id.strip() != slot_id:
+        return None
+    config = load_slots_config(strict=True)
+    matches = []
+    for key, profile in config.get("slots", {}).items():
+        if isinstance(profile, dict) and (profile.get("id") == slot_id or key == slot_id):
+            matches.append(profile)
+    for profile in config.get("dynamic_workers", []):
+        if isinstance(profile, dict) and profile.get("id") == slot_id:
+            matches.append(profile)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _registry_task_states(task_ids):
+    """Read target and child repository state from one strict registry snapshot."""
+    from .chat.worker_repo_registry import canonical_task_id, load_registry, registry_path
+    registry = load_registry(registry_path())
+    tasks = registry["tasks"]
+    return tuple("registered" if str(canonical_task_id(task_id)) in tasks else "unregistered"
+                 for task_id in task_ids)
+
+
+def _repo_free_reviewer_slot(slot_id):
+    """Reviewer profile is local, task-manage-only, and has no repo allowlist."""
+    from .chat.worker_queue_status import worker_selection_policy
+    profile = _configured_slot(slot_id)
+    if profile is None:
+        return False
+    tools = profile.get("allowed_tools")
+    if not isinstance(tools, (list, tuple)) or list(tools) != ["task_manage"]:
+        return False
+    return worker_selection_policy({**profile, "id": slot_id})["allowed_repositories"] == []
+
+
+def _review_slot_is_repo_free(slot, slot_id):
+    if (not isinstance(slot, dict) or slot.get("id") != slot_id
+            or list(slot.get("allowed_tools", [])) != ["task_manage"]):
+        return False
+    from .chat.worker_queue_status import worker_selection_policy
+    try:
+        return worker_selection_policy(slot)["allowed_repositories"] == []
+    except Exception:
+        return False
+
+
+def _repo_free_review_target(conn, found, target, slot_id, *, reviewer_slot=None):
+    """Seal only a current, registry-unbound result-only or verified-absent target."""
+    try:
+        receipt = found["receipt"]
+        tree = receipt.get("tree_state")
+        if (receipt.get("schema") != _UNSCOPED_INTENT_SCHEMA
+                or not _tree_state_valid(tree)
+                or tree.get("availability") not in {"absent", "result_only"}
+                or target.get("tree_state") != tree
+                or (reviewer_slot is not None
+                    and not _review_slot_is_repo_free(reviewer_slot, slot_id))):
+            return False
+        if tree.get("availability") == "absent":
+            if (not _repo_free_reviewer_slot(slot_id)
+                    or _result_only_repo_scope(conn, receipt["target_task_id"], target) is None):
+                return False
+        return _registry_task_states((receipt["target_task_id"], found["task"]["id"])) == (
+            "unregistered", "unregistered")
+    except Exception:
+        return False
+
+
+def review_grant_allows_repo_free_task(grant, task_id, slot_id, *, reviewer_slot=None):
+    """Recheck the sealed repo-free grant and both current registry bindings."""
+    if (not _grant_valid(grant) or getattr(grant, "_repo_free", False) is not True
+            or getattr(grant, "task_id", None) != task_id
+            or getattr(grant, "slot_id", None) != slot_id
+            or getattr(grant, "target_kind", None) != "submission"
+            or not isinstance(getattr(grant, "target_tree", None), dict)
+            or grant.target_tree.get("availability") not in {"absent", "result_only"}):
+        return False
+    try:
+        target_state = grant.target_tree["availability"]
+        slot_ok = (_repo_free_reviewer_slot(slot_id) if target_state == "absent"
+                   else _review_slot_is_repo_free(reviewer_slot, slot_id))
+        return (slot_ok and _registry_task_states((grant.target_task_id, task_id))
+                == ("unregistered", "unregistered"))
+    except Exception:
+        return False
+
+
+def _tree_state(task_id, *, repo_root=None, worktrees_dir=None, conn=None, record=None):
+    """Observe a task tree; RuntimeError may use only a verified repo-free absence proof."""
     from .chat.worker_write_guard import WorkerWriteGuardError, task_tree_diff
     from .worker_completion_policy import _definitely_missing_task_tree
+
     try:
         return task_tree_diff(task_id, limit=_TREE_DIFF_LIMIT, repo_root=repo_root,
                               worktrees_dir=worktrees_dir)
     except (WorkerWriteGuardError, OSError, ValueError):
-        pass
-    if _definitely_missing_task_tree(task_id, repo_root=repo_root, worktrees_dir=worktrees_dir):
-        return {"availability": "absent"}
-    return None
+        if conn is not None and isinstance(record, dict):
+            from .worker_scope_evidence import result_only_witness_history_exists
+            if result_only_witness_history_exists(conn, task_id) is not False:
+                return None
+        if _definitely_missing_task_tree(task_id, repo_root=repo_root,
+                                         worktrees_dir=worktrees_dir):
+            return {"availability": "absent"}
+        return None
+    except RuntimeError:
+        if conn is None or not isinstance(record, dict):
+            return None
+        from .worker_scope_evidence import result_only_witness_history_exists
+        if result_only_witness_history_exists(conn, task_id) is not False:
+            return None
+        try:
+            roots = _result_only_repo_scope(
+                conn, task_id, record, repo_root=repo_root,
+                worktrees_dir=worktrees_dir)
+        except Exception:
+            return None
+        if roots is None:
+            return None
+        if _definitely_missing_task_tree(task_id, repo_root=roots[0], worktrees_dir=roots[1]):
+            return {"availability": "absent"}
+        return None
 
 
 def _unscoped_guard(conn, record):
@@ -266,14 +481,31 @@ def tree_fingerprint(state):
         return None
     if state["availability"] == "absent":
         return {"availability": "absent"}
+    if state["availability"] == "result_only":
+        return {key: state[key] for key in (
+            "availability", "preflight_event_id", "preflight_sha256")}
     return {key: state[key] for key in ("availability", "base_oid", "head_oid",
                                         "diff_sha256", "diff_chars")}
 
 
-def _tree_unchanged(task_id, fingerprint, *, repo_root=None, worktrees_dir=None):
+def _tree_unchanged(task_id, fingerprint, *, repo_root=None, worktrees_dir=None,
+                    conn=None, record=None):
     """Fresh Git observation: the task tree still equals the stored package."""
-    observed = tree_fingerprint(_tree_state(task_id, repo_root=repo_root,
-                                            worktrees_dir=worktrees_dir))
+    if (type(fingerprint) is dict and fingerprint.get("availability") == "result_only"
+            and _tree_state_valid(fingerprint)):
+        try:
+            from .chat.worker_repo_registry import load_registry, registry_path
+            return (registry_path().exists()
+                    and str(task_id) not in load_registry()["tasks"])
+        except Exception:
+            return False
+    if fingerprint == {"availability": "absent"} and conn is not None:
+        from .worker_scope_evidence import result_only_witness_history_exists
+        if result_only_witness_history_exists(conn, task_id) is not False:
+            return False
+    observed = tree_fingerprint(_tree_state(
+        task_id, repo_root=repo_root, worktrees_dir=worktrees_dir, conn=conn,
+        record=record))
     return observed is not None and observed == fingerprint
 
 
@@ -299,10 +531,22 @@ def _unscoped_target_record(conn, task_id, *, tree_state=None, check_tree=False,
                 or not _unscoped_guard(conn, record)):
             return None
         if tree_state is None:
-            tree_state = _tree_state(task_id, repo_root=repo_root, worktrees_dir=worktrees_dir)
-        elif check_tree and not _tree_unchanged(task_id, tree_fingerprint(tree_state),
-                                                repo_root=repo_root, worktrees_dir=worktrees_dir):
-            return None
+            from .worker_scope_evidence import read_result_only_scope
+            tree_state = read_result_only_scope(conn, record)
+            if tree_state is None:
+                tree_state = _tree_state(task_id, repo_root=repo_root,
+                                         worktrees_dir=worktrees_dir, conn=conn,
+                                         record=record)
+        elif check_tree:
+            if tree_state.get("availability") == "result_only":
+                from .worker_scope_evidence import read_result_only_scope
+                current = read_result_only_scope(conn, record)
+                if current != tree_state:
+                    return None
+            elif not _tree_unchanged(task_id, tree_fingerprint(tree_state),
+                                     repo_root=repo_root, worktrees_dir=worktrees_dir,
+                                     conn=conn, record=record):
+                return None
         revision = submission_bound_revision(record, tree_state)
         if revision is None:
             return None
@@ -328,7 +572,14 @@ def _target_authority(conn, record):
         current = _policy_snapshot(conn, record["task_id"])
         model_ids = _identity_snapshot(conn)
         author = author_principal(model_ids, record)
+        unscoped = author is None and _unscoped_guard(conn, record)
+        if unscoped:
+            author = identity.principal_for_execution(model_ids, record["execution"])
         exclude_author = settings.exclude_author_model(conn)
+        if author is None and not exclude_author and (unscoped or source_pin(record) is not None):
+            # The fresh run is the independence unit (user rule 2026-10-25). An
+            # active author-model ban needs the real identity and stays closed.
+            author = _unmapped_author(record)
         eligible = (_policy_eligible(policy, author, exclude_author=exclude_author)
                     if author is not None else ())
         if (policy.get("availability") != "available" or author is None
@@ -361,7 +612,7 @@ def _same_target_db(conn, record, authority):
                   "status_revision", "submitted_status_event_id")
         if any(observed.get(key) != record.get(key) for key in fields):
             return False
-        if source_pin(observed) is None or source_pin(observed) != source_pin(record):
+        if _review_pin(observed) is None or _review_pin(observed) != _review_pin(record):
             return False
         resolved = _target_authority(conn, observed)
         return bool(resolved and all(resolved[key] == authority[key]
@@ -371,9 +622,23 @@ def _same_target_db(conn, record, authority):
         return False
 
 
+def _intent_schema(target):
+    return (_EXTERNAL_INTENT_SCHEMA if source_kind(target) == "external_attested"
+            else _UNSCOPED_INTENT_SCHEMA if _unscoped_pin(target) is not None else _INTENT_SCHEMA)
+
+
+def _review_schema(target):
+    return (_EXTERNAL_REVIEW_SCHEMA if source_kind(target) == "external_attested"
+            else _UNSCOPED_REVIEW_SCHEMA if _unscoped_pin(target) is not None else _REVIEW_SCHEMA)
+
+
 def _intent_author_fields(target):
     if source_kind(target) == "external_attested":
         return {"author_source": source_pin(target)}
+    if _unscoped_pin(target) is not None:
+        return {"execution_revision": target["execution"]["execution_revision"],
+                "author_execution_id": target["execution"]["execution_id"],
+                "author_slot_id": author_slot(target)}
     return {"execution_revision": target["execution"]["execution_revision"],
             "scope_receipt_sha256": target["scope"]["scope_receipt_sha256"],
             "author_execution_id": target["execution"]["execution_id"],
@@ -395,6 +660,13 @@ def _intent_source_valid(receipt):
     if receipt.get("schema") == _EXTERNAL_INTENT_SCHEMA:
         return (_external_pin_valid(receipt.get("author_source"))
                 and receipt["author_source"]["model_principal_id"] == receipt.get("author_id"))
+    if receipt.get("schema") == _UNSCOPED_INTENT_SCHEMA:
+        return (type(receipt.get("execution_revision")) is str
+                and _HEX.fullmatch(receipt["execution_revision"]) is not None
+                and all(type(receipt.get(key)) is str and receipt[key] for key in (
+                    "author_execution_id", "author_slot_id"))
+                and (revision := submission_bound_revision(receipt, receipt.get("tree_state")))
+                is not None and receipt.get("target_revision") == revision)
     return (receipt.get("schema") == _INTENT_SCHEMA
         and all(type(receipt.get(key)) is str and _HEX.fullmatch(receipt[key]) for key in (
             "execution_revision", "scope_receipt_sha256"))
@@ -403,8 +675,8 @@ def _intent_source_valid(receipt):
 
 
 def _intent_source_matches(receipt, target):
-    expected_schema = _EXTERNAL_INTENT_SCHEMA if source_kind(target) == "external_attested" else _INTENT_SCHEMA
-    fields = _intent_author_fields(target) if source_pin(target) is not None else None
+    expected_schema = _intent_schema(target)
+    fields = _intent_author_fields(target) if _review_pin(target) is not None else None
     return (fields is not None and receipt.get("schema") == expected_schema
             and _intent_source_valid(receipt)
             and all(receipt.get(key) == value for key, value in fields.items()))
@@ -418,7 +690,7 @@ def _intent_same_author(receipt, target):
     this recovery path must detect. Normal dispatch/submit still requires
     the complete source match.
     """
-    if source_kind(target) != "native":
+    if source_kind(target) != "native" or _unscoped_pin(target) is not None:
         return _intent_source_matches(receipt, target)
     return (source_pin(target) is not None and receipt.get("schema") == _INTENT_SCHEMA
             and _intent_source_valid(receipt)
@@ -434,8 +706,7 @@ def _review_author_fields(target):
 
 
 def _review_source_matches(receipt, target):
-    expected_schema = _EXTERNAL_REVIEW_SCHEMA if source_kind(target) == "external_attested" else _REVIEW_SCHEMA
-    if receipt.get("schema") != expected_schema or source_pin(target) is None:
+    if receipt.get("schema") != _review_schema(target) or _review_pin(target) is None:
         return False
     if source_kind(target) == "external_attested" and not _external_pin_valid(receipt.get("author_source")):
         return False
@@ -457,31 +728,45 @@ def _intent(conn, review_task_id):
         return None
     try:
         receipt = json.loads(row["intent"])
+        hashbound = isinstance(receipt, dict) and receipt.get("schema") == _HASHBOUND_INTENT_SCHEMA
+        required = ({"schema", "review_task_id", "target_task_id", "target_result_id",
+                     "target_revision", "task_version", "policy_version",
+                     "identity_version"} if hashbound else
+                    {"schema", "review_task_id", "target_task_id", "target_result_id",
+                     "target_revision", "submission_revision", "author_generation",
+                     "author_id", "policy_version", "identity_version"} | (
+                        {"author_source"} if isinstance(receipt, dict)
+                        and receipt.get("schema") == _EXTERNAL_INTENT_SCHEMA else
+                        {"execution_revision", "author_execution_id", "author_slot_id",
+                         "tree_state"}
+                        if isinstance(receipt, dict)
+                        and receipt.get("schema") == _UNSCOPED_INTENT_SCHEMA else
+                        {"execution_revision", "scope_receipt_sha256",
+                         "author_execution_id", "author_slot_id"}))
         event = _row(conn.execute("SELECT task_id,action,field_changed,new_value,changed_by "
                                   "FROM task_history WHERE id=?", (row["event_id"],)))
         task = _row(conn.execute("SELECT * FROM tasks WHERE id=?", (review_task_id,)))
         if (type(row["event_id"]) is not int or row["event_id"] <= 0
                 or type(row["target_task_id"]) is not int or row["target_task_id"] <= 0
                 or type(row["target_result_id"]) is not int or row["target_result_id"] <= 0
-                or not isinstance(receipt, dict) or not _intent_source_valid(receipt)
-                or set(receipt) != {"schema", "review_task_id", "target_task_id",
-                                    "target_result_id", "target_revision",
-                                    "submission_revision", "author_generation", "author_id",
-                                    "policy_version", "identity_version"} | (
-                                        {"author_source"} if receipt.get("schema") == _EXTERNAL_INTENT_SCHEMA else
-                                        {"execution_revision", "scope_receipt_sha256", "author_execution_id", "author_slot_id"})
+                or not isinstance(receipt, dict)
+                or (not hashbound and not _intent_source_valid(receipt))
+                or set(receipt) != required
                 or _digest(receipt) != row["intent_sha256"]
                 or receipt.get("review_task_id") != review_task_id
                 or receipt.get("target_task_id") != row["target_task_id"]
                 or receipt.get("target_result_id") != row["target_result_id"]
                 or receipt.get("target_revision") != row["target_revision"]
                 or not _HEX.fullmatch(row["target_revision"])
-                or type(receipt["submission_revision"]) is not str
-                or not _SUBMISSION_REVISION.fullmatch(receipt["submission_revision"])
+                or (hashbound and (type(receipt["task_version"]) is not int
+                                   or receipt["task_version"] <= 0))
+                or (not hashbound and (type(receipt["submission_revision"]) is not str
+                                       or not _SUBMISSION_REVISION.fullmatch(
+                                           receipt["submission_revision"])))
                 or any(type(receipt[key]) is not str or not _HEX.fullmatch(receipt[key])
                        for key in ("policy_version", "identity_version"))
-                or any(type(receipt[key]) is not str or not receipt[key]
-                       for key in ("author_generation", "author_id"))
+                or (not hashbound and any(type(receipt[key]) is not str or not receipt[key]
+                                          for key in ("author_generation", "author_id")))
                 or task is None or task.get("source") != _SOURCE + str(review_task_id)
                 or task.get("depends_on") not in (None, "")
                 or event is None or event["task_id"] != row["target_task_id"]
@@ -535,8 +820,17 @@ def submission_bound_tree(conn, record):
 def submission_bound_tree_current(conn, record, *, repo_root=None, worktrees_dir=None):
     """Git bracket before Done: the task tree still equals the reviewed package."""
     stored = submission_bound_tree(conn, record)
-    return stored is not None and _tree_unchanged(record["task_id"], tree_fingerprint(stored),
-                                                  repo_root=repo_root, worktrees_dir=worktrees_dir)
+    if isinstance(stored, dict) and stored.get("availability") == "result_only":
+        try:
+            from .worker_scope_evidence import read_result_only_scope
+            observed = read_result(conn, record["task_id"])
+            current = read_result_only_scope(conn, observed.get("result"))
+            return current == stored
+        except Exception:
+            return False
+    return stored is not None and _tree_unchanged(
+        record["task_id"], tree_fingerprint(stored), repo_root=repo_root,
+        worktrees_dir=worktrees_dir, conn=conn, record=record)
 
 
 def review_author_id(conn, record):
@@ -623,18 +917,47 @@ def prepare_review_task(conn, binding, *, repo_root=None, worktrees_dir=None):
         author_record = _submitted(conn, binding)
         if author_record is None:
             return None
-        target = _target_record(conn, binding.task_id, repo_root=repo_root,
-                                worktrees_dir=worktrees_dir)
-        if (target is None or author_record["result_id"] != target["result_id"]
-                or source_kind(target) != "native"):
-            return None
-        authority = _target_authority(conn, target)
-        if authority is None:
-            return None
-        return _prepare_target_review(conn, target, authority)
+        return _prepare_native_review(conn, binding.task_id, result_id=author_record["result_id"],
+                                      repo_root=repo_root, worktrees_dir=worktrees_dir)
     except (sqlite3.Error, ValueError, TypeError, KeyError, RuntimeError,
             settings.PolicyUnavailable):
         return None
+
+
+def prepare_pending_review_tasks(conn, *, limit=10, first=(), repo_root=None, worktrees_dir=None):
+    """Local controller backfill: new review tasks for results already waiting in review.
+
+    Same gates as after a fresh submission; idempotent, never accepts anything.
+    At most ``limit`` new tasks per run so interleaved review pickup is not
+    flooded; ``first`` task ids go ahead of the rest (ascending id).
+    """
+    if conn.in_transaction:
+        raise ValueError("Review-Backfill benötigt eine freie DB-Verbindung")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("Ungültige Backfill-Paketgröße")
+    waiting = [row[0] for row in conn.execute(
+        "SELECT id FROM tasks WHERE status='review' AND (claim_id IS NULL OR claim_id='') ORDER BY id")]
+    ordered = [task_id for task_id in first if task_id in waiting]
+    ordered += [task_id for task_id in waiting if task_id not in ordered]
+
+    def intents():
+        return (conn.execute("SELECT COUNT(*) FROM worker_result_review_intents").fetchone()[0]
+                if _table(conn, "worker_result_review_intents") else 0)
+
+    prepared = []
+    for task_id in ordered:
+        before = intents()
+        try:
+            result = _prepare_native_review(conn, task_id, repo_root=repo_root,
+                                            worktrees_dir=worktrees_dir)
+        except (sqlite3.Error, ValueError, TypeError, KeyError, RuntimeError,
+                settings.PolicyUnavailable):
+            result = None
+        if result is not None and intents() > before:
+            prepared.append(result)
+            if len(prepared) >= limit:
+                break
+    return prepared
 
 
 def validate_external_review_target(payload):
@@ -675,28 +998,61 @@ def prepare_external_review_task(conn, task_id, *, operator_token, expected=None
     return _prepare_target_review(conn, target, authority, operator_token=operator_token)
 
 
-def _prepare_target_review(conn, target, authority, *, operator_token=None):
+
+def _attach_review_repository_binding(conn, result):
+    """Bind only committed native canonical reviews; return/log concrete failures."""
+    if not isinstance(result, dict) or result.get("status") not in {"pending", "open"}:
+        return result
+    from .chat.worker_repo_registry import (
+        RepositoryBindingError, _read_registry_bytes, canonical_review_connection,
+        enroll_review_task_repository, registry_path,
+    )
+    if not canonical_review_connection(conn):
+        return result
+    from .task_lease_client import TaskLeaseClient
+    import logging
+    try:
+        binding = enroll_review_task_repository(
+            TaskLeaseClient(), result["review_task_id"], task_version=result["task_version"],
+            expected_registry_sha256=hashlib.sha256(_read_registry_bytes(registry_path())).hexdigest(),
+            operator="operator:native-review-controller")
+        status = {"state": binding["state"], "repository": binding["repository"],
+                  "source_sha": binding["source_sha"]}
+    except RepositoryBindingError as exc:
+        status = {"state": "unavailable", "reason_code": exc.reason_code}
+    except Exception:
+        status = {"state": "unavailable", "reason_code": "review_binding_check_unavailable"}
+    if status["state"] == "unavailable":
+        logging.getLogger(__name__).warning(
+            "review_repository_binding task_id=%s state=unavailable reason_code=%s",
+            result["review_task_id"], status["reason_code"])
+    return {**result, "repository_binding": status}
+
+def _prepare_target_review(conn, target, authority, *, operator_token=None,
+                           hashbound=False):
     """One ordinary review task for either proven source; DB CAS only here."""
     if conn.in_transaction:
         raise ValueError("Reviewanlage benötigt eine freie DB-Verbindung")
     conn.execute("BEGIN IMMEDIATE")
     try:
-        if source_kind(target) == "external_attested":
+        if hashbound or source_kind(target) == "external_attested":
             identity.require_operator(conn, operator_token)
         try:
             if not _same_target_db(conn, target, authority):
                 conn.rollback()
                 return None
             _ensure_schema(conn)
-            unscoped = _intent_schema(target) == _UNSCOPED_INTENT_SCHEMA
+            unscoped = not hashbound and _intent_schema(target) == _UNSCOPED_INTENT_SCHEMA
             # A changed tree is a new package revision and may get its own review.
+            revision_wert = (target["result_sha256"] if hashbound
+                             else target["result_revision"])
             old = _row(conn.execute("SELECT review_task_id FROM worker_result_review_intents "
                                     "WHERE target_result_id=? AND target_revision=?",
-                                    (target["result_id"], target["result_revision"])))
+                                    (target["result_id"], revision_wert)))
             if old is not None:
                 result = review_task_metadata(conn, old["review_task_id"])
                 conn.commit()
-                return result
+                return _attach_review_repository_binding(conn, result) if source_kind(target) == 'native' else result
             now = _utcnow()
             stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
             title = f"Ergebnisreview Task #{target['task_id']} / Result #{target['result_id']}"
@@ -710,38 +1066,73 @@ def _prepare_target_review(conn, target, authority, *, operator_token=None):
             review_task_id = cursor.lastrowid
             conn.execute("UPDATE tasks SET source=? WHERE id=?", (_SOURCE + str(review_task_id),
                                                                     review_task_id))
-            receipt = {"schema": (_EXTERNAL_INTENT_SCHEMA if source_kind(target) == "external_attested" else _INTENT_SCHEMA),
-                       "review_task_id": review_task_id,
-                       "target_task_id": target["task_id"], "target_result_id": target["result_id"],
-                       "target_revision": target["result_revision"],
-                       "submission_revision": target["submission_revision"],
-                       **_intent_author_fields(target),
-                       "author_generation": target["generation"],
-                       "author_id": authority["author_id"],
-                       "policy_version": authority["policy_version"],
-                       "identity_version": authority["identity_version"],
-                       **({"tree_state": target["tree_state"]} if unscoped else {})}
+            if hashbound:
+                receipt = {"schema": _HASHBOUND_INTENT_SCHEMA,
+                           "review_task_id": review_task_id,
+                           "target_task_id": target["task_id"],
+                           "target_result_id": target["result_id"],
+                           "target_revision": revision_wert,
+                           "task_version": target["task_version"],
+                           "policy_version": authority["policy_version"],
+                           "identity_version": authority["identity_version"]}
+            else:
+                receipt = {"schema": _intent_schema(target),
+                           "review_task_id": review_task_id,
+                           "target_task_id": target["task_id"], "target_result_id": target["result_id"],
+                           "target_revision": revision_wert,
+                           "submission_revision": target["submission_revision"],
+                           **_intent_author_fields(target),
+                           "author_generation": target["generation"],
+                           "author_id": authority["author_id"],
+                           "policy_version": authority["policy_version"],
+                           "identity_version": authority["identity_version"],
+                           **({"tree_state": target["tree_state"]} if unscoped else {})}
             digest = _digest(receipt)
             event_id = _history(conn, target["task_id"], "worker_result_review_task", _ACTOR,
                                 now, {"intent_sha256": digest, "review_task_id": review_task_id,
                                       "target_result_id": target["result_id"],
-                                      "target_revision": target["result_revision"]})
+                                      "target_revision": revision_wert})
             conn.execute("INSERT INTO worker_result_review_intents "
                          "(review_task_id,target_task_id,target_result_id,target_revision,"
                          "intent,intent_sha256,event_id) VALUES (?,?,?,?,?,?,?)",
                          (review_task_id, target["task_id"], target["result_id"],
-                          target["result_revision"], _json(receipt), digest, event_id))
+                          revision_wert, _json(receipt), digest, event_id))
             result = review_task_metadata(conn, review_task_id)
             if result is None:
                 raise RuntimeError("Review-Intent nach Anlage nicht bestätigt")
             conn.commit()
-            return result
+            return _attach_review_repository_binding(conn, result) if source_kind(target) == 'native' else result
         except BaseException:
             conn.rollback()
             raise
     finally:
         if conn.in_transaction:
             conn.rollback()
+
+
+def prepare_hashbound_review_task(conn, task_id, *, operator_token,
+                                  repo_root=None, worktrees_dir=None):
+    """Explicit enrolled-operator entry bound to result_sha256+task_version."""
+    if conn.in_transaction:
+        raise ValueError("Reviewanlage benötigt eine freie DB-Verbindung")
+    conn.execute("BEGIN")
+    try:
+        identity.require_operator(conn, operator_token)
+        if review_task_marker(conn, task_id):
+            return None
+    finally:
+        conn.rollback()
+    target = _target_record(conn, task_id, repo_root=repo_root,
+                            worktrees_dir=worktrees_dir)
+    if target is None:
+        return None
+    if target.get("submission_revision") is not None:
+        raise settings.PolicyConflict("Das ausgewählte Reviewziel wurde geändert")
+    authority = _target_authority(conn, target)
+    if authority is None:
+        return None
+    return _prepare_target_review(conn, target, authority,
+                                  operator_token=operator_token, hashbound=True)
 
 
 def _intent_target(conn, found, *, repo_root=None, worktrees_dir=None):
@@ -757,6 +1148,13 @@ def _intent_target(conn, found, *, repo_root=None, worktrees_dir=None):
     if target is None:
         return None
     authority = _target_authority(conn, target)
+    if receipt["schema"] == _HASHBOUND_INTENT_SCHEMA:
+        if (authority is None
+                or target["result_id"] != receipt["target_result_id"]
+                or target["result_sha256"] != receipt["target_revision"]
+                or task_content_version(found["task"]) != receipt["task_version"]):
+            return None
+        return target, authority
     if (authority is None or target["result_id"] != receipt["target_result_id"]
             or target["result_revision"] != receipt["target_revision"]
             or target["submission_revision"] != receipt["submission_revision"]
@@ -777,15 +1175,17 @@ def _grant_valid(grant):
         return False
 
 
-def issue_review_grant(conn, task_id, *, worker_id, host, generation, slot_id, route,
+def _review_eligibility(conn, task_id, *, worker_id, host, generation, slot_id, route,
                        requested_model, is_current, stop_event, clock,
-                       repo_root=None, worktrees_dir=None):
-    """Authorize one local controller generation for an existing pending task."""
+                       repo_root=None, worktrees_dir=None,
+                       require_repository_free=False, reviewer_slot=None):
+    """Read the same private review authority without constructing a grant."""
     if (conn.in_transaction or type(task_id) is not int or task_id <= 0
             or not all(type(value) is str and value and value == value.strip()
                        for value in (worker_id, host, generation, slot_id, requested_model))
             or not callable(is_current) or not callable(clock)
             or not callable(getattr(stop_event, "is_set", None))
+            or type(require_repository_free) is not bool
             or is_current() is not True or stop_event.is_set()):
         return None
     route = _route(route)
@@ -800,6 +1200,10 @@ def issue_review_grant(conn, task_id, *, worker_id, host, generation, slot_id, r
         if target_pair is None:
             return None
         target, authority = target_pair
+        if (require_repository_free
+                and not _repo_free_review_target(
+                    conn, found, target, slot_id, reviewer_slot=reviewer_slot)):
+            return None
         principal = identity.principal_for_route(authority["identity"],
             backend_id=route["backend_id"], route_sha256=route["route_sha256"],
             requested_model=requested_model)
@@ -813,10 +1217,31 @@ def issue_review_grant(conn, task_id, *, worker_id, host, generation, slot_id, r
         if (task.get("assigned_slot") not in (None, "", slot_id)
                 or task.get("required_model") not in (None, "", requested_model)):
             return None
+        return found, target, authority, principal, route
+    except (sqlite3.Error, ValueError, TypeError, KeyError, settings.PolicyUnavailable):
+        return None
+
+
+def issue_review_grant(conn, task_id, *, worker_id, host, generation, slot_id, route,
+                       requested_model, is_current, stop_event, clock,
+                       repo_root=None, worktrees_dir=None):
+    """Authorize one local controller generation for an existing pending task."""
+    checked = _review_eligibility(conn, task_id, worker_id=worker_id, host=host,
+        generation=generation, slot_id=slot_id, route=route, requested_model=requested_model,
+        is_current=is_current, stop_event=stop_event, clock=clock,
+        repo_root=repo_root, worktrees_dir=worktrees_dir)
+    if checked is None:
+        return None
+    found, target, authority, principal, route = checked
+    task = found["task"]
+    try:
+        repo_free = _repo_free_review_target(conn, found, target, slot_id)
         return ReviewGrant(_seal=_SEAL, task_id=task_id,
             task_version=task_content_version(task),
             target_task_id=target["task_id"], target_result_id=target["result_id"],
-            target_revision=target["result_revision"],
+            target_revision=(target["result_sha256"]
+                             if found["receipt"]["schema"] == _HASHBOUND_INTENT_SCHEMA
+                             else target["result_revision"]),
             target_kind=("submission" if found["receipt"]["schema"] == _UNSCOPED_INTENT_SCHEMA
                          else "scope"),
             target_tree=copy.deepcopy(found["receipt"].get("tree_state")),
@@ -825,9 +1250,15 @@ def issue_review_grant(conn, task_id, *, worker_id, host, generation, slot_id, r
             requested_model=requested_model, principal_id=principal,
             policy_version=authority["policy_version"],
             identity_version=authority["identity_version"],
+            _repo_free=repo_free,
             _is_current=is_current, _stop_event=stop_event)
-    except (sqlite3.Error, ValueError, TypeError, KeyError, settings.PolicyUnavailable):
+    except (ValueError, TypeError, KeyError):
         return None
+
+
+def review_eligible(conn, task_id, **kwargs):
+    """Prospective eligibility only; no review capability or task mutation."""
+    return _review_eligibility(conn, task_id, **kwargs) is not None
 
 
 def validate_review_acquire(conn, task, *, worker_id, host, grant, now):
@@ -852,14 +1283,16 @@ def validate_review_acquire(conn, task, *, worker_id, host, grant, now):
             return False
         target = read_result(conn, grant.target_task_id)["result"]
         authority = _target_authority(conn, target)
+        hashbound = receipt["schema"] == _HASHBOUND_INTENT_SCHEMA
         if (not isinstance(target, dict) or target.get("reason") != "awaiting_review"
                 or target.get("result_id") != grant.target_result_id
-                or target.get("submission_revision") != receipt["submission_revision"]
-                or not _intent_source_matches(receipt, target)
-                or target.get("generation") != receipt["author_generation"]
+                or (target.get("result_sha256") if hashbound else target.get("submission_revision")) != (receipt["target_revision"] if hashbound else receipt["submission_revision"])
+                or (not hashbound and not _intent_source_matches(receipt, target))
+                or (not hashbound and target.get("generation") != receipt["author_generation"])
                 or grant.generation == target.get("generation")
                 or authority is None
-                or authority["author_id"] != receipt["author_id"]
+                or (not hashbound and authority["author_id"] != receipt["author_id"])
+                or (hashbound and target.get("task_version") != receipt.get("task_version"))
                 or authority["policy_version"] != grant.policy_version
                 or authority["identity_version"] != grant.identity_version
                 or grant.principal_id not in authority["eligible"]
@@ -916,7 +1349,9 @@ def guard_review_dispatch(conn, binding, *, route, requested_model,
                     backend_id=route["backend_id"], route_sha256=route["route_sha256"],
                     requested_model=requested_model) != grant.principal_id):
             return False
-        return True
+        # The target projection can perform Git I/O. Confirm the parent result
+        # and its authority again before handing the review to the model.
+        return _same_target_db(conn, target, authority)
     except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError,
             settings.PolicyUnavailable):
         return False
@@ -961,16 +1396,20 @@ def validate_review_release(conn, task, worker_result, binding):
             return False
         parent = read_result(conn, grant.target_task_id)
         target = parent.get("result")
+        hashbound = intent.get("schema") == _HASHBOUND_INTENT_SCHEMA
         if (parent.get("status") != "review" or not isinstance(target, dict)
-                or target.get("result_id") != grant.target_result_id
-                or target.get("submission_revision") != intent["submission_revision"]
+                or target.get("result_id") != grant.target_result_id):
+            return False
+        if hashbound:
+            if target.get("result_sha256") != intent["target_revision"]:
+                return False
+        elif (target.get("submission_revision") != intent["submission_revision"]
                 or not _intent_source_matches(intent, target)
-                or target.get("generation") != intent["author_generation"]
-                ):
+                or target.get("generation") != intent["author_generation"]):
             return False
         authority = _target_authority(conn, target)
         if (authority is None or not _same_target_db(conn, target, authority)
-                or authority["author_id"] != intent["author_id"]
+                or (not hashbound and authority["author_id"] != intent["author_id"])
                 or authority["policy_version"] != grant.policy_version
                 or authority["identity_version"] != grant.identity_version
                 or grant.principal_id not in authority["eligible"]
@@ -1533,7 +1972,7 @@ def record_review(conn, binding, *, repo_root=None, worktrees_dir=None):
                 or actual_principal not in authority["eligible"]
                 or authority["policy_version"] != grant.policy_version
                 or authority["identity_version"] != grant.identity_version
-                or target["result_revision"] != grant.target_revision):
+                or (target["result_sha256"] if found["receipt"].get("schema") == _HASHBOUND_INTENT_SCHEMA else target["result_revision"]) != grant.target_revision):
             return None
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1564,20 +2003,21 @@ def record_review(conn, binding, *, repo_root=None, worktrees_dir=None):
             _ensure_schema(conn)
             prior = _row(conn.execute("SELECT * FROM worker_result_model_reviews "
                                    "WHERE target_result_id=? AND target_revision=?",
-                                   (target["result_id"], target["result_revision"])))
+                                   (target["result_id"], (target["result_sha256"] if found["receipt"].get("schema") == _HASHBOUND_INTENT_SCHEMA else target["result_revision"]))))
             if prior is not None:
                 conn.commit()
                 return (read_review_evidence(conn, target)
                         if prior["review_task_id"] == grant.task_id else None)
             now = _utcnow()
-            receipt = {"schema": (_EXTERNAL_REVIEW_SCHEMA if source_kind(target) == "external_attested" else _REVIEW_SCHEMA),
+            hashbound = found["receipt"].get("schema") == _HASHBOUND_INTENT_SCHEMA
+            receipt = {"schema": (_HASHBOUND_REVIEW_SCHEMA if hashbound else _review_schema(target)),
                        "target_task_id": target["task_id"],
                        "target_result_id": target["result_id"],
                        "target_revision": target["result_revision"],
                        "target_submission_revision": target["submission_revision"],
-                       **_review_author_fields(target),
-                       "author_id": authority["author_id"],
-                       "author_generation": target["generation"],
+                       **({} if hashbound else _review_author_fields(target)),
+                       **({} if hashbound else {"author_id": authority["author_id"], "author_generation": target["generation"]}),
+                       **({"task_version": target["task_version"]} if hashbound else {}),
                        "review_task_id": grant.task_id, "child_result_id": child["result_id"],
                        "child_submission_revision": child["submission_revision"],
                        "child_execution_id": execution["execution_id"],
@@ -1595,13 +2035,13 @@ def record_review(conn, binding, *, repo_root=None, worktrees_dir=None):
                                 _ACTOR, now,
                                 {"receipt_sha256": digest, "review_task_id": grant.task_id,
                                  "child_result_id": child["result_id"],
-                                 "target_revision": target["result_revision"]})
+                                 "target_revision": (target["result_sha256"] if hashbound else target["result_revision"])})
             conn.execute("INSERT INTO worker_result_model_reviews "
                          "(review_task_id,target_task_id,target_result_id,target_revision,"
                          "child_result_id,receipt,receipt_sha256,event_id) "
                          "VALUES (?,?,?,?,?,?,?,?)",
                          (grant.task_id, target["task_id"], target["result_id"],
-                          target["result_revision"], child["result_id"], _json(receipt),
+                          (target["result_sha256"] if hashbound else target["result_revision"]), child["result_id"], _json(receipt),
                           digest, event_id))
             # The performed review is finished administrative work. This
             # accepts only its own verdict record, never the target's result.
@@ -1637,12 +2077,12 @@ def _unavailable(reason):
     return {"schema": _READ_SCHEMA, "availability": "unavailable", "reason": reason}
 
 
-def read_review_evidence(conn, record):
+def read_review_evidence(conn, record, *, allow_historical_identity=False):
     """Pure DB/history readback; outer projection checks current full revision."""
     if (not isinstance(record, dict) or type(record.get("task_id")) is not int
             or type(record.get("result_id")) is not int or record["result_id"] <= 0
             or record.get("submission", {}).get("availability") != "available"
-            or source_pin(record) is None
+            or _review_pin(record) is None
             or review_task_marker(conn, record["task_id"])
             or not _table(conn, "worker_result_model_reviews")):
         return _unavailable("review_not_recorded")
@@ -1655,8 +2095,9 @@ def read_review_evidence(conn, record):
             return _unavailable("review_not_recorded")
         receipt = json.loads(row["receipt"])
         found = _intent(conn, row["review_task_id"])
+        hashbound = receipt.get("schema") == _HASHBOUND_REVIEW_SCHEMA
         if (found is None or not isinstance(receipt, dict)
-                or not _review_source_matches(receipt, record)
+                or (not hashbound and not _review_source_matches(receipt, record))
                 or _digest(receipt) != row["receipt_sha256"]
                 or type(row["event_id"]) is not int or row["event_id"] <= 0
                 or type(row["review_task_id"]) is not int or row["review_task_id"] <= 0
@@ -1666,15 +2107,15 @@ def read_review_evidence(conn, record):
                 or not _HEX.fullmatch(row["target_revision"])
                 or receipt.get("target_task_id") != record["task_id"]
                 or receipt.get("target_result_id") != record["result_id"]
-                or receipt.get("target_submission_revision") != record["submission_revision"]
-                or found["receipt"]["submission_revision"] != record["submission_revision"]
-                or not _intent_source_matches(found["receipt"], record)
-                or receipt.get("author_generation") != record["generation"]
+                or (not hashbound and receipt.get("target_submission_revision") != record["submission_revision"])
+                or (not hashbound and found["receipt"]["submission_revision"] != record["submission_revision"])
+                or (not hashbound and not _intent_source_matches(found["receipt"], record))
+                or (not hashbound and receipt.get("author_generation") != record["generation"])
                 or receipt.get("review_task_id") != row["review_task_id"]
                 or receipt.get("child_result_id") != row["child_result_id"]
                 or receipt.get("policy_version") != found["receipt"]["policy_version"]
                 or receipt.get("identity_version") != found["receipt"]["identity_version"]
-                or receipt.get("author_id") != found["receipt"]["author_id"]
+                or (not hashbound and receipt.get("author_id") != found["receipt"]["author_id"])
                 or receipt.get("target_revision") != found["receipt"]["target_revision"]
                 or receipt.get("status") not in {"approved", "findings", "rejected"}
                 or type(receipt.get("reviewer_asserted_task_contract_met")) is not bool
@@ -1695,7 +2136,7 @@ def read_review_evidence(conn, record):
                 or child["execution"].get("execution_revision") != receipt["child_execution_revision"]
                 or child["execution"].get("response_sha256") != receipt["child_response_sha256"]
                 or child["execution"].get("slot_id") != receipt["review_slot_id"]
-                or receipt["author_generation"] == receipt["review_generation"]):
+                or (not hashbound and receipt["author_generation"] == receipt["review_generation"])):
             return _unavailable("review_evidence_invalid")
         # The writer compared the private actual response/toolcall to the
         # execution digest. The reader checks that the immutable child result
@@ -1706,7 +2147,15 @@ def read_review_evidence(conn, record):
                 ("task_contract_met", "reviewer_asserted_task_contract_met")))):
             return _unavailable("review_evidence_invalid")
         authority = _target_authority(conn, record)
-        if (authority is None or authority["author_id"] != receipt["author_id"]
+        if allow_historical_identity and (
+            authority is None
+            or authority["policy_version"] != receipt["policy_version"]
+            or authority["identity_version"] != receipt["identity_version"]
+        ):
+            if (child["execution"].get("model_principal_id") != receipt["reviewer_id"]
+                    or (not hashbound and receipt.get("reviewer_id") == receipt.get("author_id"))):
+                return _unavailable("review_identity_not_current")
+        elif (authority is None or (not hashbound and authority["author_id"] != receipt["author_id"])
                 or authority["policy_version"] != receipt["policy_version"]
                 or authority["identity_version"] != receipt["identity_version"]
                 or identity.principal_for_execution(authority["identity"],
@@ -1734,10 +2183,16 @@ def read_review_evidence(conn, record):
                 "reviewer_id": receipt["reviewer_id"],
                 "status": receipt["status"], "summary": receipt["summary"],
                 "reviewer_asserted_task_contract_met": receipt["reviewer_asserted_task_contract_met"],
-                "independent": (receipt["review_generation"] != receipt["author_generation"]
-                    and not _author_model_blocked(authority, receipt["reviewer_id"])),
-                "policy_eligible": receipt["reviewer_id"] in authority["eligible"],
-                "event_id": row["event_id"]}
+                "independent": (receipt.get("review_generation") != receipt.get("author_generation", record.get("generation"))
+                    and (receipt.get("reviewer_id") != receipt.get("author_id") if authority is None
+                         else not _author_model_blocked(authority, receipt["reviewer_id"]))),
+                "policy_eligible": (True if authority is None else receipt["reviewer_id"] in authority["eligible"]),
+                "event_id": row["event_id"],
+                # Lets the scope projection re-observe the reviewed tree package.
+                **({"target_kind": "submission",
+                    "target_submission_revision": receipt["target_submission_revision"],
+                    "target_tree": tree_fingerprint(found["receipt"]["tree_state"])}
+                   if receipt["schema"] == _UNSCOPED_REVIEW_SCHEMA else {})}
     except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError,
             settings.PolicyUnavailable):
         return _unavailable("review_evidence_invalid")

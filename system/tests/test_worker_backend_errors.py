@@ -4,6 +4,8 @@ import importlib
 import json
 import sqlite3
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 import httpx
 import pytest
@@ -29,6 +31,16 @@ def _persistent_session_store(tmp_path):
             )
         """)
     return SQLiteChatSessionStore(session_db_path)
+
+
+def _add_test_worker(spec, path, *, monkeypatch=None, control=None):
+    worker_spec = {"rights": "read", **spec}
+    if control is None and "allowed_tools" not in worker_spec:
+        worker_spec["allowed_tools"] = []
+    ident = slots.add_worker(worker_spec, path)["id"]
+    if monkeypatch is not None and control is not None:
+        monkeypatch.setattr(control, "_prepare_bound_task_scope", lambda *_a: None)
+    return ident
 
 
 def run_http(monkeypatch, payload, *, status=429, headers=None):
@@ -163,7 +175,8 @@ def test_native_thread_returns_real_lease_and_preserves_quota_after_cleanup(tmp_
     monkeypatch.setattr(slots, "DEFAULT_SLOTS_FILE", path)
     ident = "buddha_always_on" if core else slots.add_worker({"name": "Quota", "type": "once"}, path)["id"]
     slots.update_slot(ident, {"backend": "ollama", "model": "glm-5.3:cloud", "think": True,
-        "enabled": True, "mode": "safe", "task_id": 42, "backend_error": {"old": "stale"}}, path)
+        "enabled": True, "mode": "safe", "task_id": 42, "allowed_tools": [],
+        "backend_error": {"old": "stale"}}, path)
     for registry in ("_WORKER_CONTROLS", "_WORKER_EXECUTIONS", "_ACTIVE_WORKER_THREADS"):
         monkeypatch.setattr(control, registry, {})
     monkeypatch.setenv("BACH_TASK_LEASE_CREATOR_WINDOW", "0")
@@ -311,9 +324,52 @@ def test_retry_wait_observes_stop_policy_ttl_and_generation(monkeypatch, interru
         assert writes[-1]["status"] == ("idle" if interruption == "disabled" else "expired")
 
 
-@pytest.mark.parametrize("scenario", ["recover", "connection_recover", "sustained_rate_limit", "stop", "return_denied", "foreign_claim", "quota_after_retry",
+@pytest.fixture
+def loopback_openrouter():
+    servers = []
+
+    def start(retry_after):
+        calls = []
+
+        class Provider(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                calls.append(httpx.Request("POST", self.path,
+                    content=self.rfile.read(int(self.headers["Content-Length"]))))
+                index = len(calls) - 1
+                failing = index < len(retry_after)
+                payload = {"error": {"message": "PRIVATE_PROVIDER_BODY"}} if failing else {
+                    "choices": [{"message": {"role": "assistant", "content": "Healthy fixture"}}],
+                }
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(504 if failing else 200)
+                if failing and retry_after[index] is not None:
+                    self.send_header("Retry-After", str(retry_after[index]))
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        servers.append((server, thread))
+        return server.server_port, calls
+
+    yield start
+    for server, thread in servers:
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+
+
+@pytest.mark.parametrize("scenario", ["recover", "connection_recover", "gateway_retry", "gateway_recover", "openrouter_429", "openrouter_429_handoff",
+    "sustained_rate_limit", "stop", "return_denied", "foreign_claim", "quota_after_retry",
     "unknown_none", "unknown_false", "unknown_true", "unknown_negative", "unknown_string", "unknown_float"])
-def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(tmp_path, monkeypatch, scenario):
+def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(
+        tmp_path, monkeypatch, scenario, loopback_openrouter):
     import sqlite3
     from hub._services import task_lease_client as client_module
     from hub._services.task_lease_client import TaskLeaseClient
@@ -322,13 +378,17 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(tmp_pa
     from system.tests.test_task_lease_client import _init_db
     from hub._services.llm.model_backend import OpenRouterBackend
     connection = scenario == "connection_recover"
-    model = "openrouter/free" if connection else "glm-5.3:cloud"
+    gateway = scenario in {"gateway_retry", "gateway_recover"}
+    handoff = scenario == "openrouter_429_handoff"
+    openrouter_429 = scenario == "openrouter_429" or handoff
+    openrouter = connection or gateway or openrouter_429
+    model = "openrouter/free" if openrouter else "glm-5.3:cloud"
     control = importlib.import_module("hub._services.chat.telegram_chat")
     path = str(tmp_path / "slots.json")
     slots.initialize_slots_config(path)
     monkeypatch.setattr(slots, "DEFAULT_SLOTS_FILE", path)
-    ident = slots.add_worker({"name": "Cloud retry fixture", "type": "continuous"}, path)["id"]
-    slots.update_slot(ident, {"backend": "openrouter" if connection else "ollama", "model": model, "enabled": True,
+    ident = _add_test_worker({"name": "Cloud retry fixture", "type": "continuous"}, path)
+    slots.update_slot(ident, {"backend": "openrouter" if openrouter else "ollama", "model": model, "enabled": True,
         "mode": "safe", "task_id": 42, "pause_after": 0}, path)
     for registry in ("_WORKER_CONTROLS", "_WORKER_EXECUTIONS", "_ACTIVE_WORKER_THREADS"):
         monkeypatch.setattr(control, registry, {})
@@ -342,21 +402,28 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(tmp_pa
     conn.commit()
     client = TaskLeaseClient(conn=conn)
     monkeypatch.setattr(control, "_native_task_client", lambda: client)
-    backend = (OpenRouterBackend(api_key="fixture", default_model=model)
-               if connection else OllamaBackend(default_model=model))
+    calls, fences, waits, inner_waits = [], [], [], []
+    if gateway:
+        delays = (7,) if scenario == "gateway_retry" else (7, None, None, 75)
+        loopback_port, calls = loopback_openrouter(delays)
+    if openrouter:
+        backend = OpenRouterBackend(api_key="fixture", default_model=model)
+    else:
+        backend = OllamaBackend(default_model=model)
     runtime = ChatRuntime(backend, session_store=_persistent_session_store(tmp_path))
     monkeypatch.setattr(control, "runtime", runtime)
     session = ChatSession()
     session.chat_id = ident
-    monkeypatch.setattr(runtime, "get_session", lambda _: session)
+    pre_cooldown_sessions = []
+    if not openrouter_429:
+        monkeypatch.setattr(runtime, "get_session", lambda _: session)
     monkeypatch.setattr(control, "_snapshot_chat_backend", lambda *a, **kw: (backend, model))
     real_client = httpx.AsyncClient
-    calls, fences, waits, inner_waits = [], [], [], []
     async def inner_wait(seconds, *, check_active):
         check_active()
         assert client.read(42).leased
         inner_waits.append(seconds)
-    if connection:
+    if openrouter:
         monkeypatch.setattr(runtime, "_wait_model_call_retry", inner_wait)
     def reply(request):
         calls.append(request)
@@ -365,19 +432,45 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(tmp_pa
                 raise httpx.ConnectError("PRIVATE_PROVIDER_BODY", request=request)
             return httpx.Response(200, json={"choices": [{
                 "message": {"role": "assistant", "content": "Healthy fixture"}}]})
+        if openrouter_429:
+            if len(calls) <= 4:
+                return httpx.Response(429, json={"error": {"message": "rate limit"}})
+            return httpx.Response(200, json={"choices": [{
+                "message": {"role": "assistant", "content": "Healthy fixture"}}]})
         if len(calls) > 1 and scenario == "recover":
             return httpx.Response(200, text=json.dumps({"message": {"content": "Healthy fixture"}, "done": True}) + "\n")
         payload = "monthly usage limit reached" if scenario == "quota_after_retry" and len(calls) > 1 else "rate limit"
         return httpx.Response(429, json={"error": payload + " PRIVATE_PROVIDER_BODY"})
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw:
-        real_client(transport=httpx.MockTransport(reply), **kw))
+    if gateway:
+        class LoopbackTransport(httpx.AsyncHTTPTransport):
+            async def handle_async_request(self, request):
+                assert str(request.url) == "https://openrouter.ai/api/v1/chat/completions"
+                request.url = request.url.copy_with(scheme="http", host="127.0.0.1", port=loopback_port)
+                return await super().handle_async_request(request)
+
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw:
+            real_client(transport=LoopbackTransport(), **kw))
+    else:
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw:
+            real_client(transport=httpx.MockTransport(reply), **kw))
     async def process(*a, **kw):
-        binding = session.worker_task_binding
+        active_session = runtime.get_session(a[1])
+        if openrouter_429:
+            if not fences:
+                pre_cooldown_sessions.append(active_session)
+                active_session.messages.append({"role": "user", "content": "Previous context"})
+            else:
+                assert active_session is not pre_cooldown_sessions[0]
+                if handoff:
+                    assert a[1] == successor_slot
+                    assert active_session is not successor_prior_session
+                assert not active_session.messages
+        binding = active_session.worker_task_binding
         assert binding.task_id == 42 and not binding.closed
         fences.append(binding._ack.fence)
         messages = [{"role": "user", "content": "fixture"}]
-        if connection:
-            result = await runtime._chat_with_cloud_call_retry(session, backend, model, messages)
+        if openrouter:
+            result = await runtime._chat_with_cloud_call_retry(active_session, backend, model, messages)
             answer = (FailedAnswer(result["error"], backend_error=result["backend_error"],
                                    reason_code=result["reason_code"])
                       if result.get("error") else _managed_backend_answer(result))
@@ -413,6 +506,25 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(tmp_pa
             assert public["backend_error"]["kind"] == "connection_error"
             assert fences == [1] and inner_waits == [5, 10, 20]
             assert len(calls) == 4
+        elif openrouter_429:
+            assert public["backend_error"]["status_code"] == 429
+            assert fences == [1] and inner_waits == [60, 120, 240]
+            assert len(calls) == 4
+            row = conn.execute(
+                "SELECT new_value FROM task_history WHERE task_id=? AND action='lease_release'",
+                (42,),
+            ).fetchone()
+            receipt = json.loads(row["new_value"])
+            assert receipt["outcome"] == "return"
+            assert receipt["fence"] == 1
+            assert receipt["note"] == "backend_error:openrouter:rate_limited:429"
+            if handoff:
+                worker.stop_event.set()
+                return False
+        elif gateway:
+            assert public["backend_error"]["status_code"] == 504
+            assert fences == [1] and inner_waits == [7, 10, 20]
+            assert len(calls) == 4
         else:
             assert public["backend_error"]["status_code"] == 429
         if (scenario == "stop" or scenario.startswith("unknown_")
@@ -437,19 +549,46 @@ def test_native_cloud_retry_releases_before_wait_and_reclaims_fresh_fence(tmp_pa
         assert code == 200 and response["ok"] is True
         execution = control._WORKER_EXECUTIONS[ident]
         thread = execution.thread
-        thread.join(5)
+        thread.join(10)
         assert not thread.is_alive()
+        if handoff:
+            assert client.read(42).status == "pending"
+            assert not client.read(42).leased
+            successor_slot = _add_test_worker({"name": "Cloud retry successor", "type": "continuous"}, path)
+            slots.update_slot(successor_slot, {"backend": "openrouter", "model": model,
+                "enabled": True, "mode": "safe", "task_id": 42, "pause_after": 0}, path)
+            successor_prior_session = runtime.get_session(successor_slot)
+            successor_prior_session.messages.append({"role": "user", "content": "Other task context"})
+            conn.execute("UPDATE tasks SET assigned_slot=? WHERE id=42", (successor_slot,))
+            conn.commit()
+            ident = successor_slot
+            response, code = control.start_worker_execution(ident)
+            assert code == 200 and response["ok"] is True
+            execution = control._WORKER_EXECUTIONS[ident]
+            thread = execution.thread
+            thread.join(10)
+            assert not thread.is_alive()
+            recorded = client.task_result_snapshot(42)["result"]
+            assert recorded["fence"] == 2 and recorded["accepted"] is False
+            assert recorded["submission"]["cooldown_scope_id"]
         assert all(json.loads(request.content)["model"] == model for request in calls)
         task = dict(conn.execute("SELECT * FROM tasks WHERE id=42").fetchone())
         current = slots.get_slot(ident, path)
-        if scenario in {"recover", "connection_recover"}:
-            assert len(calls) == (5 if connection else 2)
-            assert waits == [60] and fences == [1, 2]
-            if connection:
-                assert inner_waits == [5, 10, 20]
+        if scenario in {"recover", "connection_recover", "gateway_retry", "gateway_recover"} or openrouter_429:
+            if gateway:
+                assert all(request.url.path == "/api/v1/chat/completions" for request in calls)
+            if scenario == "gateway_retry":
+                assert len(calls) == 2 and inner_waits == [7]
+                assert waits == [] and fences == [1]
+            else:
+                assert len(calls) == (5 if openrouter else 2)
+                assert waits == ([75] if gateway else [60]) and fences == [1, 2]
+            if connection or scenario == "gateway_recover":
+                assert inner_waits == ([7, 10, 20] if gateway else [5, 10, 20])
                 events = slots.get_activity_history(path=path)
+                reason = "temporary_gateway_timeout" if gateway else "temporary_connection_error"
                 assert any(e.get("event") == "assignment_ended"
-                           and e.get("reason") == "temporary_connection_error" for e in events)
+                           and e.get("reason") == reason for e in events)
             assert task["status"] == "review" and task["claim_salt_ref"] is None
             assert current.get("backend_error") is None
             assert execution.task_result_bindings[42].submitted_result["accepted"] is False
@@ -502,7 +641,12 @@ def test_real_tool_loop_returns_open_work_without_replaying_dispatch(tmp_path, m
     path = str(tmp_path / "slots.json")
     slots.initialize_slots_config(path)
     monkeypatch.setattr(slots, "DEFAULT_SLOTS_FILE", path)
-    ident = slots.add_worker({"name": "Real retry fixture", "type": "continuous"}, path)["id"]
+    ident = _add_test_worker(
+        {"name": "Real retry fixture", "type": "continuous"},
+        path,
+        monkeypatch=monkeypatch,
+        control=control,
+    )
     slots.update_slot(ident, {"backend": "ollama", "model": "glm-5.3:cloud", "enabled": True,
         "mode": "safe", "task_id": 42, "pause_after": 0, "max_tool_rounds": 5}, path)
     for registry in ("_WORKER_CONTROLS", "_WORKER_EXECUTIONS", "_ACTIVE_WORKER_THREADS"):
@@ -598,7 +742,8 @@ def test_real_tool_loop_returns_open_work_without_replaying_dispatch(tmp_path, m
         thread.join(8)
         assert not thread.is_alive()
         expected_calls = (2 if dispatch_path == "runtime" else 1) + int(previous_block)
-        assert len(calls) == expected_calls + (3 if backend_failure == "rate_limit" else 0) and waits == []
+        assert len(calls) == expected_calls + (3 if backend_failure == "rate_limit" else 0)
+        assert waits == {"monthly_quota": [86400], "server_error": []}.get(backend_failure, [60])
         assert call_waits == ([60, 120, 240] if backend_failure == "rate_limit" else [])
         if backend_failure == "rate_limit":
             # Only the exact rejected model request is repeated. The earlier
@@ -607,7 +752,8 @@ def test_real_tool_loop_returns_open_work_without_replaying_dispatch(tmp_path, m
         snapshot = client.task_snapshot(42)
         assert snapshot["claim_fence"] == 1 and snapshot["status"] == "pending"
         assert not client.read(42).leased
-        children = conn.execute("SELECT COUNT(*) FROM tasks WHERE id != 42").fetchone()[0]
+        own_tasks = "SELECT COUNT(*) FROM tasks WHERE id != 42 AND COALESCE(source, '') NOT LIKE 'resolver:%'"
+        children = conn.execute(own_tasks).fetchone()[0]
         assert children == (1 if action == "add" else 0)
         current = slots.get_slot(ident, path)
         if backend_failure == "server_error":
@@ -618,6 +764,10 @@ def test_real_tool_loop_returns_open_work_without_replaying_dispatch(tmp_path, m
         assert current["backend_error"]["kind"] == expected_kind
         assert bindings[-1].tool_dispatch_count == 1 and bindings[-1].closed
         assert execution.start_error == ("backend_error" if backend_failure == "server_error" else None)
+        # #2661: a run that ended in error gets exactly one resolver task; a stop gets none.
+        resolvers = conn.execute("SELECT assigned_to, status FROM tasks WHERE source = ?",
+                                 (f"resolver:worker:{ident}",)).fetchall()
+        assert [tuple(row) for row in resolvers] == ([("BACH", "pending")] if backend_failure == "server_error" else [])
         # A fresh holder may resume the open task. Acquiring it must preserve
         # the earlier child/files and must not execute any provider/tool call.
         import threading
@@ -626,7 +776,7 @@ def test_real_tool_loop_returns_open_work_without_replaying_dispatch(tmp_path, m
             generation="b" * 32, is_current=lambda: True, stop_event=threading.Event())
         assert second.task_id == 42 and second._ack.fence == 2
         assert second.task_snapshot()["title"] == snapshot["title"]
-        assert conn.execute("SELECT COUNT(*) FROM tasks WHERE id != 42").fetchone()[0] == children
+        assert conn.execute(own_tasks).fetchone()[0] == children
         assert len(calls) == expected_calls + (3 if backend_failure == "rate_limit" else 0)
         assert second.return_lease()
         history = conn.execute("SELECT new_value FROM task_history WHERE task_id=42 AND action='lease_release'").fetchall()
@@ -851,7 +1001,7 @@ def test_native_always_on_reserve_wait_returns_lease_before_fresh_claim(
     worker_id = "buddha_always_on"
     path = str(tmp_path / "slots.json")
     slots.initialize_slots_config(path)
-    slots.update_slot(worker_id, {"resolved_model": "stale-controller-model"}, path)
+    slots.update_slot(worker_id, {"resolved_model": "stale-controller-model", "allowed_tools": []}, path)
     monkeypatch.setattr(slots, "DEFAULT_SLOTS_FILE", path)
     controller_cas_readbacks = []
     original_controller_update = slots.update_persistent_core_controller_state
@@ -994,6 +1144,7 @@ def test_native_always_on_reserve_wait_returns_lease_before_fresh_claim(
             "weight_request_bytes": gib,
             "resident_weight_credit": False,
             "capacity_basis": "host_budget",
+            "host_resources": {"schema": "bach.host-resource-observation.v1", "errors": ["host_observation_failed"]},
         }
 
     blocked_receipt = capacity_receipt("waiting_memory_reserve", 3 * gib)
@@ -1274,6 +1425,7 @@ def test_persistent_core_pre_effect_reserve_returns_typed_failure_without_model_
         "disk_reserve_bytes": gib, "weight_request_bytes": gib,
         "resident_weight_credit": False,
         "capacity_basis": "host_budget",
+        "host_resources": {"schema": "bach.host-resource-observation.v1", "errors": ["host_observation_failed"]},
     }
     composed = local_model_admission.compose_admission_receipt(
         blocked, binding=None, require_model_socket=False,
@@ -1450,6 +1602,14 @@ def test_worker_return_note_uses_fixed_codes_only():
             == "backend_error:ollama:quota_exceeded:429")
     assert (control._worker_return_note({"provider": "openrouter", "kind": "connection_error"}, None)
             == "backend_error:openrouter:connection_error")
+    assert control._worker_return_note(
+        {"provider": "openrouter", "kind": "http_error", "status_code": 429},
+        "cloud_call_retry_exhausted",
+    ) == "backend_error:openrouter:rate_limited:429"
+    assert control._worker_return_note(
+        {"provider": "openrouter", "kind": "http_error", "status_code": 504},
+        "cloud_call_retry_exhausted",
+    ) == "model_failure:cloud_call_retry_exhausted"
     assert control._worker_return_note(None, None) == "model_failure:unclassified"
 
 
@@ -1464,7 +1624,7 @@ def test_task_local_failure_returns_task_with_reason_and_worker_continues(tmp_pa
     path = str(tmp_path / "slots.json")
     slots.initialize_slots_config(path)
     monkeypatch.setattr(slots, "DEFAULT_SLOTS_FILE", path)
-    ident = slots.add_worker({"name": "Task failure fixture", "type": "continuous"}, path)["id"]
+    ident = _add_test_worker({"name": "Task failure fixture", "type": "continuous"}, path)
     slots.update_slot(ident, {"backend": "ollama", "model": model, "enabled": True,
         "mode": "safe", "pause_after": 0}, path)
     for registry in ("_WORKER_CONTROLS", "_WORKER_EXECUTIONS", "_ACTIVE_WORKER_THREADS"):
@@ -1529,9 +1689,92 @@ def test_task_local_failure_returns_task_with_reason_and_worker_continues(tmp_pa
         conn.close()
 
 
-@pytest.mark.parametrize(("status", "expected"), [(402, 86400), (401, None), (429, 60)])
+def test_host_capacity_wait_delay_backs_off_and_caps():
+    control = importlib.import_module("hub._services.chat.telegram_chat")
+    assert [control._host_capacity_wait_delay(n) for n in (1, 2, 3, 4, 5, 6, 50)] == [
+        60, 120, 240, 480, 900, 900, 900]
+    assert control._host_capacity_wait_delay(0) == 60
+    assert control._host_capacity_wait_delay(None) == 60
+
+
+def test_expired_local_reserve_does_not_stop_worker_or_defer_task(tmp_path, monkeypatch):
+    """#4243: a host-wide reserve outage must not end a continuous worker after three tasks."""
+    from hub._services import task_lease_client as client_module
+    from hub._services.chat.chat_runtime import ChatSession
+    from hub._services.task_lease_client import TaskLeaseClient
+
+    from system.tests.test_task_lease_client import _init_db
+    model = "glm-5.3:cloud"
+    control = importlib.import_module("hub._services.chat.telegram_chat")
+    path = str(tmp_path / "slots.json")
+    slots.initialize_slots_config(path)
+    monkeypatch.setattr(slots, "DEFAULT_SLOTS_FILE", path)
+    ident = _add_test_worker({"name": "Host capacity fixture", "type": "continuous"}, path)
+    slots.update_slot(ident, {"backend": "ollama", "model": model, "enabled": True,
+        "mode": "safe", "pause_after": 0}, path)
+    for registry in ("_WORKER_CONTROLS", "_WORKER_EXECUTIONS", "_ACTIVE_WORKER_THREADS"):
+        monkeypatch.setattr(control, registry, {})
+    monkeypatch.setenv("BACH_TASK_LEASE_CREATOR_WINDOW", "0")
+    monkeypatch.setattr(client_module, "get_lead_config", lambda: {"mode": "isolated"})
+    conn = sqlite3.connect(tmp_path / "tasks.db", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    _init_db(conn)
+    conn.execute("INSERT INTO tasks (id,title,status,priority,category,assigned_to,assigned_slot) "
+                 "VALUES (42,'Host capacity fixture','pending','P1','INBOX','BACH',?)", (ident,))
+    conn.commit()
+    client = TaskLeaseClient(conn=conn)
+    monkeypatch.setattr(control, "_native_task_client", lambda: client)
+    backend = OllamaBackend(default_model=model)
+    runtime = ChatRuntime(backend, session_store=_persistent_session_store(tmp_path))
+    monkeypatch.setattr(control, "runtime", runtime)
+    session = ChatSession()
+    session.chat_id = ident
+    monkeypatch.setattr(runtime, "get_session", lambda _: session)
+    monkeypatch.setattr(control, "_snapshot_chat_backend", lambda *a, **kw: (backend, model))
+    taken = []
+
+    async def process(*a, **kw):
+        binding = session.worker_task_binding
+        assert binding is not None and not binding.closed
+        taken.append(binding.task_id)
+        return FailedAnswer(f"{FailedAnswer.PREFIX}Lokale Ressourcenreserve wurde nicht rechtzeitig frei",
+                            reason_code="local_reserve_reserve_wait_expired")
+    monkeypatch.setattr(runtime, "process", process)
+    waits = []
+
+    def fake_wait(control_arg, seconds, **kw):
+        assert control_arg.task_binding is None  # lease-free wait
+        waits.append(seconds)
+        return len(waits) < 4
+    monkeypatch.setattr(control, "_wait_worker_backend_retry", fake_wait)
+    thread = None
+    try:
+        response, code = control.start_worker_execution(ident)
+        assert code == 200 and response["ok"] is True
+        thread = control._WORKER_EXECUTIONS[ident].thread
+        thread.join(8)
+        assert not thread.is_alive()
+        # Four host waits in a row: the same task is retried (not deferred), no stop.
+        assert taken == [42, 42, 42, 42]
+        assert waits == [60, 120, 240, 480]
+        task = dict(conn.execute("SELECT status, claim_salt_ref FROM tasks WHERE id=42").fetchone())
+        assert task["status"] == "pending" and task["claim_salt_ref"] is None
+        releases = conn.execute(
+            "SELECT COUNT(*) FROM task_history WHERE task_id=42 AND action='lease_release'").fetchone()[0]
+        assert releases == 4
+        activity = slots.get_slot(ident, path).get("current_activity") or ""
+        assert "Tasks in Folge fehlgeschlagen" not in activity
+    finally:
+        if thread is not None and thread.is_alive():
+            control._WORKER_EXECUTIONS[ident].stop_event.set()
+            thread.join(5)
+        conn.close()
+
+
+@pytest.mark.parametrize(("status", "expected"), [(402, 86400), (401, None), (429, 60), (502, 60), (503, 60), (504, 60)])
 def test_openrouter_without_credit_rechecks_daily(status, expected):
     """User rule 25.10.2026: no credit pauses the worker and checks once a day, it does not end it."""
+    from hub._services.llm.backend_errors import cloud_call_retry_eligible
     control = importlib.import_module("hub._services.chat.telegram_chat")
     detail = {"provider": "openrouter", "kind": "http_error", "error_type": "HTTPStatusError",
               "status_code": status, "quota_exceeded": False}
@@ -1540,6 +1783,13 @@ def test_openrouter_without_credit_rechecks_daily(status, expected):
         retries=0, waited_seconds=0) == expected
     assert control._worker_backend_retry_delay({**slot, "type": "once"}, detail, model="openrouter/free",
         retries=0, waited_seconds=0) is None
+    if status in {502, 503, 504}:
+        assert cloud_call_retry_eligible(detail) is True
+    ollama_502 = {"provider": "ollama", "kind": "http_error", "status_code": 502, "quota_exceeded": False}
+    ollama_slot = {"backend": "ollama", "model": "glm-5.3:cloud", "type": "continuous"}
+    assert cloud_call_retry_eligible(ollama_502) is True
+    assert control._worker_backend_retry_delay(ollama_slot, ollama_502, model="glm-5.3:cloud",
+        retries=0, waited_seconds=0) == 60
 
 
 @pytest.mark.parametrize("scenario", ["malformed_arguments", "trace_start_failure"])
@@ -1554,7 +1804,12 @@ def test_rejected_tool_call_returns_task_or_shows_reason(tmp_path, monkeypatch, 
     path = str(tmp_path / "slots.json")
     slots.initialize_slots_config(path)
     monkeypatch.setattr(slots, "DEFAULT_SLOTS_FILE", path)
-    ident = slots.add_worker({"name": "Rejected tool call fixture", "type": "continuous"}, path)["id"]
+    ident = _add_test_worker(
+        {"name": "Rejected tool call fixture", "type": "continuous"},
+        path,
+        monkeypatch=monkeypatch,
+        control=control,
+    )
     slots.update_slot(ident, {"backend": "ollama", "model": model, "enabled": True,
         "mode": "safe", "pause_after": 0, "max_tool_rounds": 5}, path)
     for registry in ("_WORKER_CONTROLS", "_WORKER_EXECUTIONS", "_ACTIVE_WORKER_THREADS"):
@@ -1640,6 +1895,232 @@ def test_rejected_tool_call_returns_task_or_shows_reason(tmp_path, monkeypatch, 
             assert execution.start_error == "cleanup_error" and current["status"] == "error"
             assert "trace_start_unavailable" in current["current_activity"]
             assert "synthetic trace sink outage" not in json.dumps(slots.get_activity_history(path=path))
+    finally:
+        if thread is not None and thread.is_alive():
+            control._WORKER_EXECUTIONS[ident].stop_event.set()
+            thread.join(5)
+        conn.close()
+
+
+
+def test_sdk_deactivated_unknown_is_visible_in_activity_without_release_replay(tmp_path, monkeypatch):
+    import uuid
+    from datetime import datetime, timedelta, timezone
+    from hub._services import task_lease_client as client_module
+    from hub._services.task_lease_client import TaskLeaseClient, LeaseDeniedError
+    from hub._services.chat.worker_tool_errors import ToolErrorText
+    from hub._services.chat import chat_runtime as runtime_module
+    from system.tests.test_task_lease_client import _init_db
+
+    control = importlib.import_module("hub._services.chat.telegram_chat")
+    path = str(tmp_path / "slots.json")
+    slots.initialize_slots_config(path)
+    monkeypatch.setattr(slots, "DEFAULT_SLOTS_FILE", path)
+    ident = _add_test_worker({"name": "Synthetic unknown SDK", "type": "continuous"},
+                            path, monkeypatch=monkeypatch, control=control)
+    model = "synthetic:cloud"
+    slots.update_slot(ident, {"backend": "ollama", "model": model, "enabled": True,
+                             "mode": "safe", "pause_after": 0, "max_tool_rounds": 5}, path)
+    for registry in ("_WORKER_CONTROLS", "_WORKER_EXECUTIONS", "_ACTIVE_WORKER_THREADS"):
+        monkeypatch.setattr(control, registry, {})
+    monkeypatch.setenv("BACH_TASK_LEASE_CREATOR_WINDOW", "0")
+    monkeypatch.setattr(client_module, "get_lead_config", lambda: {"mode": "isolated"})
+    conn = sqlite3.connect(tmp_path / "tasks.db", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    _init_db(conn)
+    conn.execute("INSERT INTO tasks (id,title,status,priority,category,assigned_to,assigned_slot) "
+                 "VALUES (42,'Synthetic unknown SDK','pending','P1','INBOX','BACH',?)", (ident,))
+    conn.commit()
+    client = TaskLeaseClient(conn=conn)
+    monkeypatch.setattr(control, "_native_task_client", lambda: client)
+    releases = []
+    original_release = client.release
+    def release(*args, **kwargs):
+        releases.append(True)
+        return original_release(*args, **kwargs)
+    monkeypatch.setattr(client, "release", release)
+    backend = OllamaBackend(default_model=model)
+    runtime = ChatRuntime(backend, session_store=_persistent_session_store(tmp_path))
+    monkeypatch.setattr(runtime, "_get_bach_context", lambda _: "")
+    monkeypatch.setattr(runtime, "_get_memory_hook_context", lambda *_a: "")
+    monkeypatch.setattr(control, "runtime", runtime)
+    monkeypatch.setattr(control, "_snapshot_chat_backend", lambda *_a, **_kw: (backend, model))
+    monkeypatch.setattr(control, "_wait_worker_cooldown", lambda *_a, **_kw: True)
+    operations = []
+    def sdk_operation(name, args, *_a, **kwargs):
+        operations.append(name)
+        binding = kwargs["worker_task_binding"]
+        # A real SDK boundary can revoke local authority before returning its
+        # typed uncertain result. The controller must not invent a later release.
+        binding.invalidate("tool_outcome_unconfirmed")
+        return ToolErrorText("synthetic-private-SDK-error", code="task_operation_unconfirmed")
+    monkeypatch.setattr(runtime_module, "exec_tool", sdk_operation)
+    calls = []
+    real_client = httpx.AsyncClient
+    def reply(request):
+        calls.append(True)
+        return httpx.Response(200, text=json.dumps({"message": {"role": "assistant", "content": "",
+            "tool_calls": [{"function": {"name": "task_manage", "arguments": {
+                "action": "submit_result", "task_id": 42, "result": "synthetic", "complete": True}}}]},
+            "done": True}) + "\n")
+    monkeypatch.setattr(httpx, "AsyncClient",
+                        lambda **kw: real_client(transport=httpx.MockTransport(reply), **kw))
+    thread = None
+    try:
+        response, code = control.start_worker_execution(ident)
+        assert code == 200 and response["ok"] is True
+        thread = control._WORKER_EXECUTIONS[ident].thread
+        thread.join(8)
+        assert not thread.is_alive()
+        assert calls == [True] and operations == ["task_manage"] and releases == []
+        assert conn.execute("SELECT COUNT(*) FROM task_history WHERE task_id=42 AND action='lease_release'").fetchone()[0] == 0
+        events = slots.get_activity_history(path=path)
+        assert any(e.get("details", {}).get("reason_code") == "task_operation_unconfirmed"
+                   for e in events)
+        assert "synthetic-private-SDK-error" not in json.dumps(events)
+        snapshot = client.task_snapshot(42)
+        with pytest.raises(LeaseDeniedError) as denied:
+            client.acquire(42, worker_id="foreign@HOST", host="HOST",
+                request_id=uuid.uuid4().hex, task_version=snapshot["task_version"],
+                result_generation=uuid.uuid4().hex,
+                now=datetime.now(timezone.utc) + timedelta(hours=2))
+        assert denied.value.reason == "unresolved_tool_trace"
+    finally:
+        if thread is not None and thread.is_alive():
+            control._WORKER_EXECUTIONS[ident].stop_event.set()
+            thread.join(5)
+        conn.close()
+
+
+@pytest.mark.parametrize("status_code, transient, worker_type, retries, waited, max_reqs, expected", [
+    (500, None, "persistent", 0, 0, None, 60),
+    (502, None, "continuous", 1, 60, None, 120),
+    (503, None, "persistent", 2, 180, None, 240),
+    (504, None, "persistent", 3, 420, None, None),
+    (500, None, "persistent", 2, 700, None, None),
+    (500, None, "once", 0, 0, None, None),
+    (500, None, "persistent", 0, 0, 10, None),
+    (400, None, "persistent", 0, 0, None, None),
+    (None, "httpx_connect_error", "persistent", 0, 0, None, 60),
+    (None, "httpx_connect_error", "persistent", 3, 420, None, None),
+])
+def test_local_ollama_transient_http_and_connect_errors_use_bounded_retry(
+        status_code, transient, worker_type, retries, waited, max_reqs, expected):
+    control = importlib.import_module("hub._services.chat.telegram_chat")
+    slot = {
+        "backend": "ollama",
+        "model": "inkling-2-mini:latest",
+        "type": worker_type,
+        "max_model_requests": max_reqs,
+    }
+    detail = None
+    if status_code is not None:
+        detail = {
+            "provider": "ollama",
+            "kind": "http_error",
+            "status_code": status_code,
+            "quota_exceeded": False,
+        }
+    assert control._worker_backend_retry_delay(
+        slot, detail, model="inkling-2-mini:latest",
+        retries=retries, waited_seconds=waited, transient_failure=transient,
+    ) == expected
+
+
+def test_local_ollama_500_oom_returns_lease_waits_and_resumes_cleanly(tmp_path, monkeypatch):
+    """Regression for buddha_always_on Metal OOM HTTP 500: return lease, wait 60s, resume & clear backend_error."""
+    import sqlite3
+    from hub._services import task_lease_client as client_module
+    from hub._services.task_lease_client import TaskLeaseClient
+    from system.tests.test_task_lease_client import _init_db
+
+    control = importlib.import_module("hub._services.chat.telegram_chat")
+    path = str(tmp_path / "slots.json")
+    slots.initialize_slots_config(path)
+    monkeypatch.setattr(slots, "DEFAULT_SLOTS_FILE", path)
+    model = "inkling-2-mini:latest"
+    ident = _add_test_worker(
+        {"name": "Local OOM resilience fixture", "type": "continuous"},
+        path,
+        monkeypatch=monkeypatch,
+        control=control,
+    )
+    slots.update_slot(ident, {
+        "backend": "ollama", "model": model, "enabled": True,
+        "mode": "safe", "pause_after": 0, "max_tool_rounds": 5,
+    }, path)
+    for registry in ("_WORKER_CONTROLS", "_WORKER_EXECUTIONS", "_ACTIVE_WORKER_THREADS"):
+        monkeypatch.setattr(control, registry, {})
+    monkeypatch.setenv("BACH_TASK_LEASE_CREATOR_WINDOW", "0")
+    monkeypatch.setattr(client_module, "get_lead_config", lambda: {"mode": "isolated"})
+    conn = sqlite3.connect(tmp_path / "tasks.db", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    _init_db(conn)
+    conn.execute(
+        "INSERT INTO tasks (id,title,status,priority,category,assigned_to,assigned_slot) "
+        "VALUES (42,'Local OOM resilience','pending','P1','INBOX','BACH',?)",
+        (ident,),
+    )
+    conn.commit()
+    client = TaskLeaseClient(conn=conn)
+    monkeypatch.setattr(control, "_native_task_client", lambda: client)
+    backend = OllamaBackend(default_model=model)
+    runtime = ChatRuntime(backend, session_store=_persistent_session_store(tmp_path))
+    monkeypatch.setattr(runtime, "_get_bach_context", lambda _: "")
+    monkeypatch.setattr(runtime, "_get_memory_hook_context", lambda *_a: "")
+    monkeypatch.setattr(control, "runtime", runtime)
+    monkeypatch.setattr(control, "_snapshot_chat_backend", lambda *_a, **_kw: (backend, model))
+    calls, waits = [], []
+
+    def stop_after_recovery(*_a, **_kw):
+        if len(calls) >= 2:
+            control._WORKER_EXECUTIONS[ident].stop_event.set()
+            return False
+        return True
+
+    monkeypatch.setattr(control, "_wait_worker_cooldown", stop_after_recovery)
+    real_client = httpx.AsyncClient
+
+    def reply(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(500, json={"error": "mlx runner failed: kIOGPUCommandBufferCallbackErrorOutOfMemory"})
+        return httpx.Response(200, text=json.dumps({
+            "message": {"role": "assistant", "content": "Wiederaufnahme nach OOM erfolgreich"},
+            "done": True,
+        }) + "\n")
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(reply), **kw))
+
+    def wait_retry(worker, seconds, **_kw):
+        waits.append(seconds)
+        assert worker.task_binding is None and worker.lease_supervisor is None
+        assert not client.read(42).leased
+        return True
+
+    monkeypatch.setattr(control, "_wait_worker_backend_retry", wait_retry)
+    thread = None
+    try:
+        response, code = control.start_worker_execution(ident)
+        assert code == 200 and response["ok"] is True
+        execution = control._WORKER_EXECUTIONS[ident]
+        thread = execution.thread
+        thread.join(8)
+        assert not thread.is_alive()
+        assert len(calls) == 2
+        assert waits == [60]
+        current = slots.get_slot(ident, path)
+        assert current.get("backend_error") is None
+        assert execution.start_error is None
+        events = slots.get_activity_history(path=path)
+        assert any(
+            e.get("event") == "assignment_ended" and e.get("reason") == "temporary_local_backend_error"
+            for e in events
+        )
+        resolvers = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE source = ?", (f"resolver:worker:{ident}",)
+        ).fetchone()[0]
+        assert resolvers == 0
     finally:
         if thread is not None and thread.is_alive():
             control._WORKER_EXECUTIONS[ident].stop_event.set()

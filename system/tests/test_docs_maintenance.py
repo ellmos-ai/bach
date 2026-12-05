@@ -348,6 +348,51 @@ def test_accepted_analysis_is_not_document_repair(fixture):
     assert tasks.adds == 1
 
 
+def test_naive_local_accepted_at_normalized_to_utc_for_public_status(fixture):
+    """task_lease._local_naive writes host-local naive ISO strings to accepted_at.
+
+    Regression: unnormalized naive strings caused readonly_status() to reject the
+    entire healthy status.json with maintenance_receipt_unverified.
+    """
+    from hub._services.docs.maintenance_runtime import _safe_scalar
+
+    dispatcher, _ = fixture
+    dispatcher.dispatch()
+    naive_accepted = "2026-11-20T08:40:50.221681"
+
+    def reader(task_id):
+        res = result(task_id, accepted=True, status="done")
+        res["result"]["accepted_at"] = naive_accepted
+        return res
+
+    dispatcher.result_reader = reader
+    dispatcher.dispatch()
+    item = read_state(dispatcher.state_path)["packages"]["workers"]
+    expected = datetime.fromisoformat(naive_accepted).astimezone(timezone.utc).isoformat()
+    assert item["last_review_success"] == expected
+    assert _safe_scalar("last_review_success", item["last_review_success"]) == expected
+
+
+def test_invalid_accepted_at_remains_fail_closed(fixture):
+    """Negative control: malformed timestamps are never silently cleared to None."""
+    from hub._services.docs.maintenance_runtime import _safe_scalar
+
+    dispatcher, _ = fixture
+    dispatcher.dispatch()
+
+    def reader(task_id):
+        res = result(task_id, accepted=True, status="done")
+        res["result"]["accepted_at"] = "not-a-timestamp"
+        return res
+
+    dispatcher.result_reader = reader
+    dispatcher.dispatch()
+    item = read_state(dispatcher.state_path)["packages"]["workers"]
+    assert item["last_review_success"] == "not-a-timestamp"
+    with pytest.raises(ValueError):
+        _safe_scalar("last_review_success", item["last_review_success"])
+
+
 def test_lock_prevents_task_or_state_write(fixture):
     dispatcher, tasks = fixture
 
@@ -468,6 +513,83 @@ def test_arbitrary_scanner_cannot_grant_lock_authority(tmp_path, monkeypatch):
     )
     with pytest.raises(PermissionError, match="source_unverified"):
         CanonicalLockGuard(config(tmp_path))(tmp_path)
+
+
+def _guard_with_fake_scanner(tmp_path, monkeypatch, answer):
+    """Trusted fake scanner: answer(dir) -> (returncode, fields); records the checked dirs."""
+    from hub._services.docs import maintenance_runtime as runtime
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "lock_scan.py").write_text("# fake scanner", encoding="utf-8")
+    (tools / "lock_utils.py").write_text("# fake utils", encoding="utf-8")
+    pair = tuple(
+        hashlib.sha256((tools / name).read_bytes()).hexdigest()
+        for name in ("lock_scan.py", "lock_utils.py")
+    )
+    monkeypatch.setattr(runtime, "TRUSTED_LOCK_TOOLS", {pair})
+    checked = []
+
+    def fake_run(command, **_options):
+        target = Path(command[command.index("--check-dir") + 1])
+        checked.append(target)
+        returncode, fields = answer(target)
+        return SimpleNamespace(
+            returncode=returncode, stdout=json.dumps({
+                "checked": str(target), "locks": [], "hook_guards": [],
+                "descendants_complete": True, "twins_checked": [], **fields,
+            })
+        )
+
+    monkeypatch.setattr(runtime.subprocess, "run", fake_run)
+    project, twin, home = tmp_path / "project", tmp_path / "twin", tmp_path / "home"
+    for folder in (project, twin, home / "maintenance"):
+        folder.mkdir(parents=True)
+    data = config(tmp_path)
+    data["lock_tools_root"] = str(tools)
+    data["protected_roots"] = [str(project), str(home), str(twin)]
+    return CanonicalLockGuard(data), checked, project, twin, home
+
+
+def test_guard_checks_file_targets_by_directory_and_accepts_proven_pointer_twin(tmp_path, monkeypatch):
+    def answer(target):
+        if target.name == "project":
+            return 0, {"twin_status": "ok", "twins_checked": [str(tmp_path / "twin")]}
+        if target.name == "twin":
+            return 1, {"twin_status": "pointer-unresolved", "twins_checked": []}
+        return 0, {"twin_status": "not-applicable"}
+
+    guard, checked, project, twin, home = _guard_with_fake_scanner(tmp_path, monkeypatch, answer)
+    owner = home / "maintenance" / "owner.lock"
+    owner.write_bytes(b"")
+    guard(owner)
+    assert checked == [project, home, twin, home / "maintenance"]
+
+
+def test_guard_rejects_pointer_status_for_unproven_folder(tmp_path, monkeypatch):
+    def answer(target):
+        if target.name == "project":
+            return 0, {"twin_status": "ok", "twins_checked": [str(tmp_path / "twin")]}
+        if target.name == "home":
+            return 1, {"twin_status": "pointer-unresolved", "twins_checked": []}
+        return 0, {"twin_status": "not-applicable"}
+
+    guard, _checked, _project, _twin, home = _guard_with_fake_scanner(tmp_path, monkeypatch, answer)
+    with pytest.raises(PermissionError, match="locked_or_unknown"):
+        guard(home / "maintenance")
+
+
+def test_guard_rejects_locks_in_the_proven_pointer_twin(tmp_path, monkeypatch):
+    def answer(target):
+        if target.name == "project":
+            return 0, {"twin_status": "ok", "twins_checked": [str(tmp_path / "twin")]}
+        if target.name == "twin":
+            return 1, {"twin_status": "pointer-unresolved", "locks": [{"path": "LOCK.txt"}]}
+        return 0, {"twin_status": "not-applicable"}
+
+    guard, _checked, _project, _twin, home = _guard_with_fake_scanner(tmp_path, monkeypatch, answer)
+    with pytest.raises(PermissionError, match="locked_or_unknown"):
+        guard(home / "maintenance")
 
 
 def _exact_delta_review_row(dispatcher, *, task_id=77):
@@ -706,6 +828,76 @@ def test_invalid_owner_config_blocks_only_doc_legacy(tmp_path):
     assert delegated_to_maintenance(tmp_path / "bach.db", "backup_check") is False
 
 
+def _unverifiable_reader(_task_id):
+    from hub._services.task_lease_client import LeaseProtocolError
+
+    raise LeaseProtocolError("Aktuelle kanonische Abnahme nicht bestätigt")
+
+
+def test_closed_task_without_accepted_result_reports_native_status(tmp_path):
+    class ShowTasks(FakeTasks):
+        def show(self, task_id):
+            return {"id": task_id, "status": "done"}
+
+    dispatcher = DocumentationDispatcher(
+        tmp_path, tmp_path / "state.json", ShowTasks(), _unverifiable_reader, lambda _: None
+    )
+    state = dispatcher._task_state({"task_id": 2244})
+    assert state["task_status"] == "done"
+    assert state["result_accepted"] is False and state["last_review_success"] is None
+
+
+def test_unverifiable_task_without_show_still_fails_closed(tmp_path):
+    from hub._services.task_lease_client import LeaseProtocolError
+
+    dispatcher = DocumentationDispatcher(
+        tmp_path, tmp_path / "state.json", FakeTasks(), _unverifiable_reader, lambda _: None
+    )
+    with pytest.raises(LeaseProtocolError):
+        dispatcher._task_state({"task_id": 2244})
+
+
+def _fake_git(monkeypatch, delta_names):
+    from hub._services.docs import maintenance_dispatch
+
+    def run(command, **_options):
+        args = command[1:]
+        if args[0] == "rev-parse":
+            out = "b" * 40 + "\n"
+        elif args[0] == "diff" and "-z" in args:
+            out = "\x00".join(delta_names)
+        else:  # clean-tree checks: diff --name-only HEAD, ls-files --others
+            out = ""
+        return SimpleNamespace(stdout=out.encode("utf-8"))
+
+    monkeypatch.setattr(maintenance_dispatch.subprocess, "run", run)
+    return maintenance_dispatch
+
+
+def test_long_outage_delta_is_filtered_before_the_file_budget(tmp_path, monkeypatch):
+    # 14.11.2026: 26 days of downtime left 1112 changed files, 830 outside tests/data.
+    relevant = [f"system/hub/_services/mod{i}.py" for i in range(830)]
+    tests = [f"system/tests/test_{i}.py" for i in range(282)]
+    dispatch = _fake_git(monkeypatch, relevant + tests)
+    revision, names = dispatch.git_snapshot(tmp_path, "a" * 40)
+    assert revision == "b" * 40
+    assert names == relevant
+
+
+def test_delta_above_the_ceiling_still_fails_closed(tmp_path, monkeypatch):
+    dispatch = _fake_git(
+        monkeypatch, [f"docs/page{i}.md" for i in range(dispatch_ceiling() + 1)]
+    )
+    with pytest.raises(ValueError, match="file budget"):
+        dispatch.git_snapshot(tmp_path, "a" * 40)
+
+
+def dispatch_ceiling():
+    from hub._services.docs.maintenance_dispatch import MAX_DELTA_FILES
+
+    return MAX_DELTA_FILES
+
+
 def test_launch_plan_is_portable_and_has_no_side_effect(tmp_path):
     import plistlib
     import sys
@@ -737,6 +929,31 @@ def test_launch_plan_is_portable_and_has_no_side_effect(tmp_path):
         for key in ("StandardOutPath", "StandardErrorPath")
     )
     assert not runtime.exists()
+
+
+def test_launch_plan_puts_the_found_git_before_the_launchd_default_path(tmp_path, monkeypatch):
+    import plistlib
+    import sys
+
+    from hub._services.docs import maintenance_launch
+
+    monkeypatch.setattr(
+        maintenance_launch.shutil, "which", lambda name: "/opt/homebrew/bin/git" if name == "git" else None
+    )
+    root, local = tmp_path / "repo", tmp_path / "local"
+    script = root / "system/tools/maintenance/scheduler_maintenance.py"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    local.mkdir()
+    runtime = local / "maintenance"
+    data = maintenance_launch.launch_plan(
+        root, Path(sys.executable).resolve(), local / "bach.db", runtime, runtime / "config.json"
+    )
+    plist = plistlib.loads(data["launch_agent"].encode("utf-8"))
+    assert plist["EnvironmentVariables"]["PATH"] == "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+    monkeypatch.setattr(maintenance_launch.shutil, "which", lambda name: None)
+    assert maintenance_launch.service_path() == "/usr/bin:/bin:/usr/sbin:/sbin"
 
 
 def test_cli_launch_plan_preserves_virtual_environment_interpreter(tmp_path, monkeypatch):
@@ -2137,3 +2354,85 @@ def test_provider_neutral_request_cannot_change_other_config_fields(
     assert config_path.read_bytes() == before_bytes
     assert service.config["poll_seconds"] == 60
     assert service.dispatcher.binding == json.loads(before_bytes)["worker_binding"]
+
+
+def test_recurring_archived_round_allows_only_new_occurrence(fixture):
+    from datetime import timedelta
+    from hub._services.docs.maintenance_recurring import dispatch_routine
+
+    dispatcher, tasks = fixture
+    definition = {
+        "name": "roadmap_review",
+        "legacy_title": "Existing roadmap review",
+        "priority": "P2",
+        "dispatch_marker": NOW.isoformat(),
+    }
+    first = dispatch_routine(dispatcher, definition, scheduled_for=NOW.isoformat())
+    assert first["state"] == "dispatched"
+    tasks.rows[0]["status"] = "archived"
+    original = dict(tasks.rows[0])
+    dispatcher.result_reader = lambda task_id: result(
+        task_id, status="archived" if task_id == first["task_id"] else "pending"
+    )
+
+    repeated = dispatch_routine(dispatcher, definition, scheduled_for=NOW.isoformat())
+    assert repeated["state"] == "dispatched"
+    assert repeated["dispatch_action"] == "recovered"
+    assert repeated["task_id"] == first["task_id"]
+    assert tasks.adds == 1
+    assert repeated["semantic_review_completed"] is False
+
+    next_due = (NOW + timedelta(days=14)).isoformat()
+    following = dispatch_routine(dispatcher, definition, scheduled_for=next_due)
+    assert following["state"] == "dispatched"
+    assert following["task_id"] != first["task_id"]
+    assert following["semantic_review_completed"] is False
+    assert tasks.adds == 2
+    assert tasks.rows[0] == original
+    current = read_state(dispatcher.state_path)["routines"]["roadmap_review"]
+    assert current["scheduled_for"] == next_due
+    assert current["task_status"] == "pending"
+    assert current["result_accepted"] is False
+    assert current["result_id"] is None
+    again = dispatch_routine(dispatcher, definition, scheduled_for=next_due)
+    assert again["state"] == "waiting_review_or_work"
+    assert tasks.adds == 2
+
+
+def test_recurring_archived_legacy_task_is_not_active_work(fixture):
+    from hub._services.docs.maintenance_recurring import dispatch_routine
+
+    dispatcher, tasks = fixture
+    original = {"id": 40, "title": "Existing roadmap review", "status": "archived"}
+    tasks.rows.append(dict(original))
+    definition = {
+        "name": "roadmap_review",
+        "legacy_title": original["title"],
+        "priority": "P2",
+        "dispatch_marker": NOW.isoformat(),
+    }
+
+    observed = dispatch_routine(dispatcher, definition, scheduled_for=NOW.isoformat())
+    assert observed["state"] == "dispatched"
+    assert observed["semantic_review_completed"] is False
+    assert tasks.adds == 1
+    assert tasks.rows[0] == original
+
+
+@pytest.mark.parametrize("status", ["pending", "in_progress", "review", "blocked"])
+def test_recurring_nonterminal_round_still_waits(fixture, status):
+    from hub._services.docs.maintenance_recurring import dispatch_routine
+
+    dispatcher, tasks = fixture
+    definition = {
+        "name": "roadmap_review",
+        "legacy_title": "Existing roadmap review",
+        "priority": "P2",
+        "dispatch_marker": NOW.isoformat(),
+    }
+    dispatch_routine(dispatcher, definition, scheduled_for=NOW.isoformat())
+    dispatcher.result_reader = lambda task_id: result(task_id, status=status)
+    observed = dispatch_routine(dispatcher, definition, scheduled_for=NOW.isoformat())
+    assert observed["state"] == "waiting_review_or_work"
+    assert observed["semantic_review_completed"] is False
+    assert tasks.adds == 1

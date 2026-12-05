@@ -73,6 +73,52 @@ _COMPLETE_FLAG_HINT = (
     "complete fehlt: complete=true nur, wenn die Pflichtarbeit vollständig erledigt ist; "
     "sonst complete=false mit dem bisherigen Teilstand als result (die Task geht offen zurück)."
 )
+_INCOMPLETE_RESULT_HINT = (
+    "Ergebnis nennt offene Pflichtarbeit; complete=true wurde abgewiesen. "
+    "Melde complete=false und den Teilstand, solange Pflichtarbeit offen ist."
+)
+_INCOMPLETE_RESULT_PATTERNS = (
+    re.compile(
+        r"\b(?:(?:die\s+)?pflichtarbeit|(?:die\s+)?aufgabe)\s+(?:ist|bleibt)\s+(?:noch\s+)?"
+        r"(?:unvollständig|unfertig|unerledigt|offen|nicht\s+(?:vollständig\s+)?"
+        r"(?:erledigt|abgeschlossen|fertig))(?:\s+erfüllt)?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:the\s+)?(?:required|mandatory|requested)\s+work\s+"
+        r"(?:is|was|remains?|remain)\s+(?:(?:still|not\s+yet)\s+)?"
+        r"(?:incomplete|unfinished|open|outstanding|not\s+(?:yet\s+)?"
+        r"(?:complete|completed|finished|done))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:task|tasks|deliverable|deliverables)\s+"
+        r"(?:is|are|remains?|remain)\s+(?:still\s+)?"
+        r"(?:incomplete|unfinished|not\s+(?:yet\s+)?(?:complete|completed|finished|done))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[\n{,])\s*[\"']?(?:completion[_ -]?status|status)[\"']?\s*[:=]\s*"
+        r"[\"']?(?:incomplete|unfinished|partial|blocked|in_progress)[\"']?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[{,])\s*[\"']?(?:complete|completed|finished|done)[\"']?\s*:\s*false\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _result_explicitly_incomplete(result: str) -> bool:
+    """Detect direct, structured self-reports that required work remains open."""
+    text = result.casefold()
+    for pattern in _INCOMPLETE_RESULT_PATTERNS:
+        for match in pattern.finditer(text):
+            prefix = text[max(0, match.start() - 24):match.start()]
+            if re.search(r"\b(?:no|not|never|kein(?:e|en|er)?|nicht)\s*$", prefix):
+                continue
+            return True
+    return False
 
 
 _PARTIAL_STATE_MARK = "\n\nTeilstand (Worker, "
@@ -151,11 +197,31 @@ def _log_bound_task_manage_denial(stage, binding, args, exc=None):
     reason = (exc.reason if isinstance(exc, LeaseDeniedError)
               and type(exc.reason) is str and exc.reason in _SAFE_DENIAL_REASONS
               else "none")
-    log.warning("bound_task_manage_denied stage=%s action=%s kind=%s reason=%s task_id=%d generation=%s",
-                stage, action, kind, reason, task_id, generation)
+    # Protocol errors mostly carry fixed code-defined sentences. Log only a short
+    # fingerprint so a lost ACK (#4244) can be matched offline against the static
+    # raise sites, without ever echoing exception, argument or result text.
+    detail = "none"
+    if isinstance(exc, LeaseProtocolError):
+        detail = hashlib.sha256(str(exc).strip().encode("utf-8", "replace")).hexdigest()[:10]
+    log.warning("bound_task_manage_denied stage=%s action=%s kind=%s reason=%s detail_sha=%s task_id=%d generation=%s",
+                stage, action, kind, reason, detail, task_id, generation)
 
 _READ_EVIDENCE_SCHEMA = "ellmos.read-evidence.v1"
 _READ_EVIDENCE_READ_ONLY_TOOLS = frozenset({"read_file", "search_text", "task_manage"})
+# Weitere fuer read-evidence zulaessige Werkzeuge ohne den exakten
+# 3-Werkzeug-Match: Zusatzlesewerkzeuge plus Datei-Mutationswerkzeuge.
+# read-evidence heisst "kein Ausfuehrungs-/Delegationsrecht", nicht
+# "nur lesen".
+_READ_EVIDENCE_EXTRA_READ_TOOLS = frozenset({
+    "list_directory",
+    "get_datetime",
+    "write_file",
+    "edit_file",
+    "create_directory",
+    "move_file",
+    "copy_file",
+    "recycle",
+})
 _READ_EVIDENCE_REASONS = frozenset({
     "formatter_capability_unverified",
     "reviewer_profile_required",
@@ -165,17 +231,30 @@ _READ_EVIDENCE_REASONS = frozenset({
 
 
 def _read_evidence_readonly_worker_enabled(worker_task_binding, allowed_tools) -> bool:
-    """Require an active fenced binding and the exact current read-only tool profile."""
+    """Read-evidence: aktive Fence-Bindung, Werkzeuge ohne Ausfuehrungsrecht.
+
+    Entkoppelt vom exakten 3-Werkzeug-Match: read_file muss enthalten sein,
+    jeder andere Name muss in _READ_EVIDENCE_READ_ONLY_TOOLS oder
+    _READ_EVIDENCE_EXTRA_READ_TOOLS liegen. Datei-Mutationswerkzeuge
+    (write_file, edit_file, create_directory, move_file, copy_file,
+    recycle) sind zulaessig: read-evidence meint "kein Ausfuehrungs-/
+    Delegationsrecht" (kein execute_command, kein delegate, kein
+    worktree-Abschluss), nicht "nur lesen".
+    """
     if not isinstance(worker_task_binding, WorkerLeaseBinding):
         return False
     if not isinstance(allowed_tools, (set, frozenset, tuple, list)):
         return False
-    if len(allowed_tools) != len(_READ_EVIDENCE_READ_ONLY_TOOLS):
-        return False
     try:
         if any(type(tool) is not str for tool in allowed_tools):
             return False
-        if frozenset(allowed_tools) != _READ_EVIDENCE_READ_ONLY_TOOLS:
+        grants = frozenset(allowed_tools)
+        if not grants:
+            return False
+        if not {"read_file", "task_manage"}.issubset(grants):
+            return False
+        if not grants.issubset(
+                _READ_EVIDENCE_READ_ONLY_TOOLS | _READ_EVIDENCE_EXTRA_READ_TOOLS):
             return False
         # The runtime supplies allowed_tools only after its live worker-profile
         # reader has refreshed the session. The lease check binds this tool
@@ -619,6 +698,8 @@ def check_safe_shell_args(tokens: list) -> Optional[str]:
     return None
 
 CMD_TIMEOUT = limit("BACH_CMD_TIMEOUT")
+SEARCH_TIMEOUT = limit("BACH_SEARCH_TIMEOUT", 15)
+SEARCH_MAX_BYTES = limit("BACH_SEARCH_MAX_BYTES", 8_388_608)
 
 
 def is_blocked(cmd: str) -> bool:
@@ -887,8 +968,12 @@ def run_shell(cmd: str, timeout: int = CMD_TIMEOUT) -> str:
         return _tool_effect_unconfirmed()
 
 
+from hub._services.chat.worker_write_guard import build_execute_command_env
+
+
 def run_shell_restricted(cmd: str, timeout: int = CMD_TIMEOUT,
-                          allowed: Optional[FrozenSet[str]] = None) -> str:
+                          allowed: Optional[FrozenSet[str]] = None,
+                          *, env: Optional[dict[str, str]] = None) -> str:
     """Fuehrt cmd fail-closed aus - IMMER shell=False (hub/safe_exec.py).
 
     Fuer safe_shell/execute_command: cmd kommt direkt aus einem
@@ -906,12 +991,18 @@ def run_shell_restricted(cmd: str, timeout: int = CMD_TIMEOUT,
         argv = safe_exec.resolve_executable(cmd, allowed)
     except safe_exec.CommandRejected as e:
         return _tool_policy_denial("command_not_authorized", "BLOCKIERT: Befehl ist aus Sicherheitsgründen gesperrt.")
+    base_env = (
+        build_execute_command_env()
+        if env is None and allowed is None
+        else (os.environ if env is None else env)
+    )
+    child_env = {**base_env, "PYTHONIOENCODING": "utf-8"}
     try:
         r = subprocess.run(
             argv, shell=False, capture_output=True, text=True,
             encoding='utf-8', errors='replace',
             timeout=timeout, stdin=subprocess.DEVNULL,
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            env=child_env,
         )
         if r.returncode != 0:
             return _tool_effect_unconfirmed()
@@ -925,18 +1016,17 @@ def run_shell_restricted(cmd: str, timeout: int = CMD_TIMEOUT,
         return _tool_effect_unconfirmed()
 
 
-def run_argv(argv: list, timeout: int = CMD_TIMEOUT) -> str:
-    """Fuehrt ein FERTIGES argv aus - immer shell=False, kein Tokenisieren.
+def _run_ollama_show(model: str, timeout: int = CMD_TIMEOUT) -> str:
+    """Read model metadata using a fixed command and one positional name."""
+    if not isinstance(model, str) or not re.fullmatch(
+        r"[A-Za-z0-9_][A-Za-z0-9._:/@-]{0,1023}", model
+    ):
+        return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Ungültiger Ollama-Modellname.")
 
-    Fuer Faelle wie 'ollama show <modell>': genau EIN Argument kommt aus
-    einem LLM-Tool-Aufruf, der Rest ist fest. Da nie eine Shell beteiligt
-    ist, kann das Argument nicht ausbrechen - unabhaengig davon, was es
-    enthaelt (kein shlex.quote()-Escaping noetig, das unter Windows ohnehin
-    nicht griff, siehe Befund D)."""
     timeout = min(max(timeout, 5), 120)
     try:
         r = subprocess.run(
-            argv, shell=False, capture_output=True, text=True,
+            ["ollama", "show", "--", model], shell=False, capture_output=True, text=True,
             encoding='utf-8', errors='replace',
             timeout=timeout, stdin=subprocess.DEVNULL,
             env={**os.environ, "PYTHONIOENCODING": "utf-8"},
@@ -1038,22 +1128,25 @@ TOOLS_SAFE = [
         "query": {"type": "string", "description": "Suchanfrage"},
         "max_results": {"type": "integer", "description": "Maximale Ergebnisse (Standard 5, max 10)"},
     }, ["query"]),
-    _tool("task_manage", "BACH-Tasks verwalten: anlegen, zerlegen, auflisten, aktualisieren, Status ändern", {
+    _tool("task_manage", "BACH-Tasks verwalten (Status, Zerlegung, Ergebnis)", {
         "action": {"type": "string", "enum": ["list", "add", "done", "submit_result", "detail", "update", "decompose"],
-                   "description": "Bei gebundener Task: list ohne task_id; update-Status (pending/open/blocked) ohne Inhaltsfelder; decompose mit subtasks=[{\"title\":\"Kind\",\"description\":\"Arbeit\"}], close_parent=false. Ergebnis nur mit submit_result (done als Alias) und complete=true/false abgeben. Abschluss nach konfiguriertem Modus."},
+                   "description": "list (bei Bindung ohne task_id), add (bei worker-erstellten Tasks gesperrt: dort submit_result complete=false), detail (im gebundenen Lauf NUR eigene task_id), update (Status/Felder; Notizen über append_description anhängen), decompose, done (im freien Chat nur task_id ohne result), submit_result (gebundener Worker: result + complete)"},
         "title": {"type": "string", "description": "Task-Titel (bei add)"},
         "priority": {"type": "string", "enum": ["P1", "P2", "P3", "P4"], "description": "Priorität (Standard P3)"},
-        "task_id": {"type": "integer", "description": "Task-ID (bei done/detail/update/decompose)"},
-        "result": {"type": "string", "description": "Fertiges Worker-Ergebnis bei submit_result/done, höchstens 3000 Zeichen. Im einfachen Modus ohne vorgegebenen Vertrag genügt ein konkreter Ergebnistext als ausdrückliche Fertigmeldung; tatsächliche Arbeit und Prüfung nennen. Ein negativer oder unvollständiger JSON-Selbstcheck ist keine Fertigmeldung. Offene Pflichtarbeit oder Teilstand: submit_result mit complete=false (Teilstand wird gespeichert, Task bleibt offen). Andere Modi folgen ihrer Review-Regel."},
-        "complete": {"type": "boolean", "description": "Pflicht bei submit_result/done einer gebundenen Task: true nur, wenn die Pflichtarbeit vollständig erledigt ist; false speichert result als Teilstand in der Task und gibt sie offen zurück (pending)."},
-        "description": {"type": "string", "description": "Bei add/update: was zu tun ist UND was dafuer zu lesen ist."},
+        "task_id": {"type": "integer", "description": "Task-ID (bei done/detail/update/decompose; im gebundenen Lauf ausschließlich die eigene Task-ID als Zahl)"},
+        "result": {"type": "string", "description": "Nur bei gebundenem Worker (submit_result): fertiges Ergebnis (max. 3000 Zeichen). Im freien Chat bei action='done' WEGLASSEN."},
+        "complete": {"type": "boolean", "description": "Pflicht bei submit_result/gebundenem done; true nur mit bestätigtem Werkzeugbeleg. Im freien Chat bei action='done' nicht erforderlich."},
+        "description": {"type": "string", "description": "Bei add: vollständige Aufgabenbeschreibung. Bei update: ersetzt den kompletten Text (für Notizen stattdessen append_description nutzen)."},
+        "append_description": {"type": "string", "description": "Bei update: hängt eine Notiz/Ergänzung an die bestehende Beschreibung an, ohne Originaltext und Abnahmekriterien zu überschreiben."},
         "category": {"type": "string", "description": "Projekt-/Themenzuordnung"},
         "status": {"type": "string", "description": "Status (bei update, z.B. pending, open, in_progress, completed)"},
         "depends_on": {"type": "string", "description": "IDs vorausgesetzter Tasks, kommagetrennt"},
         "assigned_to": {"type": "string", "description": "Zuständige Fachrolle oder Agentenkennung"},
-        "assigned_slot": {"type": "string", "description": "Verfügbarer Steckplatz aus agent_manage action=list"},
+        "assigned_slot": {"type": "string", "description": "Verfügbares Hintergrund-Worker-Profil aus agent_manage action=list (keine Interface-Slots wie buddha_chat)"},
         "required_model": {"type": "string", "description": "Optionale feste Modellbindung"},
         "result_max_chars": {"type": "integer", "description": "Optionales Task-Ausgabelimit von 1 bis 3000 Zeichen; bei task_manage(update) weglassen zum Beibehalten"},
+        "repository": {"type": "string", "description": "Optionales Ziel-Repository bei add (Standard: kanonisches Standard-Repo, z.B. ellmos-ai/bach)"},
+        "bind_repository": {"type": "boolean", "description": "Standardmäßig true: bindet neu erstellte Tasks direkt an die vertrauenswürdige Worker-Repo-Registry"},
         "subtasks": {
             "type": "array",
             "items": {
@@ -1088,10 +1181,11 @@ TOOLS_SAFE = [
         "eltern": {"type": "array", "items": {"type": "string"}, "description": "Elternnamen zur Anonymisierung"},
         "adresse": {"type": "string", "description": "Klienten-Adresse zur Anonymisierung"},
     }, ["action"]),
-    _tool("delegate", "Aufgabe an Claude Code oder Codex CLI delegieren", {
-        "target": {"type": "string", "enum": ["claude", "codex"], "description": "Ziel-Agent"},
+    _tool("delegate", "Aufgabe an externe CLI-Agenten delegieren (Claude Code, Codex CLI oder Antigravity/agy)", {
+        "target": {"type": "string", "enum": ["claude", "codex", "agy"], "description": "Ziel-Agent (claude, codex oder agy für Antigravity/Gemini)"},
         "prompt": {"type": "string", "description": "Aufgabe oder Frage für den Agenten"},
         "context": {"type": "string", "description": "Optionaler Kontext zur Aufgabe"},
+        "model": {"type": "string", "description": "Optionales Modell für den Ziel-Agenten (z. B. gemini-4-carbon-high bei agy)"},
     }, ["target", "prompt"]),
     _tool("weather", "Aktuelles Wetter für einen Ort oder Koordinaten abfragen (wttr.in)", {
         "location": {"type": "string", "description": "Ortsname (z.B. 'Berlin') oder Koordinaten ('52.52,13.405')"},
@@ -1127,10 +1221,10 @@ TOOLS_SAFE = [
     _tool("start_task_worktree", "Erzeugt einen isolierten Git-Worktree für eine Aufgabe unter ~/services/bach-worktrees/task-<id>", {
         "task_id": {"type": "integer", "description": "ID der Aufgabe"},
     }, ["task_id"]),
-    _tool("finish_task", "Schließt die Aufgabe im Worktree ab: führt Tests aus, committet, pusht und erstellt einen PR. Bei Abbruch setzt is_wip=True einen WIP-Commit.", {
+    _tool("finish_task", "Schließt die Aufgabe im Worktree ab: führt Tests aus, committet, pusht und erstellt einen PR. Bei Abbruch setzt is_wip=True einen lokalen WIP-Commit (ohne Push, ohne PR).", {
         "task_id": {"type": "integer", "description": "ID der Aufgabe"},
         "message": {"type": "string", "description": "Commit- und PR-Beschreibung"},
-        "is_wip": {"type": "boolean", "description": "True falls unvollständig/Abbruch (sichert WIP-Stand ohne PR)"},
+        "is_wip": {"type": "boolean", "description": "True falls unvollständig/Abbruch (sichert WIP-Stand lokal, ohne Push und ohne PR)"},
     }, ["task_id", "message"]),
     _tool("cleanup_task_worktree", "Entfernt den Worktree für eine Aufgabe, nachdem der PR gemergt ist.", {
         "task_id": {"type": "integer", "description": "ID der Aufgabe"},
@@ -1194,6 +1288,13 @@ def tools_for_mode(mode: str, *, bound_worker: bool = False) -> list:
                 function["parameters"]["properties"]["command"]["description"] = "Ein einzelner Prüfbefehl, zum Beispiel python -m pytest -q -- system/tests/test_datei.py."
                 function["parameters"]["properties"]["cwd"]["description"] = "Bestätigter Task-Arbeitsbaum aus start_task_worktree; erforderlich."
                 function["parameters"]["required"] = ["command", "cwd"]
+            elif function["name"] in {"list_directory", "read_file", "search_text", "write_file", "edit_file"}:
+                path_prop = function.get("parameters", {}).get("properties", {}).get("path")
+                if isinstance(path_prop, dict) and isinstance(path_prop.get("description"), str):
+                    path_prop["description"] = (
+                        f"{path_prop['description']} (relativer Pfad im gebundenen Task-Arbeitsbaum, "
+                        "z. B. '.' oder 'system/...', nicht der Live-Repo-Pfad)"
+                    )
         return bound_tools
     return tools
 
@@ -1243,6 +1344,44 @@ def on_demand_tools(tools, requested_groups) -> list:
                 f"{group}: {TOOL_GROUPS[group][0]} ({', '.join(groups[group])})" for group in missing),
             {"group": {"type": "string", "enum": missing}}, ["group"]))
     return result
+
+
+#: Benannte Toolset-Profile fuer Slots (slot.tool_profile). Namen statt
+#: freier allowed_tools-Listen: weniger fehleranfaellig, ohne Write-Lock
+#: aenderbar; Wechsel greift beim naechsten start_local.
+_TOOL_PROFILE_READONLY = frozenset({
+    "read_file", "search_text", "task_manage", "list_directory", "get_datetime",
+})
+_TOOL_PROFILE_FILES = _TOOL_PROFILE_READONLY | frozenset({
+    "file_info", "write_file", "edit_file", "create_directory",
+    "move_file", "copy_file", "recycle",
+})
+_TOOL_PROFILE_CODE_DELIVERY = _TOOL_PROFILE_READONLY | frozenset({
+    "file_info", "write_file", "edit_file", "execute_command",
+    "start_task_worktree", "finish_task",
+})
+
+#: name -> frozenset der Werkzeugnamen.
+TOOL_PROFILES = {
+    "standard": frozenset(t["function"]["name"] for t in TOOLS_SAFE) | _TOOL_PROFILE_FILES,
+    "readonly": _TOOL_PROFILE_READONLY,
+    "files": _TOOL_PROFILE_FILES,
+    "code_delivery": _TOOL_PROFILE_CODE_DELIVERY,
+    "all": frozenset(t["function"]["name"] for t in TOOLS_FULL),
+}
+
+
+def resolve_tool_profile(name: str, *, bound_worker: bool = False):
+    """Werkzeugnamen eines benannten Profils als sortierte Liste; None bei
+    unbekanntem Namen. Mit bound_worker werden delegate und
+    cleanup_task_worktree herausgefiltert (wie in tools_for_mode).
+    """
+    grants = TOOL_PROFILES.get(name)
+    if grants is None:
+        return None
+    if bound_worker:
+        grants = grants - {"delegate", "cleanup_task_worktree"}
+    return sorted(grants)
 
 
 # --- Delegation ---
@@ -1297,6 +1436,44 @@ def _review_tool_grants(binding, grants):
     return grants
 
 
+def _review_task_tools(tools, binding):
+    """Describe the existing private review contract; never add authority."""
+    grant = getattr(binding, "_review_grant", None)
+    if grant is None:
+        return tools
+    own, target = getattr(binding, "task_id", None), getattr(grant, "target_task_id", None)
+    if any(type(value) is not int or value <= 0 for value in (own, target)):
+        return []
+    tools = copy.deepcopy(tools)
+    for tool in tools:
+        function = tool["function"]
+        if function["name"] != "task_manage":
+            continue
+        function["description"] = (
+            "Gebundenes Review: detail der eigenen oder Zieltask; submit_result nur "
+            "an die eigene Reviewtask mit unverändertem strukturiertem Reviewurteil. "
+            "Kein complete, done, update, add, list oder decompose.")
+        function["parameters"] = {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["detail", "submit_result"]},
+                "task_id": {"type": "integer", "enum": sorted({own, target})},
+                "result": {"type": "string", "description":
+                           "Nur submit_result: strukturiertes Urteil nach dem nativen Reviewvertrag."},
+            },
+            "required": ["action", "task_id"],
+            "additionalProperties": False,
+            "anyOf": [
+                {"properties": {"action": {"enum": ["detail"]}},
+                 "not": {"required": ["result"]}},
+                {"properties": {"action": {"enum": ["submit_result"]},
+                                "task_id": {"enum": [own]}},
+                 "required": ["result"]},
+            ],
+        }
+    return tools
+
+
 def _tool_policy_denial(reason: str, text: str) -> ToolErrorText:
     """Return an explicit finite policy denial; never infer from text."""
     return ToolErrorText(text, code="tool_policy_denied", reason=reason)
@@ -1346,8 +1523,16 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
               require_task_binding: bool = False, agent_operations=None,
               allowed_tools=None) -> str:
     allowed_tools = _review_tool_grants(worker_task_binding, allowed_tools)
+
+    def capability_denial(code, text):
+        # PB-1: the bound run remembers it, so it cannot file a "Rest:" task for it.
+        record = getattr(worker_task_binding, "record_capability_denial", None)
+        if callable(record):
+            record(code)
+        return _tool_policy_denial(code, text)
+
     if allowed_tools is not None and name not in allowed_tools:
-        return _tool_policy_denial("tool_not_authorized", "BLOCKIERT: Werkzeug ist für diesen Agenten nicht freigegeben.")
+        return capability_denial("tool_not_authorized", "BLOCKIERT: Werkzeug ist für diesen Agenten nicht freigegeben.")
     if require_task_binding and worker_task_binding is None:
         return ToolErrorText("Taskbindung fehlt; Werkzeug nicht ausgeführt.", code="task_binding_required")
     if worker_task_binding is not None:
@@ -1360,9 +1545,9 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             try:
                 worker_write_guard.require_write_grant(name, allowed_tools)
             except worker_write_guard.WorkerWriteGuardError as exc:
-                return _tool_policy_denial("write_grant_denied", "BLOCKIERT: Schreibfreigabe ist für diesen Worker nicht vorhanden.")
+                return capability_denial("write_grant_denied", "BLOCKIERT: Schreibfreigabe ist für diesen Worker nicht vorhanden.")
         if name not in {tool["function"]["name"] for tool in tools_for_mode(mode, bound_worker=True)}:
-            return _tool_policy_denial("mode_not_authorized", "BLOCKIERT: Werkzeug ist in diesem Worker-Modus nicht verfügbar.")
+            return capability_denial("mode_not_authorized", "BLOCKIERT: Werkzeug ist in diesem Worker-Modus nicht verfügbar.")
         # Shared by the chat loop and the managed CLI bridge. Preserve proof
         # before dispatch, including reads and uncertain tool outcomes.
         mark_dispatch = getattr(worker_task_binding, "mark_tool_dispatch", None)
@@ -1390,7 +1575,51 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             grants = {tool["function"]["name"] for tool in tools_for_mode(mode, bound_worker=worker_task_binding is not None)}
             if allowed_tools is not None:
                 grants &= set(allowed_tools)
-            return json.dumps(agent_operations(args, mode=mode, allowed_tools=grants), ensure_ascii=False)
+            _AGENT_PERM_MSGS = frozenset({
+                "Agentenverwaltung ist in diesem Modus nicht verfügbar",
+                "Neue Agenten erhalten höchstens die Werkzeugrechte ihres Erstellers",
+                "Bestehende Steckplätze werden ausdrücklich im Editor aktualisiert",
+                "Steckplatz darf den Erstellermodus nicht erweitern",
+                "Blueprint überschreitet die Werkzeugrechte seines Erstellers",
+                "Agenten starten ausschließlich verfügbare lokale Worker",
+                "Worker-Modus überschreitet die Rechte des Erstellers",
+                "Worker-Werkzeugrechte sind nicht als Teilmenge bestätigt",
+                "Lokaler Provider-Endpunkt ist nicht bestätigt",
+                "Worker ist bereits aktiv oder ungeprüft",
+            })
+            _AGENT_VALUE_MSGS = frozenset({
+                "Agentenwerkzeug erwartet ein Objekt",
+                "Unbekannte Katalogargumente",
+                "Blueprint erforderlich",
+                "Agenten legen eigene neue Blueprints an",
+                "Blueprint benötigt gültige Werkzeugrechte",
+                "Blueprint- und Konfigurationsversion erforderlich",
+                "Gültige Blueprint-ID erforderlich",
+                "Steckplatz und aktuelle Konfigurationsversion erforderlich",
+                "Gültige Steckplatz-ID erforderlich",
+                "Unbekannte Agentenaktion",
+            })
+            _AGENT_CONFLICT_MSGS = {
+                "configuration_version_conflict": "Konfigurationsversion ist veraltet; bitte agent_manage(action='list') neu abrufen.",
+                "blueprint_version_conflict": "Blueprint-Version ist veraltet; bitte neu laden.",
+                "Agentenverwaltung benötigt den kanonischen Lead-Controller": "Agentenverwaltung benötigt den kanonischen Lead-Controller.",
+            }
+            try:
+                return json.dumps(agent_operations(args, mode=mode, allowed_tools=grants), ensure_ascii=False)
+            except PermissionError as exc:
+                msg = str(exc) if str(exc) in _AGENT_PERM_MSGS else "Agentenaktion ist für diesen Steckplatz oder Modus nicht freigegeben."
+                return _tool_policy_denial("tool_not_authorized", f"BLOCKIERT: {msg}")
+            except ValueError as exc:
+                msg = str(exc) if str(exc) in _AGENT_VALUE_MSGS else "Ungültige Parameter für agent_manage."
+                return _tool_policy_denial("invalid_arguments", f"BLOCKIERT: {msg}")
+            except KeyError:
+                return _tool_policy_denial("resource_not_found", "BLOCKIERT: Blueprint oder Steckplatz wurde nicht gefunden.")
+            except RuntimeError as exc:
+                if str(exc) in _AGENT_CONFLICT_MSGS:
+                    return _tool_policy_denial("state_conflict", f"BLOCKIERT: {_AGENT_CONFLICT_MSGS[str(exc)]}")
+                if str(exc) == "Kanonische TaskDB fehlt":
+                    return _tool_policy_denial("provider_unavailable", "BLOCKIERT: Kanonische Task-Datenbank ist nicht verfügbar.")
+                return _tool_effect_unconfirmed()
 
         if name == "skill_create":
             if not isinstance(args, dict) or set(args) != {"name", "content", "source_version"}:
@@ -1404,7 +1633,10 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                 try:
                     read_guard, scope = _authorize_task_reader(worker_task_binding, args.get("path") or ".")
                 except Exception:  # noqa: BLE001 - Leseberechtigung bei jeder Unsicherheit sperren.
-                    return _tool_policy_denial("task_read_scope_denied", "BLOCKIERT: Task-Lesebereich nicht bestätigt.")
+                    return _tool_policy_denial(
+                        "task_read_scope_denied",
+                        "BLOCKIERT: Task-Lesebereich nicht bestätigt. Nutze relative Pfade im gebundenen Task-Arbeitsbaum (z. B. '.' oder 'system/...').",
+                    )
                 if scope.requested_is_file:
                     return _tool_policy_denial("directory_expected", "BLOCKIERT: Ein Verzeichnis ist erforderlich.")
                 children = {}
@@ -1435,6 +1667,12 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                 return _tool_policy_denial("secret_path_denied", "BLOCKIERT: Secrets-Verzeichnis darf nicht aufgelistet werden.")
             try:
                 entries = sorted(resolved.iterdir(), key=lambda e: e.name)
+            except FileNotFoundError:
+                return _tool_policy_denial("resource_not_found", "Verzeichnis wurde nicht gefunden.")
+            except NotADirectoryError:
+                return _tool_policy_denial("directory_expected", "BLOCKIERT: Ein Verzeichnis ist erforderlich.")
+            except PermissionError:
+                return _tool_policy_denial("path_not_authorized", "BLOCKIERT: Keine Leseberechtigung für dieses Verzeichnis.")
             except OSError:
                 return _tool_effect_unconfirmed()
             details = args.get("details")
@@ -1480,7 +1718,10 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                 try:
                     read_guard, scope = _authorize_task_reader(worker_task_binding, p)
                 except Exception:  # noqa: BLE001 - Leseberechtigung bei jeder Unsicherheit sperren.
-                    return _tool_policy_denial("task_read_scope_denied", "BLOCKIERT: Task-Lesebereich nicht bestätigt.")
+                    return _tool_policy_denial(
+                        "task_read_scope_denied",
+                        "BLOCKIERT: Task-Lesebereich nicht bestätigt. Nutze relative Pfade im gebundenen Task-Arbeitsbaum (z. B. '.' oder 'system/...').",
+                    )
                 if not scope.requested_is_file:
                     return _tool_policy_denial("task_read_scope_denied", "BLOCKIERT: Im Task-Lesebereich muss eine freigegebene Datei angegeben werden.")
                 resolved = scope.requested
@@ -1593,7 +1834,10 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                 try:
                     task_guard, task_scope = _authorize_task_reader(worker_task_binding, p)
                 except Exception:  # noqa: BLE001 - unklarer Task-Lesebereich bleibt gesperrt.
-                    return _tool_policy_denial("task_read_scope_denied", "BLOCKIERT: Task-Lesebereich nicht bestätigt.")
+                    return _tool_policy_denial(
+                        "task_read_scope_denied",
+                        "BLOCKIERT: Task-Lesebereich nicht bestätigt. Nutze relative Pfade im gebundenen Task-Arbeitsbaum (z. B. '.' oder 'system/...').",
+                    )
                 resolved = task_scope.requested
             else:
                 resolved = _resolve(p)
@@ -1619,11 +1863,13 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                     resolved.glob("*") if resolved.is_dir() else [resolved]
                 )
             hits = []
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + SEARCH_TIMEOUT
             bytes_read = 0
+            truncated = False
             for n, f in enumerate(files):
                 if time.monotonic() >= deadline:
-                    return _tool_effect_unconfirmed()
+                    truncated = True
+                    break
                 if n >= 5000:
                     break
                 fr = f if task_scope is not None else _resolve(f)
@@ -1649,25 +1895,40 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                         while line := fh.readline(65536):
                             i += 1
                             bytes_read += len(line.encode("utf-8"))
+                            if bytes_read > SEARCH_MAX_BYTES:
+                                truncated = True
+                                break
                             remaining = deadline - time.monotonic()
-                            if bytes_read > 8_388_608 or remaining <= 0:
-                                return _tool_effect_unconfirmed()
+                            if remaining <= 0:
+                                truncated = True
+                                break
                             if rx.search(line, timeout=min(.05, remaining), concurrent=True):
                                 hits.append(f"{f}:{i}:{line.rstrip()}")
                                 if len(hits) >= 200:
                                     break
+                        if truncated:
+                            break
                 except TimeoutError:
-                    return _tool_effect_unconfirmed()
+                    if task_scope is not None:
+                        return _tool_effect_unconfirmed()
+                    continue
                 except OSError:
                     continue
-            return ("\n".join(hits) or "(keine Treffer)")[:4000]
+            result = "\n".join(hits) or "(keine Treffer)"
+            if truncated:
+                result += (
+                    f"\n… Teilabbruch nach {SEARCH_TIMEOUT}s bzw. "
+                    f"{SEARCH_MAX_BYTES} Bytes – bisherige Treffer sind gültig."
+                )
+            return result[:4000]
 
         if name == "system_status":
+            sysctl_bin = "/usr/sbin/sysctl" if Path("/usr/sbin/sysctl").is_file() else "sysctl"
             values = [
                 run_shell("uptime"),
                 run_shell("df -h / | tail -1"),
                 run_shell("memory_pressure | head -3"),
-                run_shell("sysctl -n machdep.cpu.brand_string"),
+                run_shell(f"{sysctl_bin} -n machdep.cpu.brand_string"),
             ]
             failure = next((value for value in values if isinstance(value, ToolErrorText)), None)
             if failure is not None:
@@ -1682,20 +1943,18 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             if act == "running":
                 return run_shell("ollama ps")
             if act == "show":
-                # "model" kommt aus einem LLM-Tool-Argument, nicht aus einer
-                # festen Vorlage - deshalb NICHT run_shell() (shell=True):
-                # argv-Liste + shell=False, das Argument wird nie von einer
-                # Shell interpretiert (kein shlex.quote()-Escaping noetig
-                # oder moeglich Windows-Umgehung, siehe Befund D).
-                m = args.get("model", default_model)
-                return run_argv(["ollama", "show", m])
+                return _run_ollama_show(args.get("model", default_model))
             return _tool_policy_denial("unsupported_action", "BLOCKIERT: Ollama-Aktion ist nicht verfügbar.")
 
         if name == "bach_command":
             if worker_task_binding is not None and args.get("handler") == "task":
                 try:
                     return worker_task_binding.execute_task_command(args.get("operation", ""), args.get("args", []))
-                except ValueError:
+                except LeaseSelfCheckRequiredError:
+                    return ToolErrorText(LeaseSelfCheckRequiredError.user_message, code="invalid_task_result")
+                except ValueError as exc:
+                    if str(exc).startswith("--complete="):
+                        return ToolErrorText(f"BLOCKIERT: {exc}", code="invalid_task_arguments")
                     return _tool_policy_denial("worker_context_denied", "BLOCKIERT: Taskbefehl für gebundene Task nicht freigegeben.")
                 except Exception:
                     return _tool_effect_unconfirmed()
@@ -1759,12 +2018,19 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             if is_blocked(cmd):
                 return _tool_policy_denial("command_not_authorized", "BLOCKIERT: Befehl ist aus Sicherheitsgründen gesperrt.")
             if worker_task_binding is not None:
-                from hub._services.chat.worker_write_guard import run_bound_check, WorkerCheckPolicyRejected
+                from hub._services.chat.worker_write_guard import (
+                    run_bound_check, WorkerCheckPolicyRejected, WorkerWriteGuardError,
+                )
                 try:
                     result = run_bound_check(worker_task_binding, cmd, args.get("cwd"), t, return_result=True)
                     return _bound_check_text(result, t)
                 except WorkerCheckPolicyRejected as exc:
                     return _tool_policy_denial(exc.policy_reason, str(exc))
+                except WorkerWriteGuardError as e:
+                    # run_bound_check ist fail-closed: jede Exception entsteht VOR
+                    # sandbox.run_isolated(...) — der Prozess wurde nie gestartet.
+                    # Also keine unbekannte Wirkung, sondern eine saubere Ablehnung.
+                    return _tool_policy_denial("bound_check_denied", f"BLOCKIERT: {e}")
                 except Exception as e:
                     return _tool_effect_unconfirmed()
             from hub.worker_git import is_live_path_blocked
@@ -1800,7 +2066,10 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                 private = ({"worker_task_binding": worker_task_binding,
                             "require_task_binding": require_task_binding}
                            if worker_task_binding is not None or require_task_binding else {})
-                res = finish_task(tid, msg, is_wip=is_wip, **private)
+                if is_wip:  # WIP stays local, never pushed (SEC-bach-rescue-tag-2026-11-22)
+                    res = finish_task(tid, f"[WIP] [task {tid}] {msg}", is_wip=True, push=False, **private)
+                else:
+                    res = finish_task(tid, msg, **private)
                 return json.dumps(res, ensure_ascii=False)
             except Exception as e:
                 return _tool_effect_unconfirmed()
@@ -1921,6 +2190,15 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                     if type(complete) is not bool:
                         _log_bound_task_manage_denial("completion_flag", worker_task_binding, args)
                         return ToolErrorText(_COMPLETE_FLAG_HINT, code="invalid_task_arguments")
+                    if complete and getattr(worker_task_binding, "decomposition_receipt", None) is not None:
+                        _log_bound_task_manage_denial("completion_flag", worker_task_binding, args)
+                        return ToolErrorText(
+                            "Zerlegung ist kein Abschluss: Gib für einen zerlegten Eltern-Task complete=false mit dem Teilstand an.",
+                            code="invalid_task_arguments",
+                        )
+                    if complete and _result_explicitly_incomplete(str(args.get("result") or "")):
+                        _log_bound_task_manage_denial("submission_validation", worker_task_binding, args)
+                        return ToolErrorText(_INCOMPLETE_RESULT_HINT, code="invalid_task_result")
                     partial = complete is False
                     if partial and action == "update":
                         # The done alias skipped the public result check above.
@@ -1972,7 +2250,11 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             if require_task_binding:
                 return ToolErrorText("Taskbindung fehlt; Taskoperation nicht ausgeführt.", code="task_binding_required")
             if args.get("action") == "done" and args.get("result") is not None:
-                return _tool_policy_denial("task_binding_required", "Taskergebnis braucht eine gebundene Worker-Task; Abschluss nicht ausgeführt.")
+                return _tool_policy_denial(
+                    "task_binding_required",
+                    "Taskergebnis braucht eine gebundene Worker-Task; Abschluss nicht ausgeführt. "
+                    "Im freien Chat für action='done' den Parameter 'result' weglassen (nur task_id übergeben).",
+                )
             action = args.get("action", "list")
             runtime_db = _current_runtime_db()
             task_audit_fn = _current_apply_task_field_changes()
@@ -1995,6 +2277,23 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                         title = args.get("title", "")
                         if not isinstance(title, str) or not title.strip():
                             return _tool_policy_denial("invalid_arguments", "Kein Titel angegeben")
+                        bind_repository = args.get("bind_repository", True)
+                        if type(bind_repository) is not bool:
+                            return ToolErrorText("bind_repository muss ein boolescher Wert sein.", code="invalid_task_arguments")
+                        raw_repo = args.get("repository")
+                        explicit_repo = None
+                        if raw_repo is not None:
+                            if type(raw_repo) is not str:
+                                return ToolErrorText("repository muss eine kanonische Repository-ID sein.", code="invalid_task_arguments")
+                            if raw_repo.strip():
+                                from hub._services.chat.worker_repo_registry import (
+                                    RepositoryBindingError,
+                                    validate_creatable_repository,
+                                )
+                                try:
+                                    explicit_repo = validate_creatable_repository(raw_repo.strip())
+                                except RepositoryBindingError as exc:
+                                    return ToolErrorText(str(exc), code="invalid_task_arguments")
                         prio = args.get("priority", "P3")
                         assignee = args.get("assigned_to") or "bach"
                         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -2014,9 +2313,28 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                             values["result_max_chars"] = args["result_max_chars"]
                         cur = conn.execute("INSERT INTO tasks (" + ", ".join(values) + ") VALUES ("
                             + ", ".join("?" for _ in values) + ")", list(values.values()))
+                        task_id = cur.lastrowid
+                        db_file = next(
+                            (row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main"),
+                            None,
+                        )
                         conn.commit()
+                        conn.close()
+                        binding_note = ""
+                        if bind_repository:
+                            from hub._services.chat.worker_repo_registry import try_auto_enroll_created_task
+                            binding = try_auto_enroll_created_task(
+                                task_id,
+                                db_path=db_file,
+                                repository=explicit_repo,
+                                operator="operator:bach-chat-tool",
+                            )
+                            if binding.get("state") in {"enrolled", "already_bound"}:
+                                binding_note = f" [Repo: {binding['repository']}]"
+                            elif binding.get("state") == "unavailable":
+                                binding_note = f" [Repo-Bindung ausstehend: {binding.get('reason_code')}]"
                         zusatz = f" [{args['category']}]" if args.get("category") else ""
-                        return f"Task #{cur.lastrowid} erstellt: {title} ({prio}){zusatz}"
+                        return f"Task #{task_id} erstellt: {title} ({prio}){zusatz}{binding_note}"
 
                     if action == "done":
                         tid = args.get("task_id")
@@ -2077,6 +2395,21 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                         for fld in ("title", "description", "category", "priority", "status", "depends_on", "assigned_to"):
                             if fld in args and args[fld] is not None:
                                 updates[fld] = args[fld]
+                        if "append_description" in args and args["append_description"] is not None:
+                            append_text = args["append_description"]
+                            if not isinstance(append_text, str) or not append_text.strip():
+                                return _tool_policy_denial("invalid_arguments", "BLOCKIERT: append_description benötigt einen nicht leeren Text.")
+                            base_desc = str(updates.get("description") if "description" in updates else (existing["description"] or "")).rstrip()
+                            updates["description"] = f"{base_desc}\n\n{append_text.strip()}" if base_desc else append_text.strip()
+                        if (
+                            "assigned_slot" in args
+                            and isinstance(args["assigned_slot"], str)
+                            and args["assigned_slot"].strip() in {"buddha_chat", "buddha_connector", "buddha_talk"}
+                        ):
+                                return _tool_policy_denial(
+                                    "invalid_arguments",
+                                    "BLOCKIERT: Interface-Steckplätze (z. B. buddha_chat) sind keine Hintergrund-Worker und können nicht als assigned_slot zugewiesen werden.",
+                                )
                         if "result_max_chars" in args:
                             from hub._services.task_result_service import validate_submission
                             try:
@@ -2374,10 +2707,16 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             target = args.get("target", "")
             prompt = args.get("prompt", "")
             context = args.get("context", "")
-            if target not in ("claude", "codex"):
+            model = args.get("model", "")
+            if target not in ("claude", "codex", "agy"):
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Delegationsziel ist ungültig.")
             if not prompt:
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Delegationsanfrage fehlt.")
+            if model is not None and model != "":
+                if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}", model):
+                    return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Ungültiger Modellname für Delegation.")
+            else:
+                model = ""
             depth = int(os.environ.get("BACH_DELEGATION_DEPTH", "0"))
             if depth >= 2:
                 return _tool_policy_denial("state_conflict", "BLOCKIERT: Maximale Delegationstiefe erreicht.")
@@ -2394,10 +2733,12 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                     if kf.exists():
                         api_key = kf.read_text(encoding="utf-8").strip()
                 if api_key:
-                    return _delegate_claude_api(full_prompt, api_key)
-                cmd = ["claude", "-p", full_prompt]
+                    return _delegate_claude_api(full_prompt, api_key, model=model) if model else _delegate_claude_api(full_prompt, api_key)
+                cmd = ["claude"] + (["--model", model] if model else []) + ["-p", full_prompt]
+            elif target == "agy":
+                cmd = ["agy"] + ([f"--model={model}"] if model else []) + ["--print", full_prompt]
             else:
-                cmd = ["codex", "exec", full_prompt]
+                cmd = ["codex", "exec"] + (["-m", model] if model else []) + [full_prompt]
             try:
                 r = subprocess.run(
                     cmd, capture_output=True, text=True,
@@ -2784,6 +3125,7 @@ class BachToolProvider:
                 return []
         m = self._mode(mode)
         tools = tools_for_mode(m, bound_worker=self._worker_task_binding is not None)
+        tools = _review_task_tools(tools, self._worker_task_binding)
         if self._allowed_tools is None:
             return tools
         filtered = [tool for tool in tools if tool["function"]["name"] in self._allowed_tools]

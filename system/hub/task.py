@@ -79,6 +79,8 @@ def _valid_result_service_id(service_id):
     )
 
 
+from hub._services.ocean_stack_bridge import deprecated_legacy_bach
+@deprecated_legacy_bach("ellmos-core")
 class TaskHandler(BaseHandler):
     """Handler fuer Task-Verwaltung"""
     
@@ -103,6 +105,7 @@ class TaskHandler(BaseHandler):
             "block": t("task_block_desc", default="Task(s) blockieren (Multi-ID)"),
             "unblock": t("task_unblock_desc", default="Task(s) entblocken (Multi-ID)"),
             "reopen": t("task_reopen_desc", default="Task(s) wieder oeffnen (Multi-ID)"),
+            "archive": "Task(s) archivieren (Multi-ID, --reason TEXT)",
             "show": t("task_show_desc", default="Task-Details anzeigen"),
             "delete": t("task_delete_desc", default="Task(s) loeschen (Multi-ID)"),
             "purge-cancelled": "Abgebrochene Worker-Mülltasks löschen und echte Alt-Tasks archivieren (oder --all für Komplettlöschung)",
@@ -242,6 +245,10 @@ class TaskHandler(BaseHandler):
             if dry_run:
                 return True, "[DRY-RUN] Keine Task-Änderung"
             return self._reopen(args)
+        elif operation == "archive":
+            if dry_run:
+                return True, "[DRY-RUN] Keine Task-Änderung"
+            return self._archive(args)
         elif operation == "show":
             return self._show(args)
         elif operation == "delete":
@@ -343,8 +350,11 @@ class TaskHandler(BaseHandler):
         
         return title.strip()
     
-    def _add(self, args: List[str], dry_run: bool = False) -> Tuple[bool, str]:
-        """Task hinzufuegen"""
+    def _add(self, args: List[str], dry_run: bool = False, *, _maintenance_request=None) -> Tuple[bool, str]:
+        """Task hinzufuegen; private maintenance receipts share the local INSERT."""
+        if _maintenance_request is not None:
+            from ._services.docs import maintenance_task_provenance as producer
+            producer.check_create_request(_maintenance_request, args)
         clean_args = [a for a in args if a not in ("--local", "--offline", "--remote")]
         force_remote = "--remote" in args
         force_local = "--local" in args or "--offline" in args
@@ -354,7 +364,7 @@ class TaskHandler(BaseHandler):
                 "Usage: bach task add <titel> [--priority P1-P4] "
                 "[--description TEXT] [--due YYYY-MM-DD] "
                 "[--assigned NAME] [--required-model MODEL] [--assigned-slot SLOT] "
-                "[--result-max-chars 1-3000] [--local|--remote]"
+                "[--result-max-chars 1-3000] [--repository OWNER/REPO] [--no-repo-bind] [--local|--remote]"
             )
         
         title = self._sanitize_title(clean_args[0])
@@ -367,6 +377,8 @@ class TaskHandler(BaseHandler):
         result_max_chars = None
         assigned_to = None
         creation_origin = None
+        repository = None
+        bind_repository = True
         
         # Optionen parsen
         i = 1
@@ -444,8 +456,31 @@ class TaskHandler(BaseHandler):
                 if not assigned_slot:
                     return False, "Fehler: --assigned-slot erwartet einen Wert"
                 i += 1
+            elif clean_args[i] == "--repository":
+                if i + 1 >= len(clean_args) or not clean_args[i + 1].strip():
+                    return False, "Fehler: --repository erwartet eine kanonische Repository-ID (z.B. ellmos-ai/bach)"
+                repository = clean_args[i + 1].strip()
+                i += 2
+            elif clean_args[i].startswith("--repository="):
+                repository = clean_args[i].split("=", 1)[1].strip()
+                if not repository:
+                    return False, "Fehler: --repository erwartet eine kanonische Repository-ID (z.B. ellmos-ai/bach)"
+                i += 1
+            elif clean_args[i] == "--no-repo-bind":
+                bind_repository = False
+                i += 1
             else:
                 i += 1
+
+        if repository is not None:
+            from ._services.chat.worker_repo_registry import (
+                RepositoryBindingError,
+                validate_creatable_repository,
+            )
+            try:
+                repository = validate_creatable_repository(repository)
+            except RepositoryBindingError as exc:
+                return False, f"Fehler: {exc}"
 
         is_isolated_test = (self.db_path != self._canonical_db) or (os.environ.get("BACH_RHEINGOLD_DISABLED") == "1")
         lead_cfg = get_lead_config()
@@ -455,7 +490,8 @@ class TaskHandler(BaseHandler):
         assignment_params = (assigned_to,) if assigned_to is not None else ()
 
         # Multi-Host Federation aktiv nur wenn als Worker mit festgelegtem Lead konfiguriert (oder --remote)
-        if not is_isolated_test and not force_local and (lead_cfg["mode"] == "worker" or force_remote):
+        if (_maintenance_request is None and not is_isolated_test and not force_local
+                and (lead_cfg["mode"] == "worker" or force_remote)):
             try:
                 if not force_local:
                     rheingold_url = get_rheingold_url(timeout=1.2)
@@ -471,7 +507,10 @@ class TaskHandler(BaseHandler):
                             "result_max_chars": result_max_chars,
                             "creation_origin": creation_origin,
                             "created_by": socket.gethostname().split(".")[0].lower(),
+                            "bind_repository": bind_repository,
                         }
+                        if repository is not None:
+                            payload["repository"] = repository
                         if assigned_to is not None:
                             payload["assigned_to"] = assigned_to
                         ok, res = post_task_to_rheingold(rheingold_url, payload)
@@ -540,7 +579,7 @@ class TaskHandler(BaseHandler):
             except Exception as e:
                 if force_remote:
                     return False, f"Rheingold-Fehler: {e}"
-        elif "--offline" in args:
+        elif _maintenance_request is None and "--offline" in args:
             # Expliziter Offline-Entwurf auch im isolierten Modus
             draft_hash = generate_draft_hash(title, category)
             with self._get_db() as conn:
@@ -564,18 +603,47 @@ class TaskHandler(BaseHandler):
                 f"  (Wird bei erreichbarem Rheingold-Server automatisch synchronisiert via 'bach task sync')"
             )
 
-        with self._get_db() as conn:
+        local_connection = self._get_db() if _maintenance_request is None else producer.create_connection(
+            _maintenance_request, self, {
+                "title": title, "priority": priority, "category": category, "description": description,
+                "due_date": due_date, "required_model": required_model, "assigned_slot": assigned_slot,
+                "result_max_chars": result_max_chars, "assigned_to": assigned_to,
+                "creation_origin": creation_origin,
+            })
+        with local_connection as conn:
             ensure_task_due_date(conn)
             ensure_task_slot_columns(conn)
             ensure_task_creation_origin(conn)
             ensure_task_result_contract_columns(conn)
+            if _maintenance_request is not None:
+                existing_id = producer.existing_creation(conn, _maintenance_request)
+                if existing_id is not None:
+                    return True, f"[OK] Task {existing_id} bereits nativ angelegt: {title}"
             cursor = conn.execute(f"""
                 INSERT INTO tasks
                     (title, priority, category, description, status, due_date, required_model, assigned_slot, result_max_chars, created_at, creation_origin{assignment_column})
                 VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, datetime('now'), ?{assignment_value})
             """, (title, priority, category, description, due_date, required_model, assigned_slot, result_max_chars, creation_origin, *assignment_params))
             task_id = cursor.lastrowid
+            db_file = next(
+                (row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main"),
+                None,
+            )
+            if _maintenance_request is not None:
+                producer._record_intent(conn, _maintenance_request, task_id)
             conn.commit()
+
+        binding_text = ""
+        if _maintenance_request is None and bind_repository:
+            from ._services.chat.worker_repo_registry import try_auto_enroll_created_task
+            binding = try_auto_enroll_created_task(
+                task_id,
+                db_path=db_file,
+                repository=repository,
+                operator="operator:bach-task-cli",
+            )
+            if binding.get("state") in {"enrolled", "already_bound"}:
+                binding_text = f" (Repo: {binding['repository']})"
 
         # Hook: after_task_create
         try:
@@ -592,7 +660,7 @@ class TaskHandler(BaseHandler):
             pass
 
         due_text = f" (fällig: {due_date})" if due_date else ""
-        return True, f"[OK] Task {task_id} erstellt: {title}{due_text}"
+        return True, f"[OK] Task {task_id} erstellt: {title}{due_text}{binding_text}"
 
     def _review_backfill(self, args: List[str]) -> Tuple[bool, str]:
         """Local controller backfill: at most --limit new review tasks per run."""
@@ -1205,7 +1273,10 @@ class TaskHandler(BaseHandler):
             "in-progress": "in_progress",
             "completed": "completed",
             "cancelled": "cancelled",
+            "review": "review",
+            "archived": "archived",
         }
+        limit = None  # None = alles; mit --limit wird die Kappung sichtbar gemeldet
         
         i = 0
         while i < len(args):
@@ -1213,6 +1284,20 @@ class TaskHandler(BaseHandler):
             normalized_arg = arg.lower()
             if normalized_arg in status_aliases:
                 status_filter = status_aliases[normalized_arg]
+            elif arg == "--limit" or arg.startswith("--limit="):
+                if "=" in arg:
+                    raw = arg.split("=", 1)[1]
+                else:
+                    raw = args[i + 1] if i + 1 < len(args) else ""
+                    i += 1
+                if not raw.isdigit() or int(raw) < 1:
+                    return False, "--limit muss eine positive Zahl sein"
+                limit = int(raw)
+            elif not arg.startswith("-"):
+                return False, (
+                    f"Unbekannter Status-Filter '{arg}'. Erlaubt: "
+                    + ", ".join(sorted(status_aliases))
+                )
             elif arg.startswith("--filter="):
                 filter_text = arg[9:]
             elif arg == "--filter" and i + 1 < len(args):
@@ -1291,6 +1376,9 @@ class TaskHandler(BaseHandler):
             header_parts.append("unassigned")
         
         lines = [f"\n[TASKS] Tasks ({', '.join(header_parts)}):\n"]
+        total = len(task_list)
+        if limit is not None:
+            task_list = task_list[:limit]
         for t in task_list:
             # Partner-Anzeige
             partner = t['assigned_to'] or t['delegated_to'] or ""
@@ -1315,6 +1403,8 @@ class TaskHandler(BaseHandler):
                     f"{partner_suffix}{due_suffix}{blocked_mark}{invalid_mark}"
                 )
         
+        if total > len(task_list):
+            lines.append(f"\n  ... {total - len(task_list)} weitere (gesamt {total}; --limit erhöhen)")
         return True, "\n".join(lines)
 
     def _sync(self, args: List[str]) -> Tuple[bool, str]:
@@ -1564,7 +1654,7 @@ class TaskHandler(BaseHandler):
         task_id = None
         rest = []
         for arg in args:
-            if task_id is None and not arg.startswith("-"):
+            if task_id is None:
                 try:
                     task_id = int(arg)
                     continue
@@ -2032,16 +2122,26 @@ class TaskHandler(BaseHandler):
         generation = row["claim_result_generation"]
         if not generation:
             return False, f"[ERROR] Task {task_id}: keine result_generation im Lease — bitte beim take --result-generation angeben"
+        from hub._services.task_lease import cooldown_scope_for_lease
         from hub._services.task_lease_client import TaskLeaseClient, LeaseError, LeaseDeniedError
+        db = self._get_db()
+        try:
+            # Nach einer 429-Rueckgabe bindet der Server die Abgabe an den Scope der eigenen Lease.
+            scope = cooldown_scope_for_lease(db, task_id, row["claim_id"], fence)
+        finally:
+            db.close()
         try:
             with TaskLeaseClient.for_task_db(self._get_db) as client:
                 client.submit_result(
                     task_id, lease_id=row["claim_id"], fence=fence, task_version=task_version,
-                    generation=generation, result=result_text,
+                    generation=generation, result=result_text, cooldown_scope_id=scope,
                 )
             return True, f"[OK] Task {task_id} Ergebnis zur Abnahme eingereicht (Status review, Fence {fence})"
         except LeaseDeniedError as e:
-            return False, f"[CONFLICT] Task {task_id}: {e.reason}"
+            hint = ""
+            if scope is not None and e.reason == "completion_guard":
+                hint = " (nach einer 429-Rueckgabe muss sich das Ergebnis gegenueber der letzten Abgabe aendern)"
+            return False, f"[CONFLICT] Task {task_id}: {e.reason}{hint}"
         except LeaseError as e:
             return False, f"[ERROR] {e}"
 
@@ -2126,7 +2226,8 @@ class TaskHandler(BaseHandler):
 
                 now = conn.execute("SELECT datetime('now')").fetchone()[0]
                 apply_task_field_changes(conn, task_id, existing_row, {"status": "blocked"},
-                                          changed_by="cli-task", now=now)
+                                          changed_by="cli-task", now=now,
+                                          block_reason=f"bach task block: {reason or 'ohne Grund'}")
 
                 if reason:
                     conn.execute("""
@@ -2187,8 +2288,9 @@ class TaskHandler(BaseHandler):
         ids, rest = self._parse_ids(args)
 
         if not ids:
-            return False, "Usage: bach task reopen <id> [id2 id3...]"
+            return False, "Usage: bach task reopen <id> [id2 id3...] [--note <text>]"
 
+        note = self._get_note(rest) or self._get_reason(rest)
         results = []
 
         with self._get_db() as conn:
@@ -2203,18 +2305,55 @@ class TaskHandler(BaseHandler):
                 # verschwinden -- clear_fields deckt genau das ab (Erweiterung von
                 # apply_task_field_changes fuer diesen Fall).
                 now = conn.execute("SELECT datetime('now')").fetchone()[0]
-                 # T-20260916-1330: _reopen ist wie _unblock die explizite Operator-
-                 # Aktion (auditiert) -> allow_reopen=True, damit der Terminal-Park-
-                 # Guard den bewussten Reopen nicht falsch blockiert.
-                apply_task_field_changes(conn, task_id, existing_row, {"status": "pending"},
+                fields = {"status": "pending"}
+                if note:
+                    old_desc = (existing_row.get("description") or "").strip()
+                    stamp = f"[REOPEN] {note}"
+                    fields["description"] = f"{old_desc}\n\n{stamp}" if old_desc else stamp
+                # T-20260916-1330: _reopen ist wie _unblock die explizite Operator-
+                # Aktion (auditiert) -> allow_reopen=True, damit der Terminal-Park-
+                # Guard den bewussten Reopen nicht falsch blockiert.
+                apply_task_field_changes(conn, task_id, existing_row, fields,
                                           clear_fields=("completed_at",),
                                           changed_by="cli-task", now=now,
                                           allow_reopen=True)
 
-                results.append(f"[OK] Task {task_id} wieder geoeffnet")
+                results.append(f"[OK] Task {task_id} wieder geoeffnet" + (f" ({note})" if note else ""))
 
             conn.commit()
 
+        return True, "\n".join(results)
+
+    def _archive(self, args: List[str]) -> Tuple[bool, str]:
+        """Task(s) kontrolliert archivieren (Multi-ID, Pflicht --reason/--note)."""
+        ids, rest = self._parse_ids(args)
+        reason = self._get_reason(rest) or self._get_note(rest)
+        if not ids or not reason:
+            return False, "Usage: bach task archive <id> [id2 id3...] --reason <grund>"
+
+        results = []
+        with self._get_db() as conn:
+            for task_id in ids:
+                existing = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                if not existing:
+                    results.append(f"[WARN] Task {task_id} {t('nicht_gefunden', default='nicht gefunden')}")
+                    continue
+                existing_row = dict(existing)
+                now = conn.execute("SELECT datetime('now')").fetchone()[0]
+                old_desc = (existing_row.get("description") or "").strip()
+                stamp = f"[ARCHIVED] {reason}"
+                new_desc = f"{old_desc}\n\n{stamp}" if old_desc else stamp
+                apply_task_field_changes(
+                    conn,
+                    task_id,
+                    existing_row,
+                    {"status": "archived", "description": new_desc},
+                    clear_fields=("claimed_by", "claimed_at"),
+                    changed_by="cli-task",
+                    now=now,
+                )
+                results.append(f"[OK] Task {task_id} archiviert ({reason})")
+            conn.commit()
         return True, "\n".join(results)
     
     def _delete(self, args: List[str]) -> Tuple[bool, str]:

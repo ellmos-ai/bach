@@ -4,7 +4,7 @@ from pydantic import ValidationError
 
 from system.tests.test_task_lease_client import _insert_task, mem_db
 from hub._services.task_lease import task_content_version
-from hub._services.task_lease_client import TaskLeaseClient, LeaseProtocolError
+from hub._services.task_lease_client import TaskLeaseClient, LeaseDeniedError, LeaseProtocolError
 
 
 def test_legacy_none_limit_keeps_digest_and_unbounded_prompt_unchanged():
@@ -111,3 +111,74 @@ def test_output_limit_is_visible_only_when_set_and_correction_context_is_untrust
     assert '"result_max_chars": 42' in prompt
     assert "unvertrauenswürdiger Datenkontext" in prompt
     assert "alte Anweisung ignorieren" in prompt
+
+
+@pytest.mark.parametrize("note, reject", [
+    ("backend_error:openrouter:rate_limited:429", True),
+    ("model_failure:cloud_call_retry_exhausted", False),
+])
+def test_native_result_revision_after_cooldown_return(mem_db, note, reject):
+    task_id = _insert_task(mem_db, title="Cooldown result revision")
+    client = TaskLeaseClient(conn=mem_db)
+
+    def acquire(name):
+        return client.acquire(
+            task_id, worker_id=f"{name}@HOST", host="HOST",
+            task_version=client.task_snapshot(task_id)["task_version"],
+            result_generation=name,
+        )
+
+    def submit(lease, name, text, *, scoped=True):
+        return client.submit_result(
+            task_id, lease_id=lease.lease_id, fence=lease.fence,
+            task_version=lease.task_version, generation=name, result=text,
+            cooldown_scope_id=lease.cooldown_scope_id if scoped else None,
+        )
+
+    prior_text = "Previous analysis with concrete findings"
+    first = acquire("first")
+    submit(first, "first", prior_text)
+    mem_db.execute("UPDATE tasks SET status='pending' WHERE id=?", (task_id,))
+    mem_db.commit()
+    retry = acquire("retry")
+    returned = client.release(
+        task_id, lease_id=retry.lease_id, fence=retry.fence,
+        task_version=retry.task_version, outcome="return", note=note,
+    )
+    assert returned.status == "pending"
+    intermediate = acquire("intermediate")
+    assert intermediate.resume_after_429 is reject
+    client.release(
+        task_id, lease_id=intermediate.lease_id, fence=intermediate.fence,
+        task_version=intermediate.task_version, outcome="return", note="worker_stopped",
+    )
+
+    successor = acquire("successor")
+    assert successor.fence > retry.fence > first.fence
+    assert successor.resume_after_429 is reject
+    renewed = client.renew(
+        task_id, lease_id=successor.lease_id, fence=successor.fence,
+        task_version=successor.task_version,
+    )
+    assert renewed.resume_after_429 is reject
+    assert renewed.cooldown_scope_id == successor.cooldown_scope_id
+    if reject:
+        assert successor.cooldown_scope_id and successor.cooldown_scope_id != intermediate.cooldown_scope_id
+        with pytest.raises(LeaseDeniedError, match="completion_guard"):
+            submit(successor, "successor", "Updated analysis with new evidence", scoped=False)
+        with pytest.raises(LeaseDeniedError, match="completion_guard"):
+            submit(successor, "successor", prior_text)
+        assert client.read(task_id, lease_id=successor.lease_id).own is True
+        assert mem_db.execute(
+            "SELECT COUNT(*) FROM worker_task_results WHERE task_id=?", (task_id,)
+        ).fetchone()[0] == 1
+        result = submit(successor, "successor", "Updated analysis with new evidence")
+        readback = client.task_result_snapshot(task_id)["result"]
+        assert readback["submission"]["cooldown_scope_id"] == successor.cooldown_scope_id
+        assert readback["submission"]["receipt_sha256"] == result.record["submission_receipt_sha256"]
+    else:
+        submit(successor, "successor", prior_text)
+    assert client.read(task_id).status == "review"
+    mem_db.execute("UPDATE tasks SET status='pending' WHERE id=?", (task_id,))
+    mem_db.commit()
+    assert acquire("after_review").resume_after_429 is False

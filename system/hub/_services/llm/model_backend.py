@@ -14,6 +14,7 @@ Verwendung:
     # result = {'content': '...', 'tool_calls': [...] or None}
 """
 import asyncio
+from contextlib import asynccontextmanager
 import errno
 import json
 import logging
@@ -26,7 +27,6 @@ import sys
 import threading
 import time
 from abc import ABC, abstractmethod
-from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
@@ -36,87 +36,69 @@ from hub._services.model_provenance import reported_model
 
 log = logging.getLogger(__name__)
 
-_OLLAMA_STREAM_CANCELLED = object()
-_OLLAMA_STREAM_TOTAL_TIMEOUT = object()
+
+class _OllamaRequestStopped(Exception):
+    """Only the exact event supplied for this provider request can raise this."""
 
 
-async def _await_ollama_stream_line(iterator, *, cancel_event=None, total_timeout=None):
-    """Wait for one stream line, one exact worker-stop event, or the active total deadline."""
-    if cancel_event is not None:
-        if not isinstance(cancel_event, asyncio.Event):
-            raise TypeError("cancel_event muss ein asyncio.Event sein")
-        if cancel_event.is_set():
-            return _OLLAMA_STREAM_CANCELLED
-    read_task = asyncio.create_task(iterator.__anext__())
-    cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
-    waiters = {read_task}
-    if cancel_task is not None:
-        waiters.add(cancel_task)
+def _observe_ollama_request(observer, phase, **details):
+    if observer is not None:
+        try:
+            observer(phase, **details)
+        except BaseException:
+            # Advisory lifecycle projection must not prevent physical cleanup.
+            pass
+
+
+async def _await_ollama_operation(operation, cancel_event, observer=None):
+    """Interrupt one private transport operation, never a shared runtime/client."""
+    if cancel_event is None:
+        return await operation()
+    if not isinstance(cancel_event, asyncio.Event):
+        raise TypeError("cancel_event muss ein asyncio.Event sein")
+    if cancel_event.is_set():
+        _observe_ollama_request(observer, "request_aborted", reason="worker_stop")
+        raise _OllamaRequestStopped
+    active = asyncio.create_task(operation())
+    stopped = asyncio.create_task(cancel_event.wait())
     try:
-        done, _pending = await asyncio.wait(
-            waiters, timeout=total_timeout, return_when=asyncio.FIRST_COMPLETED,
-        )
-        if cancel_task is not None and cancel_task in done and cancel_event.is_set():
-            read_task.cancel()
-            await asyncio.gather(read_task, return_exceptions=True)
-            return _OLLAMA_STREAM_CANCELLED
-        if read_task in done:
-            return await read_task
-        read_task.cancel()
-        await asyncio.gather(read_task, return_exceptions=True)
-        return _OLLAMA_STREAM_TOTAL_TIMEOUT
-    except BaseException:
-        if not read_task.done():
-            read_task.cancel()
-        await asyncio.gather(read_task, return_exceptions=True)
-        raise
+        done, _ = await asyncio.wait({active, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        # Keep an acquired response/line if both events arrived together; its
+        # caller owns cleanup and checks stop before the next operation.
+        if active in done:
+            return await active
+        active.cancel()
+        await asyncio.gather(active, return_exceptions=True)
+        _observe_ollama_request(observer, "request_aborted", reason="worker_stop")
+        raise _OllamaRequestStopped
     finally:
-        if cancel_task is not None:
-            if not cancel_task.done():
-                cancel_task.cancel()
-            await asyncio.gather(cancel_task, return_exceptions=True)
+        for task in (active, stopped):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(active, stopped, return_exceptions=True)
 
 
-async def _await_ollama_stream_operation(operation, *, cancel_event=None, total_timeout=None):
-    """Bound one exact Ollama transport operation by its worker stop and total deadline."""
-    if cancel_event is not None:
-        if not isinstance(cancel_event, asyncio.Event):
-            raise TypeError("cancel_event muss ein asyncio.Event sein")
-        if cancel_event.is_set():
-            return _OLLAMA_STREAM_CANCELLED
-    if total_timeout is not None and total_timeout <= 0:
-        return _OLLAMA_STREAM_TOTAL_TIMEOUT
-
-    operation_task = asyncio.create_task(operation())
-    cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
-    waiters = {operation_task}
-    if cancel_task is not None:
-        waiters.add(cancel_task)
+@asynccontextmanager
+async def _ollama_client_scope(manager, observer):
+    client = await manager.__aenter__()
+    _observe_ollama_request(observer, "transport_open")
     try:
-        done, _pending = await asyncio.wait(
-            waiters, timeout=total_timeout, return_when=asyncio.FIRST_COMPLETED,
-        )
-        # If headers and Stop arrive together, keep the response so its
-        # AsyncExitStack can close it before the request returns.
-        if operation_task in done:
-            return await operation_task
-        if cancel_task is not None and cancel_task in done and cancel_event.is_set():
-            operation_task.cancel()
-            await asyncio.gather(operation_task, return_exceptions=True)
-            return _OLLAMA_STREAM_CANCELLED
-        operation_task.cancel()
-        await asyncio.gather(operation_task, return_exceptions=True)
-        return _OLLAMA_STREAM_TOTAL_TIMEOUT
-    except BaseException:
-        if not operation_task.done():
-            operation_task.cancel()
-        await asyncio.gather(operation_task, return_exceptions=True)
-        raise
+        yield client
     finally:
-        if cancel_task is not None:
-            if not cancel_task.done():
-                cancel_task.cancel()
-            await asyncio.gather(cancel_task, return_exceptions=True)
+        await manager.__aexit__(*sys.exc_info())
+        _observe_ollama_request(observer, "client_cleanup_complete")
+
+
+@asynccontextmanager
+async def _ollama_response_scope(manager, cancel_event, observer):
+    _observe_ollama_request(observer, "awaiting_response_headers")
+    response = await _await_ollama_operation(manager.__aenter__, cancel_event, observer)
+    _observe_ollama_request(observer, "response_headers_received")
+    try:
+        yield response
+    finally:
+        await manager.__aexit__(*sys.exc_info())
+        _observe_ollama_request(observer, "response_cleanup_complete")
 
 
 def _probe_model_api(
@@ -161,6 +143,26 @@ def _probe_model_api(
     return True, "bereit"
 
 
+def _decode_tool_arguments(raw):
+    """Decode OpenAI-style string arguments, repairing forms that carry no extra information.
+
+    Free OpenRouter models send ``""``/``"null"`` for argument-less calls or JSON
+    encoded twice; those become the object they mean. Truncated JSON, lists and
+    scalars stay as they are, so the runtime still rejects them as ``invalid_tool_call``.
+    """
+    value = raw
+    for _ in range(3):  # wire string, plus one level of double encoding
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return {}
+        if not isinstance(value, str):
+            return value
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return raw
+    return raw
+
+
 class ModelBackend(ABC):
     """Abstrakte Basis für LLM-Backends."""
 
@@ -200,6 +202,14 @@ class ModelBackend(ABC):
         return False, "nicht prüfbar"
 
 
+class _StructuredRequestRejected(RuntimeError):
+    """A bounded, completely consumed direct Ollama 4xx error envelope."""
+
+    def __init__(self, status_code):
+        self.status_code = status_code
+        super().__init__("structured_request_rejected")
+
+
 class OllamaBackend(ModelBackend):
     """Ollama API Backend für lokale Modelle (Qwen, Llama, Mistral, etc.)."""
 
@@ -236,6 +246,45 @@ class OllamaBackend(ModelBackend):
         """Return the same context cap that is sent to Ollama as ``num_ctx``."""
         return self.num_ctx
 
+    def resolve_model_num_ctx(
+        self,
+        model: str | None = None,
+        *,
+        slot_override: dict | None = None,
+        ollama_config_path: Path | None = None,
+        reserve_policy: dict | None = None,
+        host_ram_gib: float | None = None,
+    ) -> dict:
+        """Resolve hardware-/RAM-coupled effective `num_ctx` for a target model."""
+        from hub._services.llm.model_tuning_resolver import resolve_effective_num_ctx
+
+        target = model or self.default_model
+        return resolve_effective_num_ctx(
+            target,
+            slot_override=slot_override,
+            ollama_config_path=ollama_config_path,
+            reserve_policy=reserve_policy,
+            host_ram_gib=host_ram_gib,
+        )
+
+    def unload(self, model: str | None = None, timeout: float = 5.0) -> bool:
+        """Entlädt das Modell sofort (keep_alive 0); der nächste Aufruf lädt es neu."""
+        import httpx
+
+        try:
+            from hub._services.chat.host_inference_gate import HostInferenceGate
+            if HostInferenceGate().status().get("dispatch_pending"):
+                return False
+        except Exception:
+            return False
+        try:
+            with httpx.Client(timeout=timeout, trust_env=False) as client:
+                response = client.post(f"{self.base_url}/api/generate",
+                                       json={"model": model or self.default_model, "keep_alive": 0})
+            return response.is_success
+        except httpx.HTTPError:
+            return False
+
     async def _lebt(self, client, model: str) -> bool:
         """Prüfe billig, ob Ollama und das ausgewählte Modell noch leben."""
         try:
@@ -254,8 +303,102 @@ class OllamaBackend(ModelBackend):
         log.warning("Ollama hält %s statt %s - unser Modell wurde verdrängt", geladen, model)
         return False
 
-    async def chat(self, messages, tools=None, think=True, model=None, *, cancel_event=None,
-                   lifecycle_observer=None):
+    @staticmethod
+    def structured_request(request, *, model, num_ctx):
+        """Closed local Ollama contract; preserve the complete schema/prompt."""
+        import hashlib
+        fields = {"model", "prompt", "stream", "format", "options", "truncate", "shift", "keep_alive"}
+        if (type(request) is not dict or set(request) != fields
+                or request["model"] != model or type(request["prompt"]) is not str
+                or not request["prompt"] or type(request["format"]) is not dict
+                or request["format"].get("type") != "object"
+                or request["stream"] is not False or request["truncate"] is not False
+                or request["shift"] is not False or request["keep_alive"] != "0s"):
+            raise ValueError("invalid_structured_request")
+        options = request["options"]
+        if (type(options) is not dict or set(options) != {"temperature", "num_ctx", "num_predict"}
+                or type(options["temperature"]) is not int or options["temperature"] != 0
+                or type(options["num_ctx"]) is not int or options["num_ctx"] != num_ctx
+                or type(options["num_predict"]) is not int
+                or not 1 <= options["num_predict"] <= min(8192, num_ctx // 2)):
+            raise ValueError("invalid_structured_options")
+        raw = json.dumps(request, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        if len(raw.encode()) > 2_000_000:
+            raise ValueError("structured_request_resource_cap")
+        return json.loads(raw), hashlib.sha256(raw.encode()).hexdigest()
+
+    @staticmethod
+    async def _structured_json(client, method, url, *, payload=None):
+        """Bounded strict JSON, with redirects/proxies disabled by the client."""
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate_structured_response_key")
+                result[key] = value
+            return result
+
+        def nonfinite(_value):
+            raise ValueError("nonfinite_structured_response")
+
+        async with client.stream(method, url, **({"json": payload} if payload is not None else {})) as response:
+            data = bytearray()
+            async for chunk in response.aiter_bytes():
+                data.extend(chunk)
+                if len(data) > 2_000_000:
+                    raise ValueError("structured_response_resource_cap")
+        result = json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=nonfinite)
+        if type(result) is not dict:
+            raise ValueError("invalid_structured_response")
+        # Ollama v0.33.3 GenerateHandler returns a single {"error": string}
+        # object for a terminal non-streaming rejection. Status alone, headers,
+        # malformed JSON or a partially consumed body are no end attestation.
+        if (400 <= response.status_code < 500 and set(result) == {"error"}
+                and type(result["error"]) is str and result["error"].strip()):
+            raise _StructuredRequestRejected(response.status_code)
+        response.raise_for_status()
+        return result
+
+    async def structured_metadata(self, model):
+        import httpx
+        from hub._services.chat.local_resource_reserve import observe_ollama
+        async with httpx.AsyncClient(timeout=2, follow_redirects=False, trust_env=False) as client:
+            version = await self._structured_json(client, "GET", self.base_url + "/api/version")
+        if set(version) != {"version"} or version["version"] != "0.33.3":
+            raise ValueError("structured_server_version_unverified")
+        observed = await observe_ollama(self, model)
+        if observed.get("external") is not False:
+            raise ValueError("structured_local_model_unverified")
+        return {"server_version": version["version"], "digest": observed["digest"]}
+
+    async def generate_structured(self, request, *, target):
+        """Concrete transport under an actual native turn, no callback/grant API."""
+        import httpx
+        from hub._services.chat.host_inference_gate import HostInferenceGate
+        payload, digest = self.structured_request(request, model=target["model"], num_ctx=self.num_ctx)
+        owner = HostInferenceGate.current_owner()
+        async with httpx.AsyncClient(timeout=self.request_timeout, follow_redirects=False, trust_env=False) as client:
+            handle = owner.begin_dispatch(digest, target)
+            # Any timeout, disconnect, cancellation, ambiguous or incomplete
+            # response deliberately leaves the durable intent in owner.json.
+            try:
+                result = await self._structured_json(client, "POST", self.base_url + "/api/generate", payload=payload)
+            except _StructuredRequestRejected:
+                owner.finish_dispatch(handle)
+                raise
+            allowed = {"model", "created_at", "response", "thinking", "done", "done_reason", "context",
+                       "total_duration", "load_duration", "prompt_eval_count", "prompt_eval_duration",
+                       "eval_count", "eval_duration", "logprobs"}
+            if (not set(result) <= allowed or result.get("model") != target["model"]
+                    or result.get("done") is not True or result.get("done_reason") not in {"stop", "length"}
+                    or type(result.get("response")) is not str
+                    or any(type(result.get(key)) is not int or result[key] < 1
+                           for key in ("prompt_eval_count", "eval_count"))):
+                raise ValueError("structured_completion_unconfirmed")
+            owner.finish_dispatch(handle)
+            return result
+
+    async def chat(self, messages, tools=None, think=True, model=None, *, cancel_event=None, lifecycle_observer=None):
         import httpx
 
         try:
@@ -265,19 +408,6 @@ class OllamaBackend(ModelBackend):
             effective_ka = self.keep_alive
 
         selected_model = model or self.default_model
-        if lifecycle_observer is not None and not callable(lifecycle_observer):
-            raise TypeError("lifecycle_observer muss callable sein")
-
-        def notify(phase, reason=None):
-            if lifecycle_observer is None:
-                return
-            try:
-                lifecycle_observer(phase, reason=reason)
-            except BaseException:
-                # Telemetry must never change cancellation, transport cleanup or
-                # the caller's lease/finally behavior.
-                return
-
         # Mac Studio live probe (2026-09-15): GLM 5.3 Cloud puts untagged
         # reasoning in message.content with think=false. Only literal True
         # was verified to separate message.thinking from the answer. Do not
@@ -312,172 +442,61 @@ class OllamaBackend(ModelBackend):
         done_reason = None
         chunk_count = 0
         started = time.time()
-        total_started = time.monotonic()
         last_activity = started
         probes = 0
         completed = False
         reported_models: set[str] = set()
         reported_model_invalid = False
 
-        def aborted(error: str, *, backend_error=None, transient_failure=None,
-                    discard_tool_calls=False, provider_request_aborted=None) -> dict:
-            if provider_request_aborted in {"worker_stop", "total_deadline"}:
-                notify("request_aborted", provider_request_aborted)
-            elif error:
-                safe_reason = (
-                    "httpx_read_timeout" if transient_failure == "httpx_read_timeout"
-                    else "provider_error"
-                )
-                notify("request_failed", safe_reason)
+        def aborted(error: str, *, backend_error=None, transient_failure=None) -> dict:
             content = "".join(content_parts)
             raw_message = dict(last_message or {"role": "assistant"})
             raw_message["content"] = content
             if thinking_parts:
                 raw_message["thinking"] = "".join(thinking_parts)
-            if discard_tool_calls:
-                raw_message.pop("tool_calls", None)
-            elif tool_calls:
+            if tool_calls:
                 raw_message["tool_calls"] = list(tool_calls)
             return {
                 "content": content,
-                "tool_calls": None if discard_tool_calls else (list(tool_calls) or None),
+                "tool_calls": list(tool_calls) or None,
                 "raw_message": raw_message,
                 "prompt_tokens": prompt_tokens,
                 "error": error,
                 "provider_reported_model": None,
-                **({"provider_request_aborted": provider_request_aborted}
-                   if provider_request_aborted in {"worker_stop", "total_deadline"} else {}),
                 **({"backend_error": backend_error} if backend_error else {}),
                 **({"transient_failure": transient_failure}
                    if transient_failure == "httpx_read_timeout" else {}),
             }
 
-        async def probe_liveness(client):
-            remaining_total = None
-            if total_cap > 0:
-                remaining_total = max(
-                    0.0, float(total_cap) - (time.monotonic() - total_started),
-                )
-                if remaining_total <= 0:
-                    return _OLLAMA_STREAM_TOTAL_TIMEOUT
-            return await _await_ollama_stream_operation(
-                lambda: self._lebt(client, selected_model),
-                cancel_event=cancel_event,
-                total_timeout=remaining_total,
-            )
-
-        if cancel_event is not None and not isinstance(cancel_event, asyncio.Event):
-            raise TypeError("cancel_event muss ein asyncio.Event sein")
-        if cancel_event is not None and cancel_event.is_set():
-            return aborted("Worker-Request wurde vor dem Providerstart gestoppt",
-                           discard_tool_calls=True, provider_request_aborted="worker_stop")
-
         read_timeout = min(float(idle), self.request_timeout * (1.5 if think else 1))
         timeouts = httpx.Timeout(connect=30.0, read=read_timeout, write=30.0, pool=30.0)
-        class _ObservedAsyncClient:
-            def __init__(self, client):
-                self._client = client
-
-            async def __aenter__(self):
-                client = await self._client.__aenter__()
-                notify("transport_open")
-                return client
-
-            async def __aexit__(self, *exc):
-                result = await self._client.__aexit__(*exc)
-                notify("client_cleanup_complete")
-                return result
-
-        async with _ObservedAsyncClient(httpx.AsyncClient(timeout=timeouts)) as client:
+        from hub._services.chat.resource_load_transport import staged_chat_transport
+        staged_load = staged_chat_transport()
+        transport_options = ({"trust_env": False, "follow_redirects": False}
+                             if staged_load is not None else {})
+        async with _ollama_client_scope(
+                httpx.AsyncClient(timeout=timeouts, **transport_options), lifecycle_observer) as client:
+            if staged_load is not None:
+                staged_load.begin(self, f"{self.base_url}/api/chat", payload)
             try:
-                stream_manager = client.stream(
+                async with _ollama_response_scope(client.stream(
                     "POST", f"{self.base_url}/api/chat", json=payload
-                )
-                remaining_total = None
-                if total_cap > 0:
-                    remaining_total = max(0.0, float(total_cap) - (time.monotonic() - total_started))
-                    if remaining_total <= 0:
-                        return aborted(f"Gesamtdeckel {total_cap}s erreicht",
-                                       discard_tool_calls=True, provider_request_aborted="total_deadline")
-                notify("awaiting_response_headers")
-                response = await _await_ollama_stream_operation(
-                    stream_manager.__aenter__, cancel_event=cancel_event,
-                    total_timeout=remaining_total,
-                )
-                if response is _OLLAMA_STREAM_CANCELLED:
-                    return aborted("Worker-Request generationsgebunden gestoppt",
-                                   discard_tool_calls=True, provider_request_aborted="worker_stop")
-                if response is _OLLAMA_STREAM_TOTAL_TIMEOUT:
-                    return aborted(f"Gesamtdeckel {total_cap}s erreicht",
-                                   discard_tool_calls=True, provider_request_aborted="total_deadline")
-                notify("response_headers_received")
-                async with AsyncExitStack() as stream_stack:
-                    async def close_response(*exc):
-                        result = await stream_manager.__aexit__(*exc)
-                        notify("response_cleanup_complete")
-                        return result
-
-                    stream_stack.push_async_exit(close_response)
+                ), cancel_event, lifecycle_observer) as response:
                     if response.status_code >= 400:
                         from hub._services.llm.backend_errors import classify_ollama_error, read_error_payload
-                        remaining_total = None
-                        if total_cap > 0:
-                            remaining_total = max(0.0, float(total_cap) - (time.monotonic() - total_started))
-                            if remaining_total <= 0:
-                                return aborted(
-                                    f"Gesamtdeckel {total_cap}s erreicht",
-                                    discard_tool_calls=True,
-                                    provider_request_aborted="total_deadline",
-                                )
-                        error_payload = await _await_ollama_stream_operation(
-                            lambda: read_error_payload(response, timeout_seconds=read_timeout),
-                            cancel_event=cancel_event,
-                            total_timeout=remaining_total,
-                        )
-                        if error_payload is _OLLAMA_STREAM_CANCELLED:
-                            return aborted(
-                                "Worker-Request generationsgebunden gestoppt",
-                                discard_tool_calls=True,
-                                provider_request_aborted="worker_stop",
-                            )
-                        if error_payload is _OLLAMA_STREAM_TOTAL_TIMEOUT:
-                            return aborted(
-                                f"Gesamtdeckel {total_cap}s erreicht",
-                                discard_tool_calls=True,
-                                provider_request_aborted="total_deadline",
-                            )
-                        if (total_cap > 0
-                                and time.monotonic() - total_started >= total_cap):
-                            return aborted(
-                                f"Gesamtdeckel {total_cap}s erreicht",
-                                discard_tool_calls=True,
-                                provider_request_aborted="total_deadline",
-                            )
-                        detail = classify_ollama_error(
-                            error_payload,
+                        error_budget = min(read_timeout, max(0, total_cap - (time.time() - started))) if total_cap > 0 else read_timeout
+                        detail = classify_ollama_error(await _await_ollama_operation(
+                            lambda: read_error_payload(response, timeout_seconds=error_budget),
+                            cancel_event, lifecycle_observer),
                             status_code=response.status_code,
-                            retry_after=response.headers.get("Retry-After"),
-                        )
+                            retry_after=response.headers.get("Retry-After"))
                         return aborted("HTTPStatusError: " + detail["message"], backend_error=detail)
                     response.raise_for_status()
                     lines = response.aiter_lines().__aiter__()
                     while True:
-                        remaining_total = None
-                        if total_cap > 0:
-                            remaining_total = max(0.0, float(total_cap) - (time.monotonic() - total_started))
-                            if remaining_total <= 0:
-                                return aborted(f"Gesamtdeckel {total_cap}s erreicht",
-                                               discard_tool_calls=True, provider_request_aborted="total_deadline")
                         try:
-                            line = await _await_ollama_stream_line(
-                                lines, cancel_event=cancel_event, total_timeout=remaining_total,
-                            )
-                            if line is _OLLAMA_STREAM_CANCELLED:
-                                return aborted("Worker-Request generationsgebunden gestoppt",
-                                               discard_tool_calls=True, provider_request_aborted="worker_stop")
-                            if line is _OLLAMA_STREAM_TOTAL_TIMEOUT:
-                                return aborted(f"Gesamtdeckel {total_cap}s erreicht",
-                                               discard_tool_calls=True, provider_request_aborted="total_deadline")
+                            line = await _await_ollama_operation(
+                                lines.__anext__, cancel_event, lifecycle_observer)
                         except StopAsyncIteration:
                             break
                         except httpx.ReadTimeout as exc:
@@ -491,24 +510,17 @@ class OllamaBackend(ModelBackend):
                             # begrenzt ueber /api/ps ausgewertet; fortsetzen
                             # laesst sich der abgebrochene Response-Stream nicht.
                             while probes < grace:
-                                liveness = await probe_liveness(client)
-                                if liveness is _OLLAMA_STREAM_CANCELLED:
-                                    return aborted(
-                                        "Worker-Request generationsgebunden gestoppt",
-                                        discard_tool_calls=True,
-                                        provider_request_aborted="worker_stop",
-                                    )
-                                if liveness is _OLLAMA_STREAM_TOTAL_TIMEOUT:
+                                now = time.time()
+                                if total_cap > 0 and (now - started) > total_cap:
                                     return aborted(
                                         f"{timeout_error}; Gesamtdeckel "
-                                        f"{total_cap}s erreicht",
-                                        discard_tool_calls=True,
-                                        provider_request_aborted="total_deadline",
+                                        f"{total_cap}s erreicht"
                                     )
-                                if not liveness:
+                                if not await _await_ollama_operation(
+                                    lambda: self._lebt(client, selected_model), cancel_event, lifecycle_observer):
                                     break
                                 probes += 1
-                                last_activity = time.time()
+                                last_activity = now
                                 log.info(
                                     "Ollama-Stream ReadTimeout, Modell lebt "
                                     "(%d/%d Grace-Pruefungen)",
@@ -518,18 +530,18 @@ class OllamaBackend(ModelBackend):
                             return aborted(timeout_error, transient_failure="httpx_read_timeout")
 
                         now = time.time()
-                        if total_cap > 0 and (time.monotonic() - total_started) >= total_cap:
-                            return aborted(f"Gesamtdeckel {total_cap}s erreicht",
-                                           discard_tool_calls=True, provider_request_aborted="total_deadline")
                         if line.strip():
                             if chunk_count == 0:
-                                notify("first_stream_chunk_received")
+                                _observe_ollama_request(lifecycle_observer, "first_stream_chunk_received")
                             chunk_count = min(chunk_count + 1, 1_000_000)
                             last_activity = now
                             probes = 0
                             try:
-                                chunk = json.loads(line)
+                                chunk = (staged_load.decode_chunk(line)
+                                         if staged_load is not None else json.loads(line))
                             except ValueError:
+                                if staged_load is not None:
+                                    raise RuntimeError("resource_model_dispatch_unconfirmed") from None
                                 reported_model_invalid = True
                                 continue
                             if "model" in chunk:
@@ -556,40 +568,29 @@ class OllamaBackend(ModelBackend):
                             if chunk.get("eval_count") is not None:
                                 eval_tokens = chunk["eval_count"]
                             if chunk.get("done"):
-                                notify("response_completed")
                                 done_reason = chunk.get("done_reason")
                                 completed = True
-                                break
+                                if staged_load is None:
+                                    _observe_ollama_request(lifecycle_observer, "response_completed")
+                                    break
+                                # A staged load is one complete HTTP response.
+                                # Drain to EOF; conflicting tail or read/close
+                                # failure must retain the durable intent.
 
-                        if total_cap > 0 and (time.monotonic() - total_started) >= total_cap:
-                            return aborted(
-                                f"Gesamtdeckel {total_cap}s erreicht",
-                                discard_tool_calls=True,
-                                provider_request_aborted="total_deadline",
-                            )
+                        if total_cap > 0 and (now - started) > total_cap:
+                            return aborted(f"Gesamtdeckel {total_cap}s erreicht")
                         if (now - last_activity) > idle:
-                            if probes < grace:
-                                liveness = await probe_liveness(client)
-                                if liveness is _OLLAMA_STREAM_CANCELLED:
-                                    return aborted(
-                                        "Worker-Request generationsgebunden gestoppt",
-                                        discard_tool_calls=True,
-                                        provider_request_aborted="worker_stop",
-                                    )
-                                if liveness is _OLLAMA_STREAM_TOTAL_TIMEOUT:
-                                    return aborted(
-                                        f"Gesamtdeckel {total_cap}s erreicht",
-                                        discard_tool_calls=True,
-                                        provider_request_aborted="total_deadline",
-                                    )
-                                if liveness:
-                                    probes += 1
-                                    last_activity = time.time()
-                                    continue
+                            if probes < grace and await self._lebt(client, selected_model):
+                                probes += 1
+                                last_activity = now
+                                continue
                             return aborted(
                                 f"Ollama antwortet seit {idle}s nicht und meldet "
                                 "unser Modell nicht mehr"
                             )
+            except _OllamaRequestStopped:
+                return {**aborted("Providerrequest gebunden abgebrochen"),
+                        "provider_request_aborted": "worker_stop"}
             except httpx.HTTPError as exc:
                 return aborted(
                     f"{type(exc).__name__}: {exc}".rstrip(": "),
@@ -598,14 +599,10 @@ class OllamaBackend(ModelBackend):
                     ),
                 )
 
-        if total_cap > 0 and time.monotonic() - total_started >= total_cap:
-            return aborted(
-                f"Gesamtdeckel {total_cap}s erreicht",
-                discard_tool_calls=True,
-                provider_request_aborted="total_deadline",
-            )
         if not completed:
             return aborted("Ollama-Stream endete ohne Abschlussmarker (done=true)")
+        if staged_load is not None:
+            staged_load.finish()
 
         content = "".join(content_parts)
         if not think and "</think>" in content:
@@ -1044,12 +1041,7 @@ class HermesBackend(OpenAIBackend):
         if "tool_calls" in msg and msg["tool_calls"]:
             for idx, tc in enumerate(msg["tool_calls"]):
                 fn = tc.get("function", {})
-                args = fn.get("arguments", "{}")
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except Exception:
-                        pass
+                args = _decode_tool_arguments(fn.get("arguments", "{}"))
                 cid = tc.get("id") or f"call_{idx}_{int(time.time())}"
                 tc["id"] = cid
                 tool_calls.append(
@@ -1067,7 +1059,7 @@ class HermesBackend(OpenAIBackend):
                 try:
                     parsed = json.loads(raw_json)
                     fn_name = parsed.get("name", "")
-                    fn_args = parsed.get("arguments", {})
+                    fn_args = _decode_tool_arguments(parsed.get("arguments", {}))
                     if fn_name:
                         cid = f"hermes_call_{idx}_{int(time.time())}"
                         tool_calls.append(
@@ -1150,12 +1142,54 @@ class HermesBackend(OpenAIBackend):
         )
 
 
+_FREE_MODEL_OUTCOMES_LOCK = threading.Lock()
+_FREE_MODEL_OUTCOMES: dict[str, tuple[int, int]] = {}
+
+
+def record_free_model_outcome(model_id: str, *, ok: bool) -> None:
+    """Record runtime turn outcome for a pinned OpenRouter free model."""
+    key = str(model_id or "").strip()
+    if not key or key == "openrouter/free":
+        return
+    with _FREE_MODEL_OUTCOMES_LOCK:
+        succ, fail = _FREE_MODEL_OUTCOMES.get(key, (0, 0))
+        if ok:
+            _FREE_MODEL_OUTCOMES[key] = (succ + 1, fail)
+        else:
+            _FREE_MODEL_OUTCOMES[key] = (succ, fail + 1)
+
+
+def reset_free_model_outcomes() -> None:
+    """Clear recorded runtime outcomes for deterministic tests."""
+    with _FREE_MODEL_OUTCOMES_LOCK:
+        _FREE_MODEL_OUTCOMES.clear()
+
+
+def free_model_success_rates():
+    """Return an optimistic-prior reliability lookup when failures exist, else None."""
+    with _FREE_MODEL_OUTCOMES_LOCK:
+        if not any(fail > 0 for _, fail in _FREE_MODEL_OUTCOMES.values()):
+            return None
+        snapshot = dict(_FREE_MODEL_OUTCOMES)
+
+    def _rate(model_id: str) -> float:
+        succ, fail = snapshot.get(str(model_id or "").strip(), (0, 0))
+        return (succ + 1.0) / (succ + fail + 1.0)
+
+    return _rate
+
+
 class OpenRouterBackend(HermesBackend):
     """OpenRouter provider with explicit model IDs and a safe free router default.
 
-    openrouter/free is sent to OpenRouter unchanged. The provider, rather
-    than this client, chooses a free model for each request. In particular,
-    this class never substitutes a locally selected model for that router ID.
+    openrouter/free is normally sent to OpenRouter unchanged and the
+    provider, rather than this class, chooses a free model per request.
+    Exception: with a ``run_id`` the backend pins one tool-capable free
+    catalog model per run (stable across all calls of that run, rotating
+    between runs; see hub._services.llm.free_model_pin) and substitutes
+    that pinned model for the router ID. Without a ``run_id``, or when the
+    catalog is stale or has no free candidates, it falls back to the
+    ``openrouter/free`` router ID unchanged.
     """
 
     def __init__(
@@ -1165,11 +1199,15 @@ class OpenRouterBackend(HermesBackend):
         default_model: str = "openrouter/free",
         site_url: str = "https://github.com/ellmos-ai/bach",
         app_name: str = "BACH Agent",
+        run_id: str | None = None,
     ):
         if not api_key:
             from hub._services.llm.openrouter_catalog import read_openrouter_api_key
 
             api_key = read_openrouter_api_key()
+        self.run_id = str(run_id) if run_id is not None else ""
+        self.last_free_pin_decision = None
+        self._free_pin_model: str | None = None
         super().__init__(
             base_url=base_url or "https://openrouter.ai/api/v1",
             api_key=api_key,
@@ -1199,17 +1237,69 @@ class OpenRouterBackend(HermesBackend):
                 code if isinstance(code, str) else "catalog_invalid_schema"
             )
 
+    def _pin_free_router_model(self) -> str:
+        """Pin one free catalog model for this run, else fall back to the router ID.
+
+        The decision (including the fallback to the router ID) is made once
+        per backend instance, i.e. once per run, and cached afterwards. A
+        catalog refresh between two calls of the same run therefore cannot
+        swap the model mid-run. Rotation between runs is preserved because
+        every run gets its own backend instance with its own cache.
+        """
+        if self._free_pin_model is not None:
+            return self._free_pin_model
+        from hub._services.llm.free_model_pin import pick_free_model
+
+        decision = pick_free_model(
+            self.run_id,
+            success_rates=free_model_success_rates(),
+        )
+        self.last_free_pin_decision = decision
+        pinned_model = decision.get("model") if isinstance(decision, dict) else None
+        if (
+            isinstance(decision, dict)
+            and decision.get("pinned") is True
+            and isinstance(pinned_model, str)
+            and pinned_model.strip()
+        ):
+            pinned_model = pinned_model.strip()
+        else:
+            pinned_model = "openrouter/free"
+        self._free_pin_model = pinned_model
+        return pinned_model
+
     async def chat(self, messages, tools=None, think=True, model=None, *, retry_transient=True):
-        target_model = str(model or self.default_model).strip()
+        requested_model = str(model or self.default_model).strip()
+        target_model = requested_model
+        if target_model == "openrouter/free":
+            target_model = self._pin_free_router_model()
         if target_model != "openrouter/free":
             self._require_catalog_selection(target_model)
-        return await super().chat(
+        self.last_resolved_model = target_model
+        result = await super().chat(
             messages=messages,
             tools=tools,
             think=think,
             model=target_model,
             retry_transient=retry_transient,
         )
+        if (
+            requested_model == "openrouter/free"
+            and target_model != "openrouter/free"
+            and isinstance(result, dict)
+            and result.get("error")
+        ):
+            record_free_model_outcome(target_model, ok=False)
+            self._free_pin_model = "openrouter/free"
+            self.last_resolved_model = "openrouter/free"
+            result = await super().chat(
+                messages=messages,
+                tools=tools,
+                think=think,
+                model="openrouter/free",
+                retry_transient=retry_transient,
+            )
+        return result
 
     def availability(
         self,
@@ -1219,6 +1309,8 @@ class OpenRouterBackend(HermesBackend):
         if not str(self.api_key or "").strip():
             return False, "Key fehlt"
         target_model = str(model or self.default_model).strip()
+        if target_model == "openrouter/free":
+            target_model = self._pin_free_router_model()
         if target_model != "openrouter/free":
             try:
                 self._require_catalog_selection(target_model)
@@ -1973,6 +2065,10 @@ class CLIBackend(ModelBackend):
 
 def backend_identifier(backend: ModelBackend) -> str:
     """Stable Control-API key for a concrete backend instance."""
+    if getattr(backend, "backend_id", "") == "mlx-qwen":
+        from hub._services.llm.ocean_mlx_backend import OceanMLXBackend
+        if isinstance(backend, OceanMLXBackend):
+            return "mlx-qwen"
     if isinstance(backend, LMStudioBackend):
         return "lmstudio"
     if isinstance(backend, OpenRouterBackend):
@@ -2001,15 +2097,34 @@ def create_backend(config: dict) -> ModelBackend:
         'default_model': '...',  # optional
         'permission_mode': '...',  # optional (CLI backends: restricted/full)
         'free_only': True,         # optional OpenRouter free-catalog guard
+        'run_id': '...',           # optional (openrouter free: pins one free model per run)
     }
     """
     backend_type = config.get("type", "ollama").lower()
 
+    if backend_type == "mlx-qwen":
+        from hub._services.llm.ocean_mlx_backend import MODEL, OceanMLXBackend
+        return OceanMLXBackend(model_store=config["model_store"], default_model=config.get("default_model", MODEL),
+                               num_ctx=config.get("num_ctx", 4096), max_new_tokens=config.get("max_new_tokens", 256),
+                               timeout_seconds=config.get("timeout_seconds", 600))
     if backend_type == "ollama":
+        default_model = config.get("default_model", "qwen3.8:27b-mlx")
+        effective_num_ctx = config.get("num_ctx")
+        if effective_num_ctx is None and config.get("use_catalog_defaults"):
+            from hub._services.llm.model_tuning_resolver import resolve_effective_num_ctx
+
+            resolved = resolve_effective_num_ctx(
+                default_model,
+                slot_override=config.get("slot_override"),
+                ollama_config_path=Path(config["ollama_config_path"]) if config.get("ollama_config_path") else None,
+                reserve_policy=config.get("reserve_policy"),
+                host_ram_gib=config.get("host_ram_gib"),
+            )
+            effective_num_ctx = resolved["num_ctx"]
         return OllamaBackend(
             base_url=config.get("base_url", "http://localhost:11434"),
-            default_model=config.get("default_model", "qwen3.8:27b-mlx"),
-            num_ctx=config.get("num_ctx"),
+            default_model=default_model,
+            num_ctx=effective_num_ctx,
             request_timeout=config.get("timeout_seconds"),
         )
     elif backend_type in ("lmstudio", "lm-studio", "lm_studio"):
@@ -2038,7 +2153,14 @@ def create_backend(config: dict) -> ModelBackend:
         )
         if not default_model and backend_class is OpenRouterBackend:
             default_model = "openrouter/free"
-        return backend_class(
+        if backend_class is OpenRouterBackend:
+            return OpenRouterBackend(
+                base_url=config.get("base_url", "https://openrouter.ai/api/v1"),
+                api_key=config.get("api_key", ""),
+                default_model=default_model,
+                run_id=config.get("run_id"),
+            )
+        return HermesBackend(
             base_url=config.get("base_url", "https://openrouter.ai/api/v1"),
             api_key=config.get("api_key", ""),
             default_model=default_model or "nousresearch/hermes-3-llama-3.1-8b",

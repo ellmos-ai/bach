@@ -1,15 +1,68 @@
 """Private native worker binding: isolated authority, generation and receipts."""
 import json
 import threading
+import sqlite3
+import uuid
+from datetime import datetime, timedelta, timezone
+from hub._services import task_lease as native
+from hub._services import task_lease_client as client_module
+from hub._services.task_lease_client import LeaseDeniedError, LeaseStaleFenceError, LeaseExpiredError
+from pathlib import Path
 
 import pytest
 
-from system.tests.test_task_lease_client import mem_db, _insert_task
+from system.tests.test_task_lease_client import mem_db as _base_mem_db, _insert_task
+lease_mem_db = _base_mem_db
 from system.tests.test_task_lease_client_review import T0
 from hub._services.task_lease_client import TaskLeaseClient, LeaseError, LeaseConnectionError, LeaseProtocolError
-from system.tests.test_worker_tool_trace import binding as trace_binding
 from system.tests.worker_completion_fixtures import CompletionHarness
 from hub._services import worker_policy_settings as settings
+
+
+
+@pytest.fixture
+def mem_db():
+    import sqlite3
+    from system.tests.test_task_lease_client import _init_db
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    _init_db(conn)
+    conn.execute("CREATE TABLE IF NOT EXISTS system_config(key TEXT PRIMARY KEY,value TEXT)")
+    conn.execute("ALTER TABLE tasks ADD COLUMN tags TEXT")
+    from system.tests.worker_completion_fixtures import PRINCIPAL
+    values = settings._defaults()
+    values["policy"]["default_mode"] = "simple_task"
+    values["policy"]["reviewers"] = [{"reviewer_id": PRINCIPAL, "tier": "standard"}]
+    settings._persist(conn, settings.GLOBAL_KEY, values, actor="fixture-before-selection")
+    conn.commit()
+    yield conn
+    conn.close()
+
+
+@pytest.fixture(autouse=True)
+def selection_registry(tmp_path, monkeypatch):
+    """Real private registry format, synthetic task/source identities only."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    from hub._services.chat import worker_repo_registry as registry
+    path = registry.registry_path()
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    value = {"schema": registry.REGISTRY_SCHEMA, "repositories": {"ellmos-ai/bach": {
+        "origin": "https://github.com/ellmos-ai/bach", "default_branch": "main", "visibility": "public"}},
+        "tasks": {str(tid): {"repository": "ellmos-ai/bach", "source_sha": "1" * 40}
+                  for tid in range(1, 1105)}}
+    path.write_text(json.dumps(value), encoding="utf-8")
+    path.chmod(0o600)
+    # The trace fixture owns a separate on-disk authority. Give that authority
+    # the same existing settings table before its real WorkerLeaseBinding call.
+    import sqlite3
+    from system.tests import test_task_lease_service as service_fixture
+    create = service_fixture._create_db
+    def create_with_settings(database):
+        create(database)
+        with sqlite3.connect(database) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS system_config(key TEXT PRIMARY KEY,value TEXT)")
+    monkeypatch.setattr(service_fixture, "_create_db", create_with_settings)
 
 
 def _self_check(work):
@@ -21,6 +74,8 @@ def _self_check(work):
 def _require_personal_review(binding):
     """Keep tests about separate personal acceptance on an explicit user gate."""
     conn = binding._client._conn
+    if settings.read_task_policy(binding.task_id, conn=conn)["override"]["require_user_review"]:
+        return
     settings._persist(conn, settings.TASK_KEY + str(binding.task_id),
         {"mode": None, "require_user_review": True,
          "github_external_review": None, "allow_review_task_pickup": None},
@@ -34,6 +89,10 @@ def binding(mem_db):
     mem_db.execute("ALTER TABLE tasks ADD COLUMN created_at TEXT")
     mem_db.commit()
     tid = _insert_task(mem_db)
+    settings._persist(mem_db, settings.TASK_KEY + str(tid),
+        {"mode": None, "require_user_review": True, "github_external_review": None,
+         "allow_review_task_pickup": None}, actor="fixture-before-selection")
+    mem_db.commit()
     client = TaskLeaseClient(conn=mem_db)
     return WorkerLeaseBinding.acquire(client, tid, worker_id="physical-worker@HOST", host="HOST",
                                      generation="generation-1", is_current=lambda: True,
@@ -46,6 +105,28 @@ def completion_binding(binding, tmp_path, monkeypatch):
     harness.prepare(binding, binding._client._conn)
     binding._test_completion_harness = harness
     return binding
+
+
+@pytest.fixture
+def trace_binding(tmp_path, monkeypatch):
+    """Keep the real trace authority and admit its actual execution slot."""
+    from system.tests.test_task_lease_service import _create_db, _connect, _insert
+    from hub._services import task_lease_client
+    from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
+    database = tmp_path / "canonical.db"
+    _create_db(database)
+    conn = _connect(database)
+    task_id = _insert(conn, title="Trace task", assigned_to="BACH")
+    conn.close()
+    monkeypatch.setenv("BACH_TASK_LEASE_CREATOR_WINDOW", "0")
+    monkeypatch.setattr(task_lease_client, "get_lead_config", lambda: {"mode": "isolated"})
+    client = task_lease_client.TaskLeaseClient(db_path=database)
+    result = WorkerLeaseBinding.acquire(client, task_id, worker_id="trace-worker@HOST", host="HOST",
+        generation="trace-generation-1", is_current=lambda: True, stop_event=threading.Event(),
+        slot={"id": "worker-bound", "model": "isolated-model"})
+    yield result
+    if result._active:
+        result.return_lease()
 
 
 def approve_result(binding, conn=None):
@@ -182,9 +263,14 @@ def test_decomposition_rebinds_without_parent_completion(binding, close):
     assert not binding.closed and not binding.completed_task_ids
     if not close:
         assert binding.task_snapshot()["task_version"] != previous
-        binding.execute_task_manage({"action": "done", "task_id": binding.task_id,
-                                    "result": "Zerlegungsplan mit bestätigten Kind-IDs: " + result})
-        assert binding.reviewed_task_ids == (binding.task_id,)
+        with pytest.raises(LeaseError, match="Zerlegung ist kein Abschluss"):
+            binding.execute_task_manage({"action": "done", "task_id": binding.task_id,
+                                        "result": "Zerlegungsplan mit bestätigten Kind-IDs: " + result})
+        binding.execute_task_manage({"action": "update", "task_id": binding.task_id,
+                                     "description": "Zerlegungsplan mit bestätigten Kind-IDs: " + result})
+        binding.execute_task_manage({"action": "update", "task_id": binding.task_id,
+                                     "status": "pending"})
+        assert binding.closed and not binding.completed_task_ids
 
 
 def test_add_uses_parent_fenced_decomposition_without_completion_receipt(binding):
@@ -350,7 +436,7 @@ def test_explicit_model_mismatch_is_rejected_before_acquire(mem_db, monkeypatch)
     client = TaskLeaseClient(conn=mem_db)
     monkeypatch.setattr(client, "acquire", lambda *a, **kw: pytest.fail("ineligible task acquired"))
     with pytest.raises(LeaseError):
-        WorkerLeaseBinding.acquire_next(client, {"task_id": tid, "id": "slot", "model": "test-model"},
+        WorkerLeaseBinding.acquire_next(client, {"task_id": tid, "id": "slot", "model": "test-model", "enforce_model_binding": True},
             worker_id="physical-worker@HOST", host="HOST", generation="current",
             is_current=lambda: True, stop_event=threading.Event(), clock=lambda: T0)
 
@@ -365,11 +451,11 @@ def test_completed_binding_selects_and_acquires_real_successor(mem_db):
     client = TaskLeaseClient(conn=mem_db)
     args = dict(worker_id="physical-worker@HOST", host="HOST", generation="current",
                 is_current=lambda: True, stop_event=threading.Event(), clock=lambda: T0)
-    binding = WorkerLeaseBinding.acquire_next(client, {"id": "slot"}, **args)
+    binding = WorkerLeaseBinding.acquire_next(client, {"id": "slot", "model": "test-model"}, **args)
     assert binding.task_id == first
     binding.execute_task_manage({"action": "done", "task_id": first, "result": "Ergebnis der ersten Aufgabe"})
     assert binding.reviewed_task_ids == (first,) and not binding.completed_task_ids
-    successor = WorkerLeaseBinding.acquire_next(client, {"id": "slot"}, **args)
+    successor = WorkerLeaseBinding.acquire_next(client, {"id": "slot", "model": "test-model"}, **args)
     assert successor.task_id == second
     assert successor._ack.worker_id == binding._ack.worker_id
     assert successor._ack.lease_id != binding._ack.lease_id
@@ -379,7 +465,7 @@ def test_candidate_reassigned_after_page_is_skipped_using_fresh_detail(mem_db, m
     from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
     moved = _insert_task(mem_db, "Moved")
     suitable = _insert_task(mem_db, "Still suitable")
-    mem_db.execute("UPDATE tasks SET assigned_to='BACH'")
+    mem_db.execute("UPDATE tasks SET assigned_to='BACH', assigned_slot='our-slot'")
     mem_db.execute("UPDATE tasks SET priority='P1' WHERE id=?", (moved,))
     mem_db.commit()
     client = TaskLeaseClient(conn=mem_db)
@@ -390,7 +476,7 @@ def test_candidate_reassigned_after_page_is_skipped_using_fresh_detail(mem_db, m
         mem_db.commit()
         return page
     monkeypatch.setattr(client, "task_candidates", page_then_reassign)
-    binding = WorkerLeaseBinding.acquire_next(client, {"id": "our-slot"},
+    binding = WorkerLeaseBinding.acquire_next(client, {"id": "our-slot", "model": "test-model", "require_assigned_slot": True},
         worker_id="physical-worker@HOST", host="HOST", generation="current",
         is_current=lambda: True, stop_event=threading.Event(), clock=lambda: T0)
     assert binding.task_id == suitable
@@ -422,7 +508,7 @@ def test_stop_during_inference_prevents_all_following_tool_dispatch(binding, mon
 
 
 @pytest.mark.parametrize("assignee", ["user", "claude", "gemini", "codex", "other-agent"])
-def test_automatic_worker_does_not_pick_human_or_other_agent_tasks(mem_db, assignee):
+def test_normal_assignee_is_preference_and_does_not_block_worker(mem_db, assignee):
     from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
     protected = _insert_task(mem_db, "Protected")
     work = _insert_task(mem_db, "BACH work")
@@ -430,11 +516,11 @@ def test_automatic_worker_does_not_pick_human_or_other_agent_tasks(mem_db, assig
     mem_db.execute("UPDATE tasks SET assigned_to='BACH', priority='P2' WHERE id=?", (work,))
     mem_db.commit()
     client = TaskLeaseClient(conn=mem_db)
-    chosen = WorkerLeaseBinding.acquire_next(client, {"id": "our-slot", "sub_mode": "task_worker"},
+    chosen = WorkerLeaseBinding.acquire_next(client, {"id": "our-slot", "model": "test-model", "sub_mode": "task_worker"},
         worker_id="physical-worker@HOST", host="HOST", generation="current",
         is_current=lambda: True, stop_event=threading.Event(), clock=lambda: T0)
-    assert chosen.task_id == work
-    assert client.read(protected, now=T0).leased is False
+    assert chosen.task_id == protected
+    assert client.read(work, now=T0).leased is False
 
 
 def test_automatic_selection_reaches_eligible_work_beyond_first_thousand_candidates(mem_db):
@@ -442,9 +528,11 @@ def test_automatic_selection_reaches_eligible_work_beyond_first_thousand_candida
     mem_db.executemany("INSERT INTO tasks (title, status, priority, assigned_to) VALUES (?, 'pending', 'P1', 'user')",
                       [(f"Human task {i}",) for i in range(1001)])
     mem_db.execute("INSERT INTO tasks (title, status, priority, assigned_to) VALUES ('Actual work', 'pending', 'P2', 'BACH')")
+    mem_db.execute("UPDATE tasks SET assigned_slot='other-slot' WHERE assigned_to='user'")
+    mem_db.execute("UPDATE tasks SET assigned_slot='our-slot' WHERE assigned_to='BACH'")
     mem_db.commit()
     client = TaskLeaseClient(conn=mem_db)
-    chosen = WorkerLeaseBinding.acquire_next(client, {"id": "our-slot", "sub_mode": "task_worker"},
+    chosen = WorkerLeaseBinding.acquire_next(client, {"id": "our-slot", "model": "test-model", "sub_mode": "task_worker", "require_assigned_slot": True},
         worker_id="physical-worker@HOST", host="HOST", generation="current",
         is_current=lambda: True, stop_event=threading.Event(), clock=lambda: T0)
     assert chosen.task_snapshot()["title"] == "Actual work"
@@ -460,22 +548,22 @@ def test_returned_version_is_deferred_but_changed_content_can_be_picked(mem_db):
     client = TaskLeaseClient(conn=mem_db)
     args = dict(worker_id="physical-worker@HOST", host="HOST", generation="current",
                 is_current=lambda: True, stop_event=threading.Event(), clock=lambda: T0)
-    bound = WorkerLeaseBinding.acquire_next(client, {"id": "slot"}, **args)
+    bound = WorkerLeaseBinding.acquire_next(client, {"id": "slot", "model": "test-model"}, **args)
     bound.execute_task_manage({"action": "update", "task_id": first, "status": "pending"})
     deferred = {first: bound.task_snapshot()["task_version"]}
-    next_task = WorkerLeaseBinding.acquire_next(client, {"id": "slot"}, deferred_versions=deferred, **args)
+    next_task = WorkerLeaseBinding.acquire_next(client, {"id": "slot", "model": "test-model"}, deferred_versions=deferred, **args)
     assert next_task.task_id == second
     next_task.execute_task_manage({"action": "done", "task_id": second, "result": "Ergebnis der zweiten Aufgabe"})
-    assert WorkerLeaseBinding.acquire_next(client, {"id": "slot"}, deferred_versions=deferred, **args) is None
+    assert WorkerLeaseBinding.acquire_next(client, {"id": "slot", "model": "test-model"}, deferred_versions=deferred, **args) is None
     mem_db.execute("UPDATE tasks SET description='Neue Voraussetzung' WHERE id=?", (first,))
     mem_db.commit()
-    changed = WorkerLeaseBinding.acquire_next(client, {"id": "slot"}, deferred_versions=deferred, **args)
+    changed = WorkerLeaseBinding.acquire_next(client, {"id": "slot", "model": "test-model"}, deferred_versions=deferred, **args)
     assert changed.task_id == first
     assert changed.task_snapshot()["task_version"] != deferred[first]
 
 
-@pytest.mark.parametrize("assigned_slot, expected", [("our-slot", True), (None, False), ("  ", False)])
-def test_explicit_slot_assignment_precedes_generic_pickup_filter(request, assigned_slot, expected):
+@pytest.mark.parametrize("assigned_slot, expected", [("our-slot", False), (None, False), ("  ", False)])
+def test_normal_slot_assignment_does_not_override_saved_pickup_filter(request, assigned_slot, expected):
     task_db = request.getfixturevalue("mem_db")
     from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
     tid = _insert_task(task_db, "Explicit GUI assignment")
@@ -523,7 +611,7 @@ def test_explicit_assignment_never_overrides_slot_or_model(request, monkeypatch,
     client = TaskLeaseClient(conn=task_db)
     monkeypatch.setattr(client, "acquire", lambda *a, **kw: pytest.fail("ineligible task acquired"))
     chosen = WorkerLeaseBinding.acquire_next(client,
-        {"id": "our-slot", "model": "openrouter/free", "pickup_filter": {"enabled": True, "categories": ["WORKER"]}},
+        {"id": "our-slot", "model": "openrouter/free", "require_assigned_slot": True, "enforce_model_binding": True, "pickup_filter": {"enabled": True, "categories": ["WORKER"]}},
         worker_id="physical-worker@HOST", host="HOST", generation="current",
         is_current=lambda: True, stop_event=threading.Event(), clock=lambda: T0)
     assert chosen is None
@@ -559,14 +647,19 @@ def test_explicit_assignment_keeps_canonical_acquire_guards(request, denial):
 
 
 @pytest.mark.parametrize("tags, expected", [("ready", True), ("waiting", False), ("delegated", False), ("", False)])
-def test_explicit_assignment_preserves_required_and_excluded_tags(tags, expected):
+def test_explicit_assignment_preserves_required_and_excluded_tags(mem_db, tags, expected):
     from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
-    task = {"assigned_slot": "our-slot", "required_model": "openrouter/free",
-            "category": "GUI", "priority": "P3", "tags": tags}
+    tid = _insert_task(mem_db)
+    mem_db.execute("UPDATE tasks SET assigned_slot='our-slot', required_model='openrouter/free', category='WORKER', priority='P1', tags=? WHERE id=?", (tags, tid))
+    mem_db.commit()
+    client = TaskLeaseClient(conn=mem_db)
+    task = client.task_snapshot(tid)
     slot = {"id": "our-slot", "model": "openrouter/free", "pickup_filter": {
         "enabled": True, "categories": ["WORKER"], "priorities": ["P1", "P2"],
         "tags": ["ready"], "exclude_tags": ["waiting", "delegated"]}}
-    assert WorkerLeaseBinding._automatic_matches_slot(task, slot) is expected
+    pin = WorkerLeaseBinding._effective_selection_policy_snapshot(client, task, slot)
+    assert pin is not None
+    assert WorkerLeaseBinding._automatic_matches_slot(task, slot, selection_policy=pin["policy"]) is expected
 
 
 def _binding_with_output_limit(mem_db, result_max_chars):
@@ -785,7 +878,12 @@ def test_external_profile_route_runs_bound_picker_to_review(
     )
     conn.commit()
 
-    slot = {"id": f"profile-{backend}", "backend": backend, "model": model}
+    slot = {"id": f"profile-{backend}", "backend": backend, "model": model,
+            "require_assigned_slot": True, "enforce_model_binding": True}
+    settings._persist(conn, settings.TASK_KEY + str(task_id),
+        {"mode": None, "require_user_review": True, "github_external_review": None,
+         "allow_review_task_pickup": None}, actor="fixture-before-selection")
+    conn.commit()
     client = TaskLeaseClient(conn=conn)
     native_acquire = WorkerLeaseBinding.acquire.__func__
     automatic_acquires = []
@@ -874,7 +972,13 @@ def test_external_profile_acquire_rejects_mismatched_route(
     )
     conn.commit()
     client = TaskLeaseClient(conn=conn)
-    slot = {"id": f"profile-{backend}", "backend": backend, "model": model}
+    slot = {"id": f"profile-{backend}", "backend": backend, "model": model, "require_assigned_slot": True, "enforce_model_binding": True}
+    if mismatch == "owner":
+        bound = WorkerLeaseBinding.acquire(client, task_id, worker_id=f"fixture-{backend}@HOST", host="HOST",
+            generation="fixture-generation-1", is_current=lambda: True, stop_event=threading.Event(),
+            clock=lambda: T0, slot=slot, automatic=True)
+        assert bound.task_id == task_id and bound.return_lease()
+        return
     with pytest.raises(LeaseError):
         WorkerLeaseBinding.acquire(
             client, task_id, worker_id=f"fixture-{backend}@HOST", host="HOST",
@@ -926,7 +1030,8 @@ def test_model_status_return_carries_a_fixed_reason(mem_db):
     bound.execute_task_manage({"action": "update", "task_id": first, "status": "pending"})
     row = mem_db.execute("SELECT new_value FROM task_history WHERE task_id=? AND action='lease_release' "
                          "ORDER BY id DESC LIMIT 1", (first,)).fetchone()
-    assert json.loads(row[0])["note"] == "worker_returned_open"
+    # No commit/decomposition in this lease: the reason names the missing progress (PB-1 follow-up).
+    assert json.loads(row[0])["note"] == "worker_returned_open:no_progress"
 
 
 def test_foreign_detail_names_the_bound_scope_and_keeps_the_binding(binding):
@@ -983,3 +1088,275 @@ def test_mutation_with_text_task_id_names_the_own_id(binding):
                                      "close_parent": False, "subtasks": [{"title": "Kind"}]})
     assert exc.value.reason == "mutation_scope" and "als Zahl" in exc.value.user_message
     binding.assert_active()
+
+
+# Native TaskLeaseClient ownership snapshots share this lease-authority CI scope.
+def _observe_owned_fixture(a, **override):
+    args = {"lease_id": a["capability"], "fence": 3, "task_version": a["version"]}
+    args.update(override)
+    return a["client"].observe_owned_task(1, **args)
+
+
+class TestReadOnlyOwnedTaskObservation:
+    """Observe existing capability/fence/content authority without SQL writes."""
+
+    @pytest.fixture
+    def authority(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(client_module, "get_lead_config",
+                            lambda: {"mode": "isolated", "lead_url": None})
+        path = tmp_path / "authority.sqlite"
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("""CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY, title TEXT, description TEXT, status TEXT,
+            priority TEXT, created_by TEXT, source TEXT, depends_on TEXT)""")
+        native.ensure_task_lease_schema(conn)
+        conn.execute("INSERT INTO tasks(id,title,description,status) VALUES(1,'Fixture','Original','in_progress')")
+        conn.commit()
+        row = dict(conn.execute("SELECT * FROM tasks WHERE id=1").fetchone())
+        version = native.task_content_version(row)
+        now = datetime.now(timezone.utc)
+        capability = str(uuid.uuid4())
+        conn.execute("""UPDATE tasks SET claim_id=?, claim_fence=3,
+            claimed_by='fixture@mac-studio', claim_host='mac-studio',
+            claim_issued_at=?, claim_expires_at=?, claim_ttl_profile='L',
+            claim_task_version=? WHERE id=1""",
+            (capability, (now-timedelta(minutes=1)).isoformat(),
+             (now+timedelta(hours=1)).isoformat(), version))
+        conn.commit()
+        yield {"path": path, "conn": conn, "capability": capability,
+               "version": version, "client": TaskLeaseClient(db_path=path)}
+        conn.close()
+
+    def test_existing_read_is_not_the_required_readonly_observation(self, authority):
+        """Concrete baseline: even an already migrated DB enters BEGIN IMMEDIATE."""
+        a = authority
+        conn = sqlite3.connect(a["path"].as_uri()+"?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            with pytest.raises(sqlite3.OperationalError):
+                TaskLeaseClient(conn=conn).read(1, lease_id=a["capability"])
+            assert any("BEGIN IMMEDIATE" in sql.upper() for sql in statements)
+        finally:
+            conn.close()
+
+    def test_public_observation_works_while_other_writer_holds_reserved_lock(self, authority):
+        a = authority
+        a["conn"].execute("BEGIN IMMEDIATE")
+        try:
+            result = _observe_owned_fixture(a)
+            assert result.lease.own is True
+            assert result.lease.leased is True
+            assert result.lease.fence == 3
+            assert result.lease.task_version == result.task["task_version"] == a["version"]
+            assert result.task["description"] == "Original"
+        finally:
+            a["conn"].rollback()
+
+    def test_no_schema_ensure_write_statement_or_grant(self, authority, monkeypatch):
+        a = authority
+        def forbidden(*_args, **_kwargs):
+            pytest.fail("observation invoked schema initialization")
+        monkeypatch.setattr(native, "ensure_task_lease_schema", forbidden)
+        monkeypatch.setattr(client_module, "ensure_task_lease_schema", forbidden)
+        original_connect = sqlite3.connect
+        statements, changes, seen_connections = [], [], []
+        def audited_connect(*args, **kwargs):
+            assert "mode=ro" in str(args[0]) and kwargs.get("uri") is True
+            conn = original_connect(*args, **kwargs)
+            conn.set_trace_callback(statements.append)
+            seen_connections.append(conn)
+            return conn
+        monkeypatch.setattr(client_module.sqlite3, "connect", audited_connect)
+        before = a["conn"].total_changes
+        result = _observe_owned_fixture(a)
+        assert a["conn"].total_changes == before
+        assert a["client"]._held == {}
+        assert not any(sql.lstrip().upper().startswith((
+            "INSERT", "UPDATE", "DELETE", "ALTER", "CREATE", "DROP",
+            "REPLACE", "VACUUM", "ATTACH", "BEGIN IMMEDIATE")) for sql in statements)
+        selects = [s for s in statements if s.upper().startswith("SELECT * FROM TASKS WHERE")]
+        assert len(selects) == 1
+        public = json.dumps({"task": result.task, "lease": result.lease.__dict__})
+        assert a["capability"] not in public
+        assert not {"claim_id", "claim_request_id", "claim_task_version"} & set(result.task)
+
+    @pytest.mark.parametrize("change,expected", [
+        ({"lease_id": "00000000-0000-4000-8000-000000000001"}, LeaseStaleFenceError),
+        ({"fence": 4}, LeaseStaleFenceError),
+        ({"task_version": "a"*64}, LeaseDeniedError),
+    ])
+    def test_wrong_authority_is_denied_without_writes(self, authority, change, expected):
+        before = authority["conn"].total_changes
+        with pytest.raises(expected) as error:
+            _observe_owned_fixture(authority, **change)
+        assert authority["conn"].total_changes == before
+        assert authority["capability"] not in str(error.value)
+
+    def test_expired_lease_is_denied(self, authority):
+        authority["conn"].execute("UPDATE tasks SET claim_expires_at=? WHERE id=1",
+            ((datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat(),))
+        authority["conn"].commit()
+        with pytest.raises(LeaseExpiredError):
+            _observe_owned_fixture(authority)
+
+    def test_content_change_and_stale_stored_claim_version_are_denied(self, authority):
+        a = authority
+        a["conn"].execute("UPDATE tasks SET description='Changed' WHERE id=1")
+        a["conn"].commit()
+        with pytest.raises(LeaseDeniedError) as error:
+            _observe_owned_fixture(a)
+        assert error.value.reason == "stale_task_version"
+
+    def test_snapshot_and_lease_use_same_row_even_if_another_writer_changes_content(self, authority, monkeypatch):
+        a = authority
+        original = native._load_for_holder
+        calls = []
+        def changed_after_read(*args, **kwargs):
+            row, problem = original(*args, **kwargs)
+            calls.append(row["description"])
+            a["conn"].execute("UPDATE tasks SET description='Concurrent' WHERE id=1")
+            a["conn"].commit()
+            return row, problem
+        monkeypatch.setattr(native, "_load_for_holder", changed_after_read)
+        observed = _observe_owned_fixture(a)
+        assert calls == ["Original"]
+        assert observed.task["description"] == "Original"
+        assert observed.task["task_version"] == observed.lease.task_version == a["version"]
+        monkeypatch.setattr(native, "_load_for_holder", original)
+        with pytest.raises(LeaseDeniedError):
+            _observe_owned_fixture(a)
+
+    @pytest.mark.parametrize("broken", ["missing_column", "view", "empty"])
+    def test_unknown_schema_is_not_initialized(self, tmp_path, monkeypatch, broken):
+        monkeypatch.setattr(client_module, "get_lead_config", lambda: {"mode": "isolated"})
+        path = tmp_path / "incomplete.sqlite"
+        conn = sqlite3.connect(path)
+        if broken == "missing_column":
+            conn.execute("CREATE TABLE tasks(id INTEGER PRIMARY KEY,status TEXT,title TEXT)")
+        elif broken == "view":
+            conn.execute("CREATE VIEW tasks AS SELECT 1 AS id, 'in_progress' AS status")
+        conn.commit()
+        original_schema = conn.execute("SELECT type,name,sql FROM sqlite_master ORDER BY name").fetchall()
+        client = TaskLeaseClient(db_path=path)
+        with pytest.raises(LeaseProtocolError):
+            client.observe_owned_task(1, lease_id=str(uuid.uuid4()), fence=1, task_version="a"*64)
+        assert conn.execute("SELECT type,name,sql FROM sqlite_master ORDER BY name").fetchall() == original_schema
+        conn.close()
+
+    def test_missing_database_is_not_created(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(client_module, "get_lead_config", lambda: {"mode": "isolated"})
+        path = tmp_path / "missing.sqlite"
+        client = TaskLeaseClient(db_path=path)
+        with pytest.raises(LeaseConnectionError):
+            client.observe_owned_task(1, lease_id=str(uuid.uuid4()), fence=1, task_version="a"*64)
+        assert not path.exists()
+
+    def test_worker_role_has_no_local_observation_fallback(self, authority, monkeypatch):
+        monkeypatch.setattr(client_module, "get_lead_config",
+            lambda: {"mode": "worker", "lead_url": "https://lead.invalid"})
+        client = TaskLeaseClient(db_path=authority["path"], device_token="fixture-only")
+        monkeypatch.setattr(client, "_http_request",
+                            lambda *_a, **_k: pytest.fail("observation must not invent remote fallback"))
+        with pytest.raises(LeaseProtocolError):
+            client.observe_owned_task(1, lease_id=authority["capability"],
+                                      fence=3, task_version=authority["version"])
+
+    def test_borrowed_connection_is_rejected_and_left_open(self, authority):
+        a = authority
+        client = TaskLeaseClient(conn=a["conn"])
+        with pytest.raises(LeaseProtocolError):
+            client.observe_owned_task(1, lease_id=a["capability"], fence=3, task_version=a["version"])
+        assert a["conn"].execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+
+    @pytest.mark.parametrize("change", [
+        {"lease_id": "not-a-capability"}, {"fence": True}, {"fence": 0},
+        {"task_version": None}, {"task_version": "unknown"},
+    ])
+    def test_malformed_preconditions_are_rejected(self, authority, change):
+        with pytest.raises(LeaseProtocolError):
+            _observe_owned_fixture(authority, **change)
+
+    @pytest.mark.parametrize("column,value", [
+        ("claim_issued_at", "2099-01-01T00:00:00Z"),
+        ("claim_expires_at", "not-a-timestamp"),
+        ("claim_id", None),
+        ("claim_fence", -1),
+    ])
+    def test_malformed_native_authority_is_not_accepted(self, authority, column, value):
+        authority["conn"].execute("UPDATE tasks SET "+column+"=? WHERE id=1", (value,))
+        authority["conn"].commit()
+        with pytest.raises((LeaseProtocolError, LeaseDeniedError)):
+            _observe_owned_fixture(authority)
+
+    def test_result_service_client_cannot_observe_general_task_authority(self, authority):
+        client = client_module.TaskResultServiceClient(
+            db_path=authority["path"], service_id="fixture", service_token="a"*43)
+        with pytest.raises(LeaseProtocolError):
+            client.observe_owned_task(1, lease_id=authority["capability"],
+                                      fence=3, task_version=authority["version"])
+
+    @pytest.mark.parametrize("change", [{"lease_id": None}, {"fence": None}])
+    def test_missing_ownership_precondition_is_rejected(self, authority, change):
+        with pytest.raises(LeaseProtocolError):
+            _observe_owned_fixture(authority, **change)
+
+    @pytest.mark.parametrize("column,value", [
+        ("claim_fence", 3.5), ("claim_fence", "unconfirmed"),
+        ("claim_issued_at", None), ("claim_host", None), ("claimed_by", ""),
+    ])
+    def test_malformed_holder_metadata_is_not_an_observation(self, authority, column, value):
+        authority["conn"].execute("UPDATE tasks SET "+column+"=? WHERE id=1", (value,))
+        authority["conn"].commit()
+        with pytest.raises((LeaseProtocolError, LeaseDeniedError)):
+            _observe_owned_fixture(authority)
+
+    def test_cold_wal_observation_preserves_logical_authority(self, authority, monkeypatch):
+        """Normal SQLite WAL coordination is allowed; authority writes are not."""
+        a = authority
+        schema = a["conn"].execute(
+            "SELECT type,name,sql FROM sqlite_master ORDER BY name").fetchall()
+        before = dict(a["conn"].execute("SELECT * FROM tasks WHERE id=1").fetchone())
+        a["conn"].close()  # Last writer checkpoints and removes the WAL sidecars.
+        sidecars = [a["path"].with_name(a["path"].name + suffix) for suffix in ("-wal", "-shm")]
+        assert not any(path.exists() for path in sidecars)
+        main_bytes = a["path"].read_bytes()
+        statements, coordination = [], []
+        original_connect = sqlite3.connect
+        original_holder = native._load_for_holder
+
+        def audited_connect(*args, **kwargs):
+            assert "?mode=ro" in str(args[0]) and kwargs.get("uri") is True
+            assert "immutable" not in str(args[0]) and "nolock" not in str(args[0])
+            conn = original_connect(*args, **kwargs)
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        def observed_holder(*args, **kwargs):
+            result = original_holder(*args, **kwargs)
+            coordination.append({path.name: path.exists() for path in sidecars})
+            return result
+
+        monkeypatch.setattr(client_module.sqlite3, "connect", audited_connect)
+        monkeypatch.setattr(native, "_load_for_holder", observed_holder)
+        result = _observe_owned_fixture(a)
+        assert result.task["task_version"] == result.lease.task_version == a["version"]
+        assert result.lease.own and result.lease.fence == 3
+        assert a["path"].read_bytes() == main_bytes
+        assert coordination and set(coordination[0]) == {path.name for path in sidecars}
+        # Sidecar creation/retention varies with SQLite and filesystem state. Their
+        # existence is not a grant or a logical mutation and is deliberately allowed.
+        print(json.dumps({"sqlite_version": sqlite3.sqlite_version,
+                          "cold_wal_coordination": coordination[0]}, sort_keys=True))
+        with original_connect(a["path"].as_uri() + "?mode=ro", uri=True) as conn:
+            conn.row_factory = sqlite3.Row
+            assert dict(conn.execute("SELECT * FROM tasks WHERE id=1").fetchone()) == before
+            assert [tuple(row) for row in conn.execute(
+                "SELECT type,name,sql FROM sqlite_master ORDER BY name")] == [tuple(row) for row in schema]
+        assert not any(sql.lstrip().upper().startswith((
+            "INSERT", "UPDATE", "DELETE", "ALTER", "CREATE", "DROP",
+            "REPLACE", "VACUUM", "ATTACH", "BEGIN IMMEDIATE")) for sql in statements)

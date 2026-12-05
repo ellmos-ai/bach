@@ -15,20 +15,25 @@ from hub._services.chat.chat_runtime import ChatSession
 from hub._services.chat.slots_config import initialize_slots_config, add_worker, get_worker_slot, update_slot
 
 
-@pytest.mark.parametrize("backend, tools, code_capability", [
-    ("ollama", ["task_manage"], False),
-    ("ollama-cloud", ["task_manage"], False),
-    ("ollama", ["task_manage", "start_task_worktree"], True),
+@pytest.mark.parametrize("backend, tools, code_capability, custom_prompt", [
+    ("ollama", ["task_manage"], False, None),
+    ("ollama-cloud", ["task_manage"], False, None),
+    ("ollama", ["task_manage", "start_task_worktree"], True, None),
+    ("ollama", ["task_manage"], False, "RESUME_THIS_RUN_ONLY"),
 ])
 def test_explicit_once_scope_precedes_model_dispatch(
-    admission, leased_binding, monkeypatch, backend, tools, code_capability,
+    admission, leased_binding, monkeypatch, backend, tools, code_capability, custom_prompt,
 ):
     from hub import worker_git
     from hub._services.chat import worker_write_guard
 
     control, worker = admission
     update_slot(worker["id"], {"task_id": leased_binding.task_id,
-        "allowed_tools": tools, "allow_tools": True})
+        "allowed_tools": tools, "allow_tools": True, "task_prompt": "STORED_DEFAULT_ASSIGNMENT"})
+    session = ChatSession()
+    session.custom_system_prompt = "System instruction: STORED_DEFAULT_ASSIGNMENT"
+    original_system_prompt = session.custom_system_prompt
+    monkeypatch.setattr(control.runtime, "get_session", lambda *_args: session)
     observed = []
     monkeypatch.setattr(control, "_acquire_worker_task", lambda *_args: leased_binding)
     monkeypatch.setattr(control, "begin_assignment", lambda **kwargs: kwargs)
@@ -44,8 +49,8 @@ def test_explicit_once_scope_precedes_model_dispatch(
         return {"availability": "available", "task_id": task_id,
             "branch": f"refs/heads/bach-task/{task_id}",
             "source_pin": {"verified_public_main": "pinned"} if code_capability else None}
-    async def process(*_args, **_kwargs):
-        observed.append(("model",))
+    async def process(prompt, *_args, **_kwargs):
+        observed.append(("model", prompt, session.custom_system_prompt))
         return "Teilstand ohne Ergebnisabgabe"
     monkeypatch.setattr(worker_git, "start_task_worktree", start)
     monkeypatch.setattr(worker_write_guard, "snapshot_task_start_scope", scope)
@@ -54,7 +59,7 @@ def test_explicit_once_scope_precedes_model_dispatch(
         lambda *_args, **_kwargs: (object(), backend))
 
     response, code = control.start_worker_execution(worker["id"],
-        start_request_id="7" * 32)
+        start_request_id="7" * 32, custom_prompt=custom_prompt)
     assert code in {200, 202} and response["execution"]["worker_thread_started"] is True
     run = control._WORKER_EXECUTIONS[worker["id"]]
     run.thread.join(5)
@@ -66,6 +71,16 @@ def test_explicit_once_scope_precedes_model_dispatch(
     assert observed[0][2]["require_task_binding"] is True
     assert observed[0][2]["task_code_capability"] is code_capability
     assert leased_binding._client.task_result_snapshot(leased_binding.task_id)["result"] is None
+    _, model_prompt, system_prompt = observed[-1]
+    if custom_prompt:
+        assert custom_prompt in model_prompt
+        assert custom_prompt not in system_prompt
+        assert "STORED_DEFAULT_ASSIGNMENT" not in system_prompt
+        assert system_prompt
+    else:
+        assert system_prompt == original_system_prompt
+    assert session.custom_system_prompt == original_system_prompt
+    assert get_worker_slot(worker["id"])["task_prompt"] == "STORED_DEFAULT_ASSIGNMENT"
 
 
 @pytest.mark.parametrize("failure", ["start", "scope"])
@@ -133,6 +148,54 @@ def test_bound_task_scope_precedes_model_for_every_worker_type(
     control._prepare_bound_task_scope(leased_binding,
         {"type": worker_type, "allowed_tools": ["task_manage"]})
     assert started == [(leased_binding.task_id, False)]
+
+
+def test_result_only_task_with_confirmed_no_repository_does_not_create_worktree(
+    mem_db, monkeypatch, tmp_path,
+):
+    from hub import worker_git
+    from hub._services.chat import telegram_chat as control, worker_repo_registry
+    from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
+    from hub._services.task_lease_client import TaskLeaseClient
+
+    home = tmp_path.resolve() / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("BACH_TASK_LEASE_CREATOR_WINDOW", "0")
+    registry = worker_repo_registry.registry_path()
+    registry.parent.mkdir(parents=True, mode=0o700)
+    registry.write_text('{"schema":"bach.worker-repo-registry.v1","repositories":{},"tasks":{}}', encoding="utf-8")
+    registry.chmod(0o600)
+    monkeypatch.setattr(worker_git, "start_task_worktree",
+        lambda *_args, **_kwargs: pytest.fail("Result-only task must not create a Git worktree"))
+    profile = {"id": "document-worker", "type": "once", "allowed_tools": ["task_manage"]}
+    task_id = mem_db.execute("INSERT INTO tasks (title, status) VALUES (?, ?)",
+                             ("Draft a document", "pending")).lastrowid
+    mem_db.commit()
+    client = TaskLeaseClient(conn=mem_db)
+
+    def acquire_next(worker):
+        return WorkerLeaseBinding.acquire_next(
+            client, worker, worker_id=f"{worker['id']}@local", host="local",
+            generation="document-run", is_current=lambda: True, stop_event=threading.Event(),
+        )
+
+    assert acquire_next(profile) is None
+    mem_db.execute("UPDATE tasks SET assigned_slot = ?, assigned_to = ? WHERE id = ?",
+                   (profile["id"], "user", task_id))
+    mem_db.commit()
+    assert acquire_next({**profile, "id": "other-worker"}) is None
+    snapshot = client.task_snapshot(task_id)
+    assert WorkerLeaseBinding._repository_rejection_reason(
+        {**snapshot, "github_pr_review_required": True}, profile
+    ) == "repository_unverified"
+
+    binding = acquire_next(profile)
+    assert binding is not None and binding.task_id == task_id
+    try:
+        control._prepare_bound_task_scope(binding, profile)
+    finally:
+        binding.return_lease()
 
 
 def test_scope_failure_logs_the_failed_check_without_leaking_details(
@@ -739,6 +802,9 @@ def startup(admission, monkeypatch):
     monkeypatch.setattr(agent_manage_service, "verified_local_agent_model", lambda *_: True)
     monkeypatch.setattr(control, "begin_assignment", lambda **kw: kw)
     monkeypatch.setattr(control, "finish_assignment", lambda *_a, **_kw: None)
+    from hub._services.chat.worker_queue_preflight import QueuePreflight
+    monkeypatch.setattr(control, "_preflight_worker_queue",
+                        lambda *_: QueuePreflight(eligible=True, state="eligible"))
     slots.update_slot("buddha_always_on", {"backend": "ollama", "status": "idle"})
     yield control, slots
     for execution in tuple(control._WORKER_EXECUTIONS.values()):
@@ -788,6 +854,11 @@ def test_buddha_start_warms_model_before_first_queue_claim(startup, monkeypatch)
         claim_seen.set()
         return None
 
+    from hub._services.chat.worker_queue_preflight import QueuePreflight
+    def preflight(*_args):
+        observed.append(("preflight",))
+        return QueuePreflight(eligible=True, state="eligible")
+    monkeypatch.setattr(control, "_preflight_worker_queue", preflight)
     monkeypatch.setattr(control.runtime, "warm_buddha_ollama_model", warmup)
     monkeypatch.setattr(control, "_acquire_worker_task", claim)
     result = control._resume_always_on_at_startup(threading.Event())
@@ -796,8 +867,8 @@ def test_buddha_start_warms_model_before_first_queue_claim(startup, monkeypatch)
     execution = control._WORKER_EXECUTIONS["buddha_always_on"]
     execution.thread.join(3)
     assert not execution.thread.is_alive()
-    assert observed[0][0] == "warmup" and observed[1] == ("claim",)
-    assert observed[0][3] == "buddha_always_on" and observed[0][4] is False
+    assert [item[0] for item in observed] == ["preflight", "warmup", "claim"]
+    assert observed[1][3] == "buddha_always_on" and observed[1][4] is False
 
 
 @pytest.mark.parametrize("changes", [
@@ -1428,3 +1499,79 @@ def test_startup_monitor_runs_the_restart_resume(startup, monkeypatch):
         assert called.is_set() and server.worker_restart_resume_result == []
     finally:
         server.server_close()
+
+
+@pytest.mark.parametrize("state", ["waiting", "unavailable"])
+def test_buddha_idle_preflight_never_warms_or_claims_without_work(startup, monkeypatch, state):
+    from hub._services.chat.worker_queue_preflight import QueuePreflight
+    control, _slots = startup
+    observed = threading.Event()
+    calls = []
+
+    def preflight(*_args):
+        calls.append("preflight")
+        observed.set()
+        return QueuePreflight(scan_complete=state == "waiting", state=state)
+
+    async def forbidden_warmup(*_args, **_kwargs):
+        calls.append("warmup")
+        raise AssertionError("Empty queue must not warm a model")
+
+    monkeypatch.setattr(control, "_preflight_worker_queue", preflight)
+    monkeypatch.setattr(control.runtime, "warm_buddha_ollama_model", forbidden_warmup)
+    monkeypatch.setattr(control, "_acquire_worker_task", lambda *_: calls.append("claim"))
+    result = control._resume_always_on_at_startup(threading.Event())
+    assert result["state"] == "admitted"
+    assert observed.wait(5)
+    execution = control._WORKER_EXECUTIONS["buddha_always_on"]
+    execution.stop_event.set()
+    execution.thread.join(3)
+    assert not execution.thread.is_alive()
+    assert calls == ["preflight"]
+
+
+def test_fixed_terminal_pin_reaches_native_recovery_without_warmup(
+        real_acquire_before_fixture, startup, mem_db, tmp_path, monkeypatch):
+    import sqlite3
+    from hub._services.task_lease_client import TaskLeaseClient
+    from hub._services import skill_source_service
+    control, slots = startup
+    mem_db.execute("INSERT INTO tasks(id,title,status) VALUES(42,'Prior terminal task','done')")
+    mem_db.commit()
+    database = tmp_path / "recovery.db"
+    with sqlite3.connect(database) as copied:
+        mem_db.backup(copied)
+    client = TaskLeaseClient(db_path=database)
+    monkeypatch.setattr(control, "_native_task_client", lambda: client)
+    monkeypatch.setattr(skill_source_service, "check_write_locks",
+                        lambda target: None if Path(target) == Path(slots.DEFAULT_SLOTS_FILE)
+                        else (_ for _ in ()).throw(AssertionError("Unexpected write path")))
+    slots.update_slot("buddha_always_on", {"task_id": 42, "status": "idle"})
+    observed = []
+    settled = threading.Event()
+
+    def actual_recovery(execution, slot, physical_id):
+        observed.append("native_acquire")
+        answer = real_acquire_before_fixture(execution, slot, physical_id)
+        execution.stop_event.set()
+        settled.set()
+        return answer
+
+    async def forbidden_warmup(*_args, **_kwargs):
+        observed.append("warmup")
+        raise AssertionError("Fixed recovery owns its native route")
+
+    monkeypatch.setattr(control, "_preflight_worker_queue",
+                        lambda *_: observed.append("preflight"))
+    monkeypatch.setattr(control.runtime, "warm_buddha_ollama_model", forbidden_warmup)
+    monkeypatch.setattr(control, "_acquire_worker_task", actual_recovery)
+    result = control._resume_always_on_at_startup(threading.Event())
+    assert result["state"] == "admitted"
+    assert settled.wait(5)
+    execution = control._WORKER_EXECUTIONS["buddha_always_on"]
+    execution.thread.join(3)
+    assert not execution.thread.is_alive()
+    assert observed == ["native_acquire"]
+    assert slots.get_always_on_execution_slot()["task_id"] is None
+    assert client.task_snapshot(42)["status"] == "done"
+    assert client.read(42).leased is False

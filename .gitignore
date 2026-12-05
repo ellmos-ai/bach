@@ -158,6 +158,7 @@ id_ed25519.*
 # === EXPORTS & GENERATED ARTIFACTS ===
 /exports/**/*.zip
 /exports/**/_archive/
+/system/exports/
 /system/tools/analysis_results.json
 /system/tools/testing/results/
 
@@ -318,6 +319,7 @@ token.json
 /system/skills/_services/notizblock.md
 /system/skills/_services/user-decide.md
 /system/skills/_templates/bericht_template_geiger_universal.docx
+/system/skills/_templates/bericht_template_universal.docx
 /system/skills/workflows/_archive/
 /system/skills/workflows/analysis/
 /system/skills/workflows/dev/
@@ -385,3 +387,46 @@ LOCK*.guard
 # Task #1694: fremde Übergabe-Artefakte im Task-Worktree aus Commit halten
 /task_result.md
 /tests_tmp_gardener/
+.MODULES/.CONTROL/
+
+desktop-installers/
+
+# Abo-CSV-Export mit Nutzerdaten (bach abo export)
+/system/data/abo_export.csv
+# SEC-bach-rescue-tag-2026-11-22: runtime data that leaked through a git add -A
+# snapshot of the Mac live tree. Second line of defence: system/hub/data_path_guard.py
+# (worker staging + CI workflow data-path-guard.yml).
+/data/
+/exports/
+/TO-DECIDE-USER*.txt
+**/TO-DECIDE*.txt
+/system/data/*.csv
+*.csv
+!tests/fixtures/**/*.csv
+!**/tests/fixtures/**/*.csv
+/system/data/*.pre-*
+/system/data/inbox_*
+**/inbox_config*.json
+/system/data/*export*
+**/.pytest_tmp/
+/system/staging/**/backup/
+*.bak
+*.bak.*
+*.bak*
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite*
+/system/scripts/*_output.txt
+/system/scripts/out*.txt
+*dump*.txt
+*dump*.json
+*dump*.jsonl
+*dump*.sql
+*dump*.csv
+*dump*.log
+*dump*.yaml
+*dump*.yml
+*.dump
+*dump
+/system/C:*

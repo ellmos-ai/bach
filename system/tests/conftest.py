@@ -22,19 +22,43 @@ Testmodule die betroffenen Module importieren. Die Suite erzwingt ihre privaten
 Pfade; geerbte Shell- oder CI-Werte duerfen nie auf Produktivdaten zeigen.
 """
 
-import atexit
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import warnings
 from pathlib import Path
 
-import pytest
-
 _TEST_DB_DIR = Path(tempfile.mkdtemp(prefix="bach_test_db_"))
+
+# HOME-Isolation (T-20261122-421847637): rund 65 Stellen im Code loesen
+# ``Path.home() / ".bach"`` direkt auf, an den Env-Vars unten vorbei. Die Suite
+# laeuft deshalb gegen ein eigenes, leeres Heimverzeichnis; auch Subprozesse
+# erben es. Das echte ~/.bach (``_REAL_HOME``) erreicht ein Test dann nur noch
+# ueber einen absoluten Pfad, und genau das prueft ``_guard_production_bach_dir``.
+# Vorher meldete der Waechter auf dem Mac bei jedem Lauf, dass der Live-Dienst
+# ~/.bach/chat/slots_config.json alle 6-12 s neu schreibt.
+# Muss vor jedem weiteren Import stehen, der ``Path.home()`` auswerten koennte.
+_REAL_HOME = Path.home()
+_TEST_HOME = _TEST_DB_DIR / "home"
+_TEST_HOME.mkdir()
+os.environ["HOME"] = str(_TEST_HOME)
+os.environ["USERPROFILE"] = str(_TEST_HOME)
+# Read-only host tool that worker_write_guard finds under the real home on macOS
+# (~/services/lock-master). Name it explicitly, so the isolated home does not
+# hide it; tests that need a fake scanner still set the variable themselves.
+if sys.platform == "darwin" and not (os.environ.get("BACH_LOCK_SCAN")
+                                     or os.environ.get("BACH_HARVEST_LOCK_SCAN")):
+    for _scanner in (_REAL_HOME / "services" / "lock-master" / "pure-locking" / "lock_scan.py",
+                     _REAL_HOME / "services" / "lock-master" / "lock_scan.py"):
+        if _scanner.is_file():
+            os.environ["BACH_LOCK_SCAN"] = str(_scanner)
+            break
+
+import pytest
+from tests._test_process_guard.native_scheduler_gate import guard_native_gate
+
 _TEST_PROCESS_GUARD_DIR = Path(__file__).resolve().parent / "_test_process_guard"
 sys.dont_write_bytecode = True
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -249,7 +273,7 @@ def _snapshot_home_bach():
     werden uebersprungen: der Waechter soll ein Urteil liefern, nicht den
     ganzen Lauf mit einem Error abbrechen.
     """
-    root = Path.home() / ".bach"
+    root = _HOME_BACH_DIR
     if not root.exists():
         return None
     snapshot = {}
@@ -283,7 +307,7 @@ def _snapshot_home_bach():
 #      Punkt 1 in dieser Lage nichts mehr beweisen kann.
 # --------------------------------------------------------------------------
 
-_HOME_BACH_DIR = Path.home() / ".bach"
+_HOME_BACH_DIR = _REAL_HOME / ".bach"
 _OWN_HOME_WRITES = set()
 
 #: Audit-Events, die eine Datei anlegen/veraendern (open wird gesondert geprueft).
@@ -411,13 +435,10 @@ def _classify_home_writes(own_writes, changed, foreign):
     if not geaendert:
         return False, None
     if foreign:
-        verursacher = ", ".join(f"PID {pid} ({name})" for pid, name in foreign)
-        return False, (
-            f"~/.bach hat sich waehrend des Laufs geaendert: {geaendert}. Dieser "
-            "Testprozess hat dort nicht geschrieben; beim Sitzungsstart liefen "
-            f"bereits fremde BACH-Dienste: {verursacher}. Nicht der Suite "
-            "zugerechnet (T-20260912-679116669)."
-        )
+        # Kein eigener Schreibzugriff und HOME ist isoliert (T-20261122-421847637):
+        # Die Aenderung stammt vom laufenden Dienst. Still bleiben, sonst
+        # stumpft die Meldung bei jedem Mac-Lauf ab (T-20260912-679116669).
+        return False, None
     return True, (
         "Testlauf hat produktives ~/.bach veraendert "
         f"(T-20260902-646684582): {geaendert} -- kein fremder BACH-Dienst lief "
@@ -464,17 +485,6 @@ def _guard_production_bach_dir():
             if before.get(k) != (after or {}).get(k)
         ]
     fail, meldung = _classify_home_writes(_OWN_HOME_WRITES, changed, foreign)
-    if meldung and not fail:
-        # pytest >= 9 zeigt UserWarnings aus dem Teardown einer Session-Scoped-
-        # Fixture nicht mehr in der Warnungs-Summary an (gemessen: 9.0.3,
-        # #1304); ein print waehrend des Teardowns faellt in die fd-Capture.
-        # Selbst atexit+print(file=sys.stderr) stirbt, weil pytest die globalen
-        # Stream-OBJEKTE vor dem Interpreter-Exit schliesst ("I/O operation on
-        # closed file"). Robuster Kanal: os.write direkt auf fd 2 -- der
-        # Deskriptor selbst bleibt bis Prozessende offen. Sichtbar im Terminal
-        # UND im Subprozess-Output (test_home_guard_attribution #1304).
-        atexit.register(os.write, 2, f"[Home-Guard] {meldung}\n".encode("utf-8", "replace"))
-        warnings.warn(meldung, stacklevel=1)
     assert not fail, meldung
 
 
@@ -506,6 +516,20 @@ def _reset_lang_cache():
 
 
 @pytest.fixture(autouse=True)
+def _guard_real_model_unload(monkeypatch):
+    """PB-26: the suite runs next to a live Ollama on the Mac; no test may unload its model."""
+    from hub._services.llm.model_backend import OllamaBackend
+    monkeypatch.setattr(OllamaBackend, "unload", lambda self, model=None, timeout=5.0: False)
+
+
+@pytest.fixture(autouse=True)
+def _guard_real_run_cooldown(monkeypatch):
+    """PB-26: no test samples the host's swap or waits for the RAM distributor's cooldown."""
+    from hub._services.chat import run_cooldown
+    monkeypatch.setattr(run_cooldown, "open_gate", lambda backend, model: None)
+
+
+@pytest.fixture(autouse=True)
 def _guard_real_process_control(monkeypatch):
     """Do not let unit/integration tests terminate real host processes."""
     real_run = subprocess.run
@@ -521,11 +545,12 @@ def _guard_real_process_control(monkeypatch):
 
     class GuardedPopen(real_popen):
         def __init__(self, args, *popenargs, **kwargs):
+            guarded_gate = guard_native_gate(args, kwargs) if not popenargs else None
             reason = _destructive_process_reason(args)
-            if reason:
+            if reason and guarded_gate is None:
                 raise RuntimeError(f"real {reason} blocked in test: {args!r}")
             kwargs["env"] = _protected_subprocess_env(kwargs.get("env"))
-            super().__init__(args, *popenargs, **kwargs)
+            super().__init__(guarded_gate if guarded_gate is not None else args, *popenargs, **kwargs)
 
     def is_own_test_process(pid):
         if pid == os.getpid():
@@ -577,6 +602,30 @@ def _guard_real_process_control(monkeypatch):
     monkeypatch.setattr(psutil.Process, "kill", guarded_kill)
 
 
+@pytest.fixture(autouse=True)
+def _guard_real_worker_repo_registry(monkeypatch):
+    """Isolate the host-wide trusted repo registry (~/.bach/worker_repo_registry.v1.json).
+
+    On hosts where a real registry is present (e.g. Mac Studio), tests that exercise
+    unbound tasks or synthesize custom tasks without setting up an explicit repo registry
+    must not fail with repository_unverified against the host file (T-20261107-308602710).
+    Tests that test the registry directly and isolate HOME/USERPROFILE to tmp_path are unaffected.
+    """
+    from hub._services.chat import worker_repo_registry
+
+    orig_reg_path = worker_repo_registry.registry_path
+    real_reg = _HOME_BACH_DIR / "worker_repo_registry.v1.json"
+    fake_reg = Path(os.environ["BACH_RUNTIME_DIR"]) / "isolated_worker_repo_registry.json"
+
+    def safe_registry_path():
+        cur = orig_reg_path()
+        if cur == real_reg and real_reg.exists():
+            return fake_reg
+        return cur
+
+    monkeypatch.setattr(worker_repo_registry, "registry_path", safe_registry_path)
+
+
 @pytest.fixture
 def isolated_runtime(tmp_path, monkeypatch):
     """Yield an isolated BACH runtime directory for a single test.
@@ -588,7 +637,7 @@ def isolated_runtime(tmp_path, monkeypatch):
     runtime_dir = tmp_path / "runtime"
     runtime_dir.mkdir(parents=True, exist_ok=True)
 
-    user_runtime = Path.home() / ".bach" / ".runtime"
+    user_runtime = _HOME_BACH_DIR / ".runtime"
     if user_runtime.exists():
         if user_runtime.is_dir():
             shutil.copytree(user_runtime, runtime_dir, dirs_exist_ok=True)
@@ -598,3 +647,18 @@ def isolated_runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("BACH_RUNTIME_DIR", str(runtime_dir))
     monkeypatch.setenv("BACH_RUNTIME", str(runtime_dir))
     yield runtime_dir
+
+
+@pytest.fixture
+def run_mcp_stdio():
+    """Run a coroutine that drives a stdio MCP child; fail instead of hanging.
+
+    A child that lives but never answers made the Mac suite wait forever
+    (T-20261107-512211369). ``asyncio.TimeoutError`` is raised after ``timeout`` seconds.
+    """
+    import asyncio
+
+    def run(coro, timeout=180):
+        return asyncio.run(asyncio.wait_for(coro, timeout))
+
+    return run

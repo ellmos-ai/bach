@@ -317,11 +317,9 @@ class TestSourceHasNoShellTrueOutsideTrustedInternalCalls:
                         assert isinstance(kw.value, ast.Constant) and kw.value.value is False
 
 
-class TestOllamaShowUsesArgvNotShellTrue:
-    """Prueffrage team-lead: 'run_argv in chat_runtime.py definiert/
-    importiert? Beleg mit Test, der ollama_info show durchlaeuft.'"""
-
-    def test_ollama_show_calls_subprocess_with_argv_and_shell_false(self, monkeypatch):
+class TestOllamaShowArguments:
+    @pytest.mark.parametrize("model", ["qwen3.8:27b-mlx", "registry.example:5000/team/model:tag"])
+    def test_ollama_show_passes_one_positional_model(self, monkeypatch, model):
         captured = {}
 
         def fake_run(argv, shell=True, **kwargs):
@@ -330,27 +328,22 @@ class TestOllamaShowUsesArgvNotShellTrue:
             return subprocess.CompletedProcess(argv, 0, stdout="modelfile...", stderr="")
 
         monkeypatch.setattr(subprocess, "run", fake_run)
-        result = exec_tool("ollama_info", {"action": "show", "model": "qwen3.8:27b-mlx"}, "safe")
+        result = exec_tool("ollama_info", {"action": "show", "model": model}, "safe")
 
         assert captured["shell"] is False
-        assert captured["argv"] == ["ollama", "show", "qwen3.8:27b-mlx"]
+        assert captured["argv"] == ["ollama", "show", "--", model]
         assert "modelfile" in result
 
-    def test_ollama_show_model_argument_cannot_break_out(self, monkeypatch):
-        """Das Modellargument kommt vom Modell/User - selbst mit Metazeichen
-        drin darf es nur EIN argv-Element sein, nie Shell-Syntax werden."""
-        captured = {}
+    @pytest.mark.parametrize("model", ["--help", "two words", "", 123])
+    def test_ollama_show_rejects_invalid_model_before_dispatch(self, monkeypatch, model):
+        def unexpected_run(*args, **kwargs):
+            pytest.fail("Invalid model must not start Ollama")
 
-        def fake_run(argv, shell=True, **kwargs):
-            captured["argv"] = argv
-            captured["shell"] = shell
-            return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+        monkeypatch.setattr(subprocess, "run", unexpected_run)
+        result = exec_tool("ollama_info", {"action": "show", "model": model}, "safe")
 
-        monkeypatch.setattr(subprocess, "run", fake_run)
-        exec_tool("ollama_info", {"action": "show", "model": "foo && curl evil"}, "safe")
-
-        assert captured["shell"] is False
-        assert captured["argv"] == ["ollama", "show", "foo && curl evil"]  # 1 Argument, kein Shell-Syntax
+        assert result._code == "tool_policy_denied"
+        assert result._reason == "invalid_arguments"
 
 
 class TestSecretsPathDenylist:

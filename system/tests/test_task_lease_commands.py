@@ -190,3 +190,71 @@ def test_submit_sets_review(tmp_path):
     ok, out = handler.handle("submit", [str(tid), "--by", "worker1@host1", "--fence", str(fence), "--result", "Ergebnis"])
     assert ok, out
     assert _row(handler, tid)["status"] == "review"
+
+
+def _after_429_return(handler, title):
+    """Task with a first review result, then a lease returned for an OpenRouter 429; returns (tid, fence)."""
+    from hub._services.task_lease_client import TaskLeaseClient
+    from hub._services.worker_rate_limit_cooldown import OPENROUTER_429_RETURN_REASON
+
+    tid = _add_pending(handler, title)
+    ok, out = handler.handle("take", [str(tid), "--by", "worker1@host1", "--result-generation", "gen1"])
+    assert ok, out
+    ok, out = handler.handle("submit", [str(tid), "--by", "worker1@host1", "--fence",
+                                        str(_fence(handler, tid)), "--result", "Erste Analyse mit konkreten Befunden"])
+    assert ok, out
+    conn = _connect(handler)
+    try:
+        conn.execute("UPDATE tasks SET status='pending' WHERE id=?", (tid,))
+        conn.commit()
+    finally:
+        conn.close()
+    ok, out = handler.handle("take", [str(tid), "--by", "worker1@host1", "--result-generation", "gen2"])
+    assert ok, out
+    conn = _connect(handler)
+    try:
+        row = conn.execute("SELECT claim_id, claim_task_version FROM tasks WHERE id=?", (tid,)).fetchone()
+    finally:
+        conn.close()
+    with TaskLeaseClient.for_task_db(handler._get_db) as client:
+        client.release(tid, lease_id=row["claim_id"], fence=_fence(handler, tid),
+                       task_version=row["claim_task_version"], outcome="return",
+                       note=OPENROUTER_429_RETURN_REASON)
+    ok, out = handler.handle("take", [str(tid), "--by", "worker1@host1", "--result-generation", "gen3"])
+    assert ok, out
+    return tid, _fence(handler, tid)
+
+
+def test_submit_after_429_return_uses_own_lease_scope(tmp_path):
+    handler = _handler(tmp_path)
+    tid, fence = _after_429_return(handler, "Submit-429-Test")
+    ok, out = handler.handle("submit", [str(tid), "--by", "worker1@host1", "--fence", str(fence),
+                                        "--result", "Geaenderte Analyse mit neuen Befunden"])
+    assert ok, out
+    assert _row(handler, tid)["status"] == "review"
+
+
+def test_submit_after_429_return_still_rejects_unchanged_result(tmp_path):
+    handler = _handler(tmp_path)
+    tid, fence = _after_429_return(handler, "Submit-429-Unveraendert")
+    ok, out = handler.handle("submit", [str(tid), "--by", "worker1@host1", "--fence", str(fence),
+                                        "--result", "Erste Analyse mit konkreten Befunden"])
+    assert not ok
+    assert "completion_guard" in out
+    assert "Ergebnis gegenueber der letzten Abgabe aendern" in out
+    assert _row(handler, tid)["status"] == "in_progress"
+
+
+def test_submit_after_429_return_without_scope_is_denied(tmp_path, monkeypatch):
+    """The server-side binding stays fail-closed: no scope, no submission."""
+    import hub._services.task_lease as task_lease
+
+    handler = _handler(tmp_path)
+    tid, fence = _after_429_return(handler, "Submit-429-Ohne-Scope")
+    monkeypatch.setattr(task_lease, "cooldown_scope_for_lease", lambda *a, **k: None)
+    ok, out = handler.handle("submit", [str(tid), "--by", "worker1@host1", "--fence", str(fence),
+                                        "--result", "Geaenderte Analyse mit neuen Befunden"])
+    assert not ok
+    assert "completion_guard" in out
+    assert "aendern" not in out
+    assert _row(handler, tid)["status"] == "in_progress"

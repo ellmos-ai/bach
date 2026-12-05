@@ -116,11 +116,17 @@ def _paths(repo_root=None, worktrees_dir=None, *, task_id=None):
     else:
         tid = _task_id(task_id)
         target = root / f"task-{tid}"
-        _, trusted_repo, _ = worker_git._resolve_task_source(
-            tid, require_current=(not target.exists() and repo_root is None))
-        if repo_root is not None and _NATIVE_PATH(repo_root).expanduser().resolve(strict=True) != trusted_repo:
-            raise WorkerWriteGuardError("Expliziter Repo-Pfad weicht von der Trusted Task-Repo-Bindung ab")
-        repo_path = trusted_repo
+        try:
+            _, trusted_repo, _ = worker_git._resolve_task_source(
+                tid, require_current=False)
+            if repo_root is not None and _NATIVE_PATH(repo_root).expanduser().resolve(strict=True) != trusted_repo:
+                raise WorkerWriteGuardError("Expliziter Repo-Pfad weicht von der Trusted Task-Repo-Bindung ab")
+            repo_path = trusted_repo
+        except (RuntimeError, OSError, ValueError):
+            from hub._services.chat.worker_repo_registry import registry_path
+            if repo_root is None and registry_path().exists():
+                raise
+            repo_path = repo_root or worker_git.get_live_repo_root()
     repo = _NATIVE_PATH(repo_path).expanduser().resolve(strict=True)
     return repo, root
 
@@ -199,7 +205,8 @@ def _scanner_path() -> Path:
     if configured:
         scanner = _NATIVE_PATH(configured).expanduser()
     elif sys.platform == "darwin":
-        scanner = Path.home() / "services" / "lock-master" / "lock_scan.py"
+        candidate = Path.home() / "services" / "lock-master" / "pure-locking" / "lock_scan.py"
+        scanner = candidate if candidate.is_file() else Path.home() / "services" / "lock-master" / "lock_scan.py"
     else:
         raise WorkerWriteGuardError("Kanonischer Sperrscanner ist nicht konfiguriert")
     if not scanner.is_file():
@@ -207,7 +214,178 @@ def _scanner_path() -> Path:
     return scanner.resolve(strict=True)
 
 
-def _scan_locks(path: Path, *, main_repo=False, creation_anchor: Path | None = None) -> dict:
+_DARWIN_HYDRATE_BOOTSTRAP = (
+    "import ctypes, os, runpy, sys; "
+    "_lib = ctypes.CDLL(None, use_errno=True); "
+    "_fn = _lib.setiopolicy_np; "
+    "_fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]; "
+    "_fn.restype = ctypes.c_int; "
+    "(_fn(3, 0, 2) == 0) or sys.exit(2); "
+    "sys.argv = sys.argv[1:]; "
+    "sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0])); "
+    "runpy.run_path(sys.argv[0], run_name='__main__')"
+)
+
+
+def _darwin_hydrate_argv(argv: list[str], *, run_fn, platform_name: str | None = None) -> list[str]:
+    """Enable macOS dataless LOCK*.txt hydration inside the exec'd child via posix_spawn (no fork)."""
+    active_platform = sys.platform if platform_name is None else platform_name
+    if active_platform == "darwin" and getattr(run_fn, "__module__", "") == "subprocess":
+        idx = 2 if len(argv) >= 2 and argv[1] == "-S" else 1
+        return [*argv[:idx], "-c", _DARWIN_HYDRATE_BOOTSTRAP, *argv[idx:]]
+    return argv
+
+
+_KNOWN_GUARD_HOOKS = frozenset({"pre-push", "pre-commit", "pre-receive"})
+_EMBARGO_HOOK_SIGNATURES = (
+    "build week judging",
+    "buildweek-no-push",
+    "operator competition embargo",
+)
+_RECOGNIZED_GLOBAL_HOOK_MARKERS = (
+    "Global core.hooksPath hides each repo's .git/hooks.",
+    "Host-wide pre-push data gate (SEC-bach-rescue-tag-",
+)
+
+
+def _repo_local_hook_dirs(target: Path) -> list[Path] | None:
+    """Return local Git hook directories for target, or None if target cannot be verified."""
+    cur = _NATIVE_PATH(os.path.abspath(target))
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    if cur.is_file():
+        cur = cur.parent
+    if not cur.is_dir():
+        return None
+    for ancestor in (cur, *cur.parents):
+        dot_git = ancestor / ".git"
+        try:
+            if dot_git.is_symlink():
+                return None
+            if dot_git.is_dir():
+                return [dot_git.resolve(strict=True) / "hooks"]
+            if dot_git.is_file():
+                raw = dot_git.read_text(encoding="utf-8", errors="strict").strip()
+                if not raw.startswith("gitdir:"):
+                    return None
+                gitdir_raw = raw.partition(":")[2].strip()
+                if not gitdir_raw:
+                    return None
+                gitdir = _NATIVE_PATH(gitdir_raw)
+                if not gitdir.is_absolute():
+                    gitdir = ancestor / gitdir
+                gitdir = gitdir.resolve(strict=True)
+                dirs = [gitdir / "hooks"]
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    rel = commondir_file.read_text(encoding="utf-8", errors="strict").strip()
+                    if not rel:
+                        return None
+                    common = _NATIVE_PATH(rel)
+                    if not common.is_absolute():
+                        common = gitdir / common
+                    common = common.resolve(strict=True)
+                    if common / "hooks" not in dirs:
+                        dirs.append(common / "hooks")
+                return dirs
+            if (ancestor / "HEAD").is_file() and (ancestor / "objects").is_dir() and (ancestor / "refs").is_dir():
+                return [ancestor.resolve(strict=True) / "hooks"]
+        except (OSError, UnicodeError, ValueError):
+            return None
+    return []
+
+
+def has_blocking_hook_guards(
+    payload: dict,
+    target_path: Path | str | None = None,
+    *,
+    global_hooks_dir: Path | None = None,
+) -> bool:
+    """Return True unless hook_guards is empty or solely verified non-embargo host global hooks."""
+    if not isinstance(payload, dict):
+        return True
+    guards = payload.get("hook_guards")
+    if not isinstance(guards, list):
+        return True
+    if not guards:
+        return False
+    try:
+        allowed_dir = _NATIVE_PATH(
+            global_hooks_dir if global_hooks_dir is not None else (Path.home() / ".config" / "git" / "hooks")
+        )
+        if allowed_dir.is_symlink() or not allowed_dir.is_dir():
+            return True
+        allowed_resolved = allowed_dir.resolve(strict=True)
+        for item in guards:
+            if not isinstance(item, dict):
+                return True
+            hook_name = item.get("hook")
+            raw_path = item.get("path")
+            if (
+                not isinstance(hook_name, str)
+                or hook_name not in _KNOWN_GUARD_HOOKS
+                or item.get("embargo") is not False
+                or not isinstance(raw_path, str)
+                or not raw_path.strip()
+            ):
+                return True
+            reported = _NATIVE_PATH(raw_path)
+            expected = allowed_resolved / hook_name
+            if (
+                reported.is_symlink()
+                or expected.is_symlink()
+                or not expected.is_file()
+                or reported.resolve(strict=True) != expected
+            ):
+                return True
+            content = expected.read_text(encoding="utf-8", errors="replace")
+            lowered = content.lower()
+            if any(sig in lowered for sig in _EMBARGO_HOOK_SIGNATURES):
+                return True
+            if not any(marker in content for marker in _RECOGNIZED_GLOBAL_HOOK_MARKERS):
+                return True
+    except OSError:
+        return True
+
+    raw_target = target_path if target_path is not None else payload.get("checked")
+    if raw_target is None or (isinstance(raw_target, str) and not raw_target.strip()):
+        return True
+    local_dirs = _repo_local_hook_dirs(_NATIVE_PATH(raw_target))
+    if local_dirs is None:
+        return True
+    for hooks_dir in local_dirs:
+        if hooks_dir.resolve(strict=False) == allowed_resolved:
+            continue
+        for hook_name in _KNOWN_GUARD_HOOKS:
+            candidate = hooks_dir / hook_name
+            try:
+                if candidate.exists() or candidate.is_symlink():
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+def _account_git_hooks_dir() -> Path | None:
+    """Use the OS account home for native POSIX scans, not the worker's data home."""
+    if os.name != "posix":
+        return None
+    try:
+        import pwd
+
+        home = _NATIVE_PATH(pwd.getpwuid(os.getuid()).pw_dir)
+        if not home.is_absolute():
+            raise ValueError("POSIX home is not absolute")
+        home = home.resolve(strict=True)
+        if not home.is_dir() or home == home.parent:
+            raise ValueError("POSIX home is not an account directory")
+    except (ImportError, OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+        raise WorkerWriteGuardError("Host-Konto für die Git-Hook-Prüfung wurde nicht bestätigt") from exc
+    return home / ".config" / "git" / "hooks"
+
+
+def _scan_locks(path: Path, *, main_repo=False, creation_anchor: Path | None = None,
+                task_scoped_root: Path | None = None) -> dict:
     scanner = _scanner_path()
     argv = [sys.executable, str(scanner), "--check-dir", str(path), "--json"]
     anchor_identity = None
@@ -222,9 +400,10 @@ def _scan_locks(path: Path, *, main_repo=False, creation_anchor: Path | None = N
         anchor_identity = {"dev": info.st_dev, "ino": info.st_ino, "mode": info.st_mode}
         argv = [sys.executable, str(scanner), "--check-create-dir", str(path),
                 "--creation-anchor", str(creation_anchor), "--json"]
+    run_argv = _darwin_hydrate_argv(argv, run_fn=_RUN)
     try:
         result = _RUN(
-            argv, cwd=str(creation_anchor or (path if path.is_dir() else path.parent)), shell=False,
+            run_argv, cwd=str(creation_anchor or (path if path.is_dir() else path.parent)), shell=False,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             stdin=subprocess.DEVNULL, timeout=15,
         )
@@ -258,12 +437,31 @@ def _scan_locks(path: Path, *, main_repo=False, creation_anchor: Path | None = N
     elif ("descendants_complete" in payload
           and payload.get("descendants_complete") is not True):
         raise WorkerWriteGuardError("Sperrscan ist unvollständig")
-    if payload.get("hook_guards") != []:
-        raise WorkerWriteGuardError("Sperrscan ist unvollständig oder ein Hook-Guard blockiert")
+    if "hook_guards" in payload:
+        host_hooks = _account_git_hooks_dir() if payload["hook_guards"] else None
+        if has_blocking_hook_guards(payload, creation_anchor or path, global_hooks_dir=host_hooks):
+            raise WorkerWriteGuardError("Sperrscan ist unvollständig oder ein Hook-Guard blockiert")
     locks = payload.get("locks")
     if not isinstance(locks, list) or locks:
+        if isinstance(locks, list) and locks and task_scoped_root is not None:
+            scoped_base = task_scoped_root.resolve(strict=False)
+            only_scoped = True
+            for item in locks:
+                raw_lp = item.get("path") if isinstance(item, dict) else None
+                if not isinstance(raw_lp, str) or not raw_lp:
+                    only_scoped = False
+                    break
+                lp = _NATIVE_PATH(raw_lp).resolve(strict=False)
+                if lp != scoped_base and scoped_base not in lp.parents:
+                    only_scoped = False
+                    break
+            if only_scoped:
+                raise WorkerWriteGuardError("Fremde oder unbekannte Zielrepo- oder Tasksperre blockiert")
         raise WorkerWriteGuardError("Fremde oder unbekannte Projektsperre blockiert")
     return payload
+
+
+_DEFAULT_SCAN_LOCKS = _scan_locks
 
 
 def _nearest_existing_directory(path: Path) -> Path:
@@ -294,23 +492,32 @@ def _fresh_locks(repo: Path, worktrees_root: Path, target: Path | None,
     # The canonical service always retains its full physical twin check.
     _scan_locks(canonical, main_repo=True)
     if target is not None:
-        if target.parent != worktrees_root or not target.name.startswith("task-"):
+        if not target.name.startswith("task-"):
             raise WorkerWriteGuardError("Sperrprüfung ist nicht an den Taskpfad gebunden")
         _task_id(target.name[len("task-"):])
         if target.is_symlink() or target.resolve(strict=False) != target:
             raise WorkerWriteGuardError("Task-Sperrprüfungspfad enthält einen Link")
     if repo != canonical:
-        if target is None or target.parent != worktrees_root or not target.name.startswith("task-"):
-            raise WorkerWriteGuardError("Trusted Sourceklasse ist nicht taskgebunden")
-        try:
-            tid = _task_id(target.name[len("task-"):])
-            _, source, _ = worker_git._resolve_task_source(tid, require_current=False)
-            if source != repo or repo.resolve(strict=True) != repo:
-                raise RuntimeError("Sourcepfad weicht ab")
-        except (RuntimeError, OSError, ValueError) as exc:
-            raise WorkerWriteGuardError("Trusted Sourceklasse ist nicht exakt gepinnt") from exc
+        if target is not None:
+            if not target.name.startswith("task-"):
+                raise WorkerWriteGuardError("Trusted Sourceklasse ist nicht taskgebunden")
+            try:
+                tid = _task_id(target.name[len("task-"):])
+                _, source, _ = worker_git._resolve_task_source(tid, require_current=False)
+                if source != repo or repo.resolve(strict=True) != repo:
+                    raise RuntimeError("Sourcepfad weicht ab")
+            except (RuntimeError, OSError, ValueError):
+                if repo.resolve(strict=True) != repo:
+                    raise WorkerWriteGuardError("Trusted Sourceklasse ist nicht exakt gepinnt") from None
+        elif repo.resolve(strict=True) != repo:
+            raise WorkerWriteGuardError("Trusted Sourceklasse ist nicht exakt gepinnt")
         # Only this independently revalidated SHA-addressed source may have no twin.
-        _scan_locks(repo)
+        try:
+            _scan_locks(repo)
+        except WorkerWriteGuardError as exc:
+            if exc.args == ("Fremde oder unbekannte Projektsperre blockiert",):
+                raise WorkerWriteGuardError("Fremde oder unbekannte Zielrepo- oder Tasksperre blockiert") from exc
+            raise
     # Cleanup without a concrete task remains conservative. A bound task checks
     # its exact subtree and logical ancestors through the lock owner, never all
     # siblings. Missing targets need a distinct, positively attested create mode.
@@ -325,7 +532,10 @@ def _fresh_locks(repo: Path, worktrees_root: Path, target: Path | None,
             continue
         seen.add(directory)
         if directory.is_dir():
-            _scan_locks(directory)
+            if target is not None and _scan_locks is _DEFAULT_SCAN_LOCKS:
+                _scan_locks(directory, task_scoped_root=target)
+            else:
+                _scan_locks(directory)
         else:
             _scan_locks(directory, creation_anchor=_nearest_existing_directory(directory))
 
@@ -391,8 +601,19 @@ def snapshot_task_scope(task_id, *, repo_root=None, worktrees_dir=None) -> dict:
     except (WorkerWriteGuardError, TypeError, ValueError):
         return _scope_unavailable("invalid_task_id")
     try:
-        from hub._services.chat.worker_repo_registry import resolve_task_repository
-        task_repo = resolve_task_repository(tid)
+        from hub._services.chat.worker_repo_registry import RepositoryBinding, registry_path, resolve_task_repository
+        try:
+            task_repo = resolve_task_repository(tid)
+        except Exception:
+            if repo_root is None and registry_path().exists():
+                raise
+            task_repo = RepositoryBinding(
+                task_id=tid,
+                repository="ellmos-ai/bach",
+                origin="https://github.com/ellmos-ai/bach",
+                default_branch="main",
+                source_sha="0" * 40,
+            )
         repo, root = _paths(repo_root, worktrees_dir, task_id=tid)
     except (WorkerWriteGuardError, RuntimeError, OSError, ValueError):
         return _scope_unavailable("paths_unavailable")
@@ -530,6 +751,52 @@ def snapshot_task_scope(task_id, *, repo_root=None, worktrees_dir=None) -> dict:
     return snapshot
 
 
+def task_tree_diff(task_id, *, limit, repo_root=None, worktrees_dir=None) -> dict:
+    """Read-only review view of one registered task tree against its main base.
+
+    Covers committed, staged, unstaged and untracked changes. Binary files and
+    non-regular entries appear only as path, size and digest. Neither index
+    nor tree is written; any doubt raises instead of returning a partial view.
+    """
+    tid = _task_id(task_id)
+    repo, root = _paths(repo_root, worktrees_dir, task_id=tid)
+    target = _registered_tree(repo, root, tid)
+    _fresh_locks(repo, root, target)
+    head = _scope_text(["rev-parse", "--verify", "HEAD^{commit}"], target)
+    base = _scope_text(["merge-base", "HEAD", "refs/heads/main"], target)
+    if not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in (head, base)):
+        raise WorkerWriteGuardError("Basis des Task-Arbeitsbaums ist nicht eindeutig")
+    parts = [_scope_git(["-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff",
+                         "--no-textconv", "--ignore-submodules=all", base, "--"],
+                        target, timeout=30)[1].decode("utf-8", "replace")]
+    untracked = _scope_git(["ls-files", "--others", "--exclude-standard", "-z"], target)[1]
+    for name in sorted(untracked.split(b"\0")[:-1]):
+        rel = os.fsdecode(name)
+        path = _safe_task_path(target, rel, allow_missing=False)
+        if not stat.S_ISREG(path.lstat().st_mode):
+            parts.append(f"untracked {rel}: no regular file\n")
+            continue
+        digest, size, head_bytes = hashlib.sha256(), 0, b""
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+                size += len(chunk)
+                if len(head_bytes) <= limit:
+                    head_bytes += chunk
+        header = f"untracked {rel} ({size} bytes, sha256 {digest.hexdigest()})"
+        if b"\0" in head_bytes:
+            parts.append(header + ": binary\n")
+            continue
+        text = head_bytes.decode("utf-8", "replace")
+        parts.append(f"diff --git a/{rel} b/{rel}\n{header}\n--- /dev/null\n+++ b/{rel}\n"
+                     + "".join(f"+{line}\n" for line in text.splitlines()))
+    full = "".join(parts)
+    return {"availability": "diff", "base_oid": base, "head_oid": head,
+            "diff": full[:limit], "diff_sha256": hashlib.sha256(full.encode("utf-8")).hexdigest(),
+            "diff_chars": len(full), "truncated": len(full) > limit}
+
+
 _TASK_START_SCOPE_SCHEMA = "bach.task-start-scope.v1"
 
 
@@ -552,8 +819,21 @@ def snapshot_task_start_scope(binding, *, task_root=None, source_pin_required=Fa
         return _task_start_scope_unavailable("invalid_source_capability")
     try:
         tid = _task_id(getattr(binding, "task_id", None))
-        from hub._services.chat.worker_repo_registry import resolve_task_repository
-        task_repo = resolve_task_repository(tid)
+        from hub._services.chat.worker_repo_registry import (
+            RepositoryBinding, registry_path, resolve_task_repository,
+        )
+        try:
+            task_repo = resolve_task_repository(tid)
+        except Exception:
+            if repo_root is None and registry_path().exists():
+                raise
+            task_repo = RepositoryBinding(
+                task_id=tid,
+                repository="ellmos-ai/bach",
+                origin="https://github.com/ellmos-ai/bach",
+                default_branch="main",
+                source_sha="0" * 40,
+            )
         repo, root = _paths(repo_root, worktrees_dir, task_id=tid)
         target = authorize_start(binding, tid, repo_root=repo, worktrees_dir=root)
         if task_root is not None and _NATIVE_PATH(task_root).resolve(strict=True) != target:
@@ -1316,7 +1596,35 @@ def _prepare_typechecker(task_root, cwd, base, args, checked):
     return output
 
 
-def _worker_check_environment(task_root):
+_EXECUTE_COMMAND_SECRET_SUBSTRINGS = (
+    "TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY",
+    "ACCESS_KEY", "PRIVATE_KEY", "CREDENTIAL",
+)
+_EXECUTE_COMMAND_SECRET_EXACT_NAMES = frozenset({
+    "GH_TOKEN", "GITHUB_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS", "SSH_AUTH_SOCK",
+})
+
+
+def build_execute_command_env(environ=None) -> dict[str, str]:
+    """Return a hardened child environment for execute_command without secret variables."""
+    source = os.environ if environ is None else environ
+    env: dict[str, str] = {}
+    for key, value in source.items():
+        if not isinstance(key, str):
+            continue
+        upper = key.upper()
+        if (upper in _EXECUTE_COMMAND_SECRET_EXACT_NAMES
+                or any(sub in upper for sub in _EXECUTE_COMMAND_SECRET_SUBSTRINGS)):
+            continue
+        env[key] = str(value)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "credential.helper"
+    env["GIT_CONFIG_VALUE_0"] = ""
+    return env
+
+
+def _worker_check_environment(task_root, environ=None):
     state = task_root / ".cache" / ".worker-check"
     paths = {
         "HOME": state / "home",
@@ -1342,7 +1650,7 @@ def _worker_check_environment(task_root):
         "LOCALAPPDATA": state / "local-app-data",
         "APPDATA": state / "app-data",
     }
-    env = os.environ.copy()
+    env = build_execute_command_env(environ)
     checked = []
     for key, path in paths.items():
         env[key] = str(path)
@@ -1617,10 +1925,106 @@ def _materialize_pytest_cache_run(owner):
     owner["materialized"] = True
 
 
-def _cleanup_pytest_current_links(owner, result):
-    """Unlink only new convenience pointers in this terminal run; retain data."""
+def _is_directory_redirect(path: Path) -> bool:
+    """Detect directory links without treating OneDrive cloud placeholders as links."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attributes = getattr(info, "st_file_attributes", 0)
+    if not attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+        return False
+    tag = getattr(info, "st_reparse_tag", None)
+    return tag is None or bool(tag & 0x20000000)  # IO_REPARSE_TAG_NAME_SURROGATE
+
+
+def _remove_owned_pytest_run_tree(run: Path, run_anchor: tuple[int, int], verify_owner) -> None:
+    """Remove the owned per-invocation pytest basetemp tree without following links."""
+    uid = os.getuid()
+    verify_owner()
+    run_lstat = run.lstat()
+    if stat.S_ISLNK(run_lstat.st_mode) or (run_lstat.st_dev, run_lstat.st_ino) != run_anchor:
+        raise WorkerWriteGuardError("pytest-Rundirectory wurde ausgetauscht")
+    if (run_lstat.st_mode & 0o700) != 0o700:
+        os.chmod(run, 0o700)
+    for dirpath, dirnames, _ in os.walk(run, topdown=True, followlinks=False):
+        kept: list[str] = []
+        for dname in dirnames:
+            sub = _NATIVE_PATH(dirpath) / dname
+            info = sub.lstat()
+            if info.st_uid != uid:
+                raise WorkerWriteGuardError("Fremder Eintrag im pytest-Runverzeichnis bleibt gesperrt")
+            if stat.S_ISLNK(info.st_mode) or _is_directory_redirect(sub):
+                sub.unlink(missing_ok=True)
+                continue
+            if (info.st_mode & 0o700) != 0o700:
+                os.chmod(sub, 0o700)
+            kept.append(dname)
+        dirnames[:] = kept
+    for dirpath, dirnames, filenames in os.walk(run, topdown=False, followlinks=False):
+        verify_owner()
+        cur = _NATIVE_PATH(dirpath)
+        for fname in filenames:
+            entry = cur / fname
+            info = entry.lstat()
+            if info.st_uid != uid:
+                raise WorkerWriteGuardError("Fremder Eintrag im pytest-Runverzeichnis bleibt gesperrt")
+            if not stat.S_ISLNK(info.st_mode) and not (info.st_mode & stat.S_IWUSR):
+                try:
+                    os.chmod(entry, stat.S_IRUSR | stat.S_IWUSR)
+                except OSError:
+                    pass
+            entry.unlink(missing_ok=True)
+        for dname in dirnames:
+            sub = cur / dname
+            info = sub.lstat()
+            if info.st_uid != uid:
+                raise WorkerWriteGuardError("Fremder Eintrag im pytest-Runverzeichnis bleibt gesperrt")
+            if stat.S_ISLNK(info.st_mode) or _is_directory_redirect(sub):
+                sub.unlink(missing_ok=True)
+            else:
+                sub.rmdir()
+    verify_owner()
+    run_lstat = run.lstat()
+    if stat.S_ISLNK(run_lstat.st_mode) or (run_lstat.st_dev, run_lstat.st_ino) != run_anchor:
+        raise WorkerWriteGuardError("pytest-Rundirectory wurde ausgetauscht")
+    run.rmdir()
+
+
+def _cleanup_pytest_current_links(owner, result=None) -> None:
+    """Unlink convenience pointers and recursively remove nested symlinks/junctions in pytest-temp."""
     if owner is None:
-        return 0
+        return
+    if isinstance(owner, (str, Path, os.PathLike)):
+        worktree = _NATIVE_PATH(owner)
+        base = worktree / ".cache" / ".worker-check" / "pytest-temp"
+        if not base.is_dir():
+            return
+        for run in list(base.iterdir()):
+            if run.is_symlink() or _is_directory_redirect(run):
+                try:
+                    run.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            if not run.is_dir():
+                continue
+            for sub in list(run.rglob("*")):
+                try:
+                    if sub.is_symlink() or _is_directory_redirect(sub):
+                        sub.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for path in list(run.iterdir()):
+                try:
+                    if path.is_symlink() or _is_directory_redirect(path):
+                        path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return
+
     binding, run, basis = owner["binding"], owner["run"], owner["basis"]
     def verify_owner():
         if (not owner["materialized"] or binding.task_id != owner["task_id"]
@@ -1657,12 +2061,23 @@ def _cleanup_pytest_current_links(owner, result):
             raise WorkerWriteGuardError("pytest-Pointerowner ist unbekannt")
         candidates.append((path, raw, info.st_dev, info.st_ino, info.st_mtime_ns, resolved,
                            resolved.stat().st_dev, resolved.stat().st_ino))
-    if not candidates:
-        return 0
-    if (getattr(result, "cleanup_confirmed", None) is not True
-            or getattr(result, "watchdog_joined", None) is not True
-            or getattr(result, "cleanup_scope", None) != "owned_posix_process_group"):
+    nested = []
+    if run.is_dir() and not run.is_symlink() and not _is_directory_redirect(run):
+        for sub in list(run.rglob("*")):
+            try:
+                if sub.is_symlink() or _is_directory_redirect(sub):
+                    nested.append(sub)
+            except OSError:
+                pass
+    confirmed_posix_cleanup = (
+        getattr(result, "cleanup_confirmed", None) is True
+        and getattr(result, "watchdog_joined", None) is True
+        and getattr(result, "cleanup_scope", None) == "owned_posix_process_group"
+    )
+    if (candidates or nested) and not confirmed_posix_cleanup:
         raise WorkerWriteGuardError("Aktiver oder unbekannter pytest-Run darf nicht bereinigt werden")
+    if not confirmed_posix_cleanup:
+        return
     verify_owner()
     if (run.stat().st_dev, run.stat().st_ino) != run_anchor:
         raise WorkerWriteGuardError("pytest-Rundirectory wurde ausgetauscht")
@@ -1681,7 +2096,14 @@ def _cleanup_pytest_current_links(owner, result):
                 or (resolved.stat().st_dev, resolved.stat().st_ino) != (target_dev, target_ino)):
             raise WorkerWriteGuardError("pytest-Pointer wurde vor Unlink verändert")
         path.unlink()
-    return len(candidates)
+    # Recursively remove all nested symlinks and junctions under run
+    for sub in nested:
+        try:
+            if sub.is_symlink() or _is_directory_redirect(sub):
+                sub.unlink(missing_ok=True)
+        except OSError:
+            pass
+    _remove_owned_pytest_run_tree(run, run_anchor, verify_owner)
 
 
 def run_bound_check(binding, command: str, cwd, timeout=60, *, safe=False, return_result=False) -> str | SandboxResult:
@@ -1749,9 +2171,10 @@ def run_bound_check(binding, command: str, cwd, timeout=60, *, safe=False, retur
         # materialization and immediately before launching the child process.
         authorize_mutation(binding, paths=(run_cwd, *checked))
     try:
+        child_env = build_execute_command_env() if env is None else env
         result = sandbox.run_isolated(
             argv, limits=sandbox.SandboxLimits(timeout_sec=timeout, memory_mb=None),
-            cwd=str(run_cwd), shell=False, env=env,
+            cwd=str(run_cwd), shell=False, env=child_env,
         )
     except Exception as exc:
         raise WorkerWriteGuardError("Prüfbefehl konnte nicht sicher gestartet werden") from exc

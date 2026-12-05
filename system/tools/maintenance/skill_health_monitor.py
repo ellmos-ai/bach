@@ -242,25 +242,53 @@ class SkillHealthMonitor:
             self._check_skill_age(skill_path, frontmatter["last_updated"])
     
     def _extract_frontmatter(self, content: str) -> Optional[Dict]:
-        """Extrahiert YAML-Frontmatter aus Markdown."""
+        """Extrahiert YAML-Frontmatter aus Markdown (`metadata:` vorrangig, Top-Level-Fallback)."""
         # YAML zwischen --- ... ---
         match = re.match(r'^---\s*\n(.*?)\n---', content, re.DOTALL)
         if not match:
             return None
         
         yaml_content = match.group(1)
-        frontmatter = {}
-        
-        # Einfaches YAML-Parsing (key: value)
-        for line in yaml_content.split("\n"):
-            if ":" in line:
-                key, _, value = line.partition(":")
-                key = key.strip()
-                value = value.strip()
-                if value:
-                    frontmatter[key] = value
-        
-        return frontmatter
+        top: Dict[str, Any] = {}
+        meta: Dict[str, Any] = {}
+        in_meta = False
+        meta_indent: Optional[int] = None
+
+        for raw in yaml_content.split("\n"):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            if indent == 0:
+                in_meta = False
+                if ":" in stripped:
+                    key, _, value = stripped.partition(":")
+                    key, value = key.strip(), value.strip()
+                    if key == "metadata" and not value:
+                        in_meta = True
+                        meta_indent = None
+                    elif value:
+                        top[key] = value.strip("\"'")
+                    else:
+                        top[key] = ""
+            elif in_meta and ":" in stripped:
+                if meta_indent is None:
+                    meta_indent = indent
+                if indent == meta_indent:
+                    key, _, value = stripped.partition(":")
+                    key, value = key.strip(), value.strip()
+                    if value:
+                        meta[key] = value.strip("\"'")
+                    else:
+                        meta[key] = ""
+
+        resolved = dict(top)
+        for key, value in meta.items():
+            if value not in (None, ""):
+                if key in ("name", "description") and resolved.get(key):
+                    continue
+                resolved[key] = value
+        return resolved
     
     def _check_skill_age(self, skill_path: Path, last_updated: str):
         """Prüft ob ein Skill veraltet ist."""

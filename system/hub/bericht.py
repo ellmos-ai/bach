@@ -23,6 +23,8 @@ from typing import List, Tuple
 from .base import BaseHandler
 
 
+from hub._services.ocean_stack_bridge import deprecated_legacy_bach
+@deprecated_legacy_bach("ellmos-core")
 class BerichtHandler(BaseHandler):
     """Handler fuer Foerderbericht-Operationen."""
 
@@ -85,7 +87,7 @@ class BerichtHandler(BaseHandler):
             return False, (
                 "Usage: bach bericht generate <json-datei> [-t vorlage] [-o output]\n"
                 "  json-datei: Pfad zur bericht_data.json\n"
-                "  -t: Word-Vorlage (optional, Standard: Berichtsvorlage Geiger universal.docx)\n"
+                "  -t: Word-Vorlage (optional, Standard: bericht_template_universal.docx)\n"
                 "  -o: Ausgabedatei (erforderlich)"
             )
 

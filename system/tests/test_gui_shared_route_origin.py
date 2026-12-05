@@ -48,8 +48,17 @@ def test_routinen_falls_back_to_the_bach_template_without_a_shared_page(client):
     assert b"shared-dist" not in response.content
 
 
-def test_inbox_keeps_the_foerderplaner_anonymisation_tab(client):
-    http, _ = client
+def test_chat_uses_bach_template_without_a_shared_page(client):
+    http, dist = client
+    (dist / "chat.html").unlink()
+    response = http.get("/chat")
+    assert response.status_code == 200
+    assert response.content == (server.TEMPLATES_DIR / "chat.html").read_bytes()
+
+
+def test_inbox_fallback_keeps_the_foerderplaner_anonymisation_tab(client):
+    http, dist = client
+    (dist / "inbox.html").unlink()
     response = http.get("/inbox")
     assert response.status_code == 200
     assert "Quarantäne / Anonymisierung".encode() in response.content

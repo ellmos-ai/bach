@@ -132,7 +132,9 @@ def test_bound_finish_uses_real_bound_python_pytest_parser(bridge, git_run, monk
 
     def capture(argv, *, limits, cwd, shell, env=None):
         isolated.append((list(argv), limits, cwd, shell, dict(env or {})))
-        return SandboxResult(returncode=0, stdout="1 passed", stderr="")
+        return SandboxResult(returncode=0, stdout="1 passed", stderr="",
+                             cleanup_confirmed=True, watchdog_joined=True,
+                             cleanup_scope="owned_posix_process_group")
 
     monkeypatch.setattr(sandbox, "run_isolated", capture)
     result = worker_git.finish_task(
@@ -147,8 +149,13 @@ def test_bound_finish_uses_real_bound_python_pytest_parser(bridge, git_run, monk
     assert argv[1:4] == ["-m", "pytest", "-q"]
     state = target / ".cache" / ".worker-check"
     separator = argv.index("--")
-    assert argv[4:separator] == [
-        "--basetemp", str(state / "pytest-temp"),
+    assert argv[4] == "--basetemp"
+    basetemp = Path(argv[5])
+    if os.name == "nt":
+        assert basetemp == state / "pytest-temp"
+    else:
+        assert basetemp.parent == state / "pytest-temp" and basetemp.name.startswith("run-")
+    assert argv[6:separator] == [
         "-o", "cache_dir=" + str(state / "pytest-cache"),
         "-o", "addopts=",
         "-o", "log_file=",
@@ -200,7 +207,10 @@ def test_bound_wip_updates_content_version_and_keeps_lease(bridge, git_run, tmp_
     assert not decoy.exists()
     snapshot = bridge.binding.task_snapshot()
     assert snapshot["task_version"] != before
-    assert "[WIP] Stand auf bach-task/" in snapshot["description"]
+    assert "[WIP] Stand lokal auf bach-task/" in snapshot["description"]
+    assert result["status"] == "wip_committed"
+    # SEC-bach-rescue-tag-2026-11-22: WIP never pushes, even with the default push=True.
+    assert not any(cmd[:2] == ["git", "push"] for cmd in git_run)
     assert bridge.binding._client.task_snapshot(bridge.binding.task_id)["status"] == "in_progress"
     assert not bridge.binding.closed
     bridge.binding.assert_active()
@@ -234,14 +244,14 @@ def test_finish_tool_forwards_private_binding(bridge, monkeypatch):
     assert calls[0][1]["require_task_binding"] is True
 
 
-def test_wip_failed_push_does_not_claim_canonical_receipt(bridge, git_run, monkeypatch):
+def test_wip_failed_commit_does_not_claim_canonical_receipt(bridge, git_run, monkeypatch):
     before = bridge.binding.task_snapshot()["task_version"]
     original = worker_git.subprocess.run
-    def failed_push(cmd, **kwargs):
+    def failed_commit(cmd, **kwargs):
         result = original(cmd, **kwargs)
-        if cmd[:2] == ["git", "push"]: result.returncode = 1
+        if cmd[:2] == ["git", "commit"]: result.returncode = 1
         return result
-    monkeypatch.setattr(worker_git.subprocess, "run", failed_push)
+    monkeypatch.setattr(worker_git.subprocess, "run", failed_commit)
     result = worker_git.finish_task(bridge.binding.task_id, "WIP", is_wip=True,
                                    worker_task_binding=bridge.binding, require_task_binding=True)
     assert result["success"] is False

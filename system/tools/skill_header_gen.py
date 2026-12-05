@@ -169,28 +169,22 @@ def normalize_header(data: dict, file_path: Path) -> dict:
     """
     normalized = {}
 
-    # Handle nested metadata variant (scheduling, household, financial)
+    # Handle nested metadata variant with top-level fallback
     metadata = data.get("metadata", {})
-    if isinstance(metadata, dict) and metadata:
-        # Flatten metadata into top level
-        normalized["name"] = data.get("name", "")
-        normalized["version"] = metadata.get("version", DEFAULT_VERSION)
-        normalized["type"] = metadata.get("type", _detect_type(file_path))
-        normalized["author"] = data.get("author", DEFAULT_AUTHOR)
-        normalized["created"] = metadata.get("created", metadata.get("last_updated", TODAY))
-        normalized["updated"] = metadata.get("last_updated", TODAY)
-        normalized["anthropic_compatible"] = data.get("anthropic_compatible", True)
-        normalized["status"] = metadata.get("status", "active")
-    else:
-        # Standard or minimal format
-        normalized["name"] = data.get("name", "")
-        normalized["version"] = data.get("version", DEFAULT_VERSION)
-        normalized["type"] = data.get("type", _detect_type(file_path))
-        normalized["author"] = data.get("author", DEFAULT_AUTHOR)
-        normalized["created"] = data.get("created", TODAY)
-        normalized["updated"] = data.get("updated", TODAY)
-        normalized["anthropic_compatible"] = data.get("anthropic_compatible", True)
-        normalized["status"] = data.get("status", "active")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    normalized["name"] = data.get("name", "")
+    normalized["version"] = metadata.get("version") or data.get("version", DEFAULT_VERSION)
+    normalized["type"] = metadata.get("type") or data.get("type", _detect_type(file_path))
+    normalized["author"] = metadata.get("author") or data.get("author", DEFAULT_AUTHOR)
+    normalized["created"] = metadata.get("created") or metadata.get("last_updated") or data.get("created", TODAY)
+    normalized["updated"] = metadata.get("updated") or metadata.get("last_updated") or data.get("updated", TODAY)
+    normalized["anthropic_compatible"] = (
+        metadata["anthropic_compatible"]
+        if "anthropic_compatible" in metadata
+        else data.get("anthropic_compatible", True)
+    )
+    normalized["status"] = metadata.get("status") or data.get("status", "active")
 
     # Dependencies - normalize to standard structure
     deps = data.get("dependencies", {})

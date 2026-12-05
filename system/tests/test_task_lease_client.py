@@ -52,6 +52,12 @@ def _init_db(conn: sqlite3.Connection) -> None:
             changed_at TEXT NOT NULL
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS system_config (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )"""
+    )
     ensure_task_lease_schema(conn)
 
 
@@ -187,3 +193,106 @@ def test_client_local_deadline_guard():
         local_receive_time=t_recv,
     )
     assert ack.local_deadline == t_recv + timedelta(seconds=60)
+
+
+def test_remote_422_self_check_and_validation_raise_symmetric_errors(monkeypatch):
+    from hub._services.task_lease_client import (
+        LeaseRequestRejectedError,
+        LeaseSelfCheckRequiredError,
+        TaskLeaseClient,
+    )
+
+    client = TaskLeaseClient(lead_url="http://127.0.0.1:8000", device_token="t")
+    monkeypatch.setattr(
+        client,
+        "_http_request",
+        lambda method, path, payload=None, headers=None: (
+            422,
+            {"detail": {"code": "self_check_required", "message": "Vollständiger Selbstcheck erforderlich"}},
+        ),
+    )
+    with pytest.raises(LeaseSelfCheckRequiredError):
+        client._call("release", 7, {"outcome": "done"})
+
+    monkeypatch.setattr(
+        client,
+        "_http_request",
+        lambda method, path, payload=None, headers=None: (
+            422,
+            {"detail": "Ungültige Eingabe"},
+        ),
+    )
+    with pytest.raises(LeaseRequestRejectedError):
+        client._call("update", 7, {"changes": {"tags": "bad"}})
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        "bach.worker-result-review-intent.v1",
+        "bach.worker-result-review-intent.external-attested.v1",
+        "bach.worker-result-review-intent.submission-bound.v1",
+        "bach.worker-result-review-intent.hash-bound.v1",
+    ],
+)
+def test_review_candidates_accepts_all_canonical_review_intent_schemas(
+    mem_db, monkeypatch, schema
+):
+    from hub._services import worker_result_review
+    from hub._services.task_lease import task_content_version
+    from hub._services.task_lease_client import TaskLeaseClient
+
+    tid = _insert_task(mem_db, title="Review-Kandidat", status="pending")
+    row = dict(mem_db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())
+    version = task_content_version(row)
+    intent = {
+        "schema": schema,
+        "review_task_id": tid,
+        "task_version": version,
+        "status": "pending",
+    }
+    monkeypatch.setattr(
+        worker_result_review,
+        "list_review_candidates",
+        lambda conn, limit=100, offset=0: [{**row, "task_version": version, "review_intent": intent}],
+    )
+    client = TaskLeaseClient(conn=mem_db)
+    page = client._review_candidates(limit=10, offset=0)
+    assert [item["id"] for item in page["tasks"]] == [tid]
+    assert page["tasks"][0]["review_intent"]["schema"] == schema
+
+
+@pytest.mark.parametrize(
+    "bad_intent",
+    [
+        {"schema": "bach.worker-result-review-intent.unknown.v99"},
+        {"status": "done"},
+        {"review_task_id": 999999},
+        {"task_version": "0" * 64},
+    ],
+)
+def test_review_candidates_rejects_unknown_schema_or_mismatched_intent(
+    mem_db, monkeypatch, bad_intent
+):
+    from hub._services import worker_result_review
+    from hub._services.task_lease import task_content_version
+    from hub._services.task_lease_client import TaskLeaseClient
+
+    tid = _insert_task(mem_db, title="Ungueltiger Review-Kandidat", status="pending")
+    row = dict(mem_db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())
+    version = task_content_version(row)
+    intent = {
+        "schema": "bach.worker-result-review-intent.submission-bound.v1",
+        "review_task_id": tid,
+        "task_version": version,
+        "status": "pending",
+        **bad_intent,
+    }
+    monkeypatch.setattr(
+        worker_result_review,
+        "list_review_candidates",
+        lambda conn, limit=100, offset=0: [{**row, "task_version": version, "review_intent": intent}],
+    )
+    client = TaskLeaseClient(conn=mem_db)
+    page = client._review_candidates(limit=10, offset=0)
+    assert page["tasks"] == []

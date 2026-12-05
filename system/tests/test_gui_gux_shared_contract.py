@@ -173,13 +173,13 @@ class TestPinnedKitManifest(unittest.TestCase):
         manifest = get_pinned_kit_manifest()
         self.assertTrue(manifest.get("verified"), f"Manifest failed: {manifest.get('error')}")
         self.assertEqual(manifest.get("schema"), "ellmos-system-gui.kit-manifest.v1")
-        self.assertEqual(manifest.get("pinned_source_commit"), "eb0251ac4b85574087ad934611d19dc3df1f9c4c")
-        self.assertEqual(manifest.get("version"), "0.2.30")
-        self.assertEqual(manifest.get("expected_page_count"), 39)
-        self.assertEqual(manifest.get("release_archive"), "ellmos-system-gui-0.2.30-eb0251ac4b85.zip")
+        self.assertEqual(manifest.get("pinned_source_commit"), "95cf176ba7f80bf94ce56de8fa15a9aab5a975e0")
+        self.assertEqual(manifest.get("version"), "0.2.42")
+        self.assertEqual(manifest.get("expected_page_count"), 52)
+        self.assertEqual(manifest.get("release_archive"), "ellmos-system-gui-0.2.42-95cf176ba7f8.zip")
         self.assertEqual(
             manifest.get("release_archive_sha256"),
-            "ff07b55656349da60cb18b5ead867da3f03d43d81e6964bc6448212d7412b188",
+            "1edcf7ae0fa1cec3547be27472a612405c5321eac0fc2eb636b0b185c7b5a378",
         )
 
     def test_dist_manifest_verification_against_local_repo(self):
@@ -190,11 +190,11 @@ class TestPinnedKitManifest(unittest.TestCase):
         dist_path = Path(configured)
         self.assertTrue(dist_path.is_dir(), "Explicit release distribution must exist")
         if dist_path.is_dir():
-            verification = verify_installed_dist(dist_path, expected_commit="eb0251ac4b85574087ad934611d19dc3df1f9c4c")
+            verification = verify_installed_dist(dist_path, expected_commit="95cf176ba7f80bf94ce56de8fa15a9aab5a975e0")
             self.assertTrue(verification["installed"])
             self.assertTrue(verification["verified"])
             self.assertEqual(verification["reason_code"], "verified")
-            self.assertEqual(verification["page_count"], 39)
+            self.assertEqual(verification["page_count"], 52)
 
 
 class TestUniversalGuiDifferentiation(unittest.TestCase):
@@ -260,17 +260,16 @@ class TestGuiServerEndpoints(unittest.TestCase):
 
     def test_all_pinned_release_pages_use_exact_shared_bytes(self):
         import os
-        from gui.api.gui_capabilities import LEGACY_PAGE_FALLBACKS
         configured = os.environ.get("GUI_RELEASE_TEST_DIST")
         if not configured:
             self.skipTest("Explicit release distribution was not supplied")
         dist_path = Path(configured)
         self.assertTrue(dist_path.is_dir())
         manifest = json.loads((dist_path / "dist-manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["source_commit"], "eb0251ac4b85574087ad934611d19dc3df1f9c4c")
+        self.assertEqual(manifest["source_commit"], "95cf176ba7f80bf94ce56de8fa15a9aab5a975e0")
         self.assertIn("page-reads.v1.json", manifest["files"])
         pages = [name for name in manifest["files"] if name.endswith(".html")]
-        self.assertEqual(len(pages), 39)
+        self.assertEqual(len(pages), 52)
         for name in pages:
             route = "/" if name == "index.html" else "/" + name.removesuffix(".html")
             if name == "system/ocean.html":
@@ -282,10 +281,6 @@ class TestGuiServerEndpoints(unittest.TestCase):
             with self.subTest(page=name, route=route):
                 response = self.client.get(route)
                 self.assertEqual(response.status_code, 200)
-                if route in LEGACY_PAGE_FALLBACKS:
-                    # Registered, reasoned BACH fallback (#2626): the shared notice page must not replace it.
-                    self.assertNotEqual(response.content, (dist_path / name).read_bytes())
-                    continue
                 self.assertEqual(response.content, (dist_path / name).read_bytes())
 
     def test_route_gui_brand(self):
@@ -310,8 +305,48 @@ class TestGuiServerEndpoints(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         self.assertEqual(data.get("schema"), "ellmos-system-gui.kit-manifest.v1")
-        self.assertEqual(data.get("pinned_source_commit"), "eb0251ac4b85574087ad934611d19dc3df1f9c4c")
+        self.assertEqual(data.get("pinned_source_commit"), "95cf176ba7f80bf94ce56de8fa15a9aab5a975e0")
         self.assertIn("installed_dist", data)
+
+    def test_live_gui_status_requires_pinned_file_inventory(self):
+        from gui import server
+        from hub._services import gui_contract_service
+
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            page = b"<h1>Test release</h1>"
+            (dist / "index.html").write_bytes(page)
+            files = {"index.html": hashlib.sha256(page).hexdigest()}
+            kit = get_pinned_kit_manifest()
+            kit.update(expected_page_count=1, files=files)
+            (dist / "dist-manifest.json").write_text(json.dumps({
+                "schema": kit["dist_manifest_schema"],
+                "source_commit": kit["pinned_source_commit"],
+                "files": files,
+            }), encoding="utf-8")
+
+            with (
+                patch.object(server, "ASTRO_DIST_DIR", dist),
+                patch.object(gui_contract_service, "get_pinned_kit_manifest", return_value=kit),
+            ):
+                valid = self.client.get("/api/gui/kit-manifest")
+                available = self.client.get("/api/gui/capabilities")
+                self.assertEqual(valid.status_code, 200)
+                self.assertEqual(available.status_code, 200)
+                self.assertTrue(valid.json()["installed_dist"]["verified"])
+                self.assertTrue(available.json()["kit"]["verified"])
+
+                kit["files"] = {"index.html": "0" * 64}
+                invalid = self.client.get("/api/gui/kit-manifest")
+                unavailable = self.client.get("/api/gui/capabilities")
+                self.assertEqual(invalid.status_code, 200)
+                self.assertEqual(unavailable.status_code, 200)
+                self.assertFalse(invalid.json()["installed_dist"]["verified"])
+                self.assertEqual(
+                    invalid.json()["installed_dist"]["reason_code"], "pinned_file_map_mismatch",
+                )
+                self.assertFalse(unavailable.json()["kit"]["verified"])
+                self.assertFalse(unavailable.json()["kit"]["installed_files_verified"])
 
     def test_route_gui_architecture_concepts(self):
         resp = self.client.get("/api/gui/architecture/concepts")
@@ -328,7 +363,7 @@ class TestGuiServerEndpoints(unittest.TestCase):
         data = resp.json()
         self.assertEqual(data.get("schema"), "ellmos.gui.capabilities.v1")
         self.assertIn("kit", data)
-        self.assertEqual(data["kit"].get("revision"), "eb0251ac4b85574087ad934611d19dc3df1f9c4c")
+        self.assertEqual(data["kit"].get("revision"), "95cf176ba7f80bf94ce56de8fa15a9aab5a975e0")
         self.assertIn("brand", data)
         self.assertIn("modules", data)
 

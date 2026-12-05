@@ -49,6 +49,7 @@ try:
         decompose_lease,
         parse_ts,
         read_lease,
+        _observe_owned_task,
         release_lease,
         renew_lease,
         update_lease,
@@ -67,6 +68,7 @@ except ImportError:  # pragma: no cover
         decompose_lease,
         parse_ts,
         read_lease,
+        _observe_owned_task,
         release_lease,
         renew_lease,
         update_lease,
@@ -297,6 +299,8 @@ class LeaseAck:
     replayed: bool = False
     task_version: str | None = None
     result_generation: str | None = None
+    resume_after_429: bool = False
+    cooldown_scope_id: str | None = None
 
     def __post_init__(self) -> None:
         if (not isinstance(self.lease_id, str) or type(self.fence) is not int or self.fence <= 0
@@ -365,6 +369,14 @@ class LeaseHolderView:
 
 
 @dataclass(frozen=True)
+class OwnedTaskObservation:
+    """One capability-free native task/lease snapshot; never a lease grant."""
+
+    task: dict[str, Any]
+    lease: LeaseHolderView
+
+
+@dataclass(frozen=True)
 class LeaseReleaseAck:
     """Bestätigung der Lease-Freigabe (Vertrag §5.4)."""
 
@@ -397,6 +409,7 @@ class LeaseDecomposeAck:
     fence: int
     task_version: str
     server_now: str
+    reused_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -466,11 +479,110 @@ class TaskLeaseClient:
         if self._conn is not None:
             return self._conn
         path = self._db_path or Path.home() / ".bach" / "bach.db"
-        conn = sqlite3.connect(str(path), timeout=10.0)
+        conn = sqlite3.connect(str(path), timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 30000")
         return conn
 
-    def _task_policy_snapshot(self, task_id):
+    def _local_observation_path(self):
+        """Resolve this authority's file for read-only hints; never a worker projection."""
+        if self.mode != "local" or self._conn is not None:
+            return None
+        return (self._db_path or Path.home() / ".bach" / "bach.db").absolute()
+
+    def _get_local_observation_connection(self):
+        """Short read-only observation, without migration or database creation."""
+        if self.mode != "local":
+            raise LeaseProtocolError("Lokale Beobachtung braucht den kanonischen Lead")
+        if self._conn is not None:
+            if self._conn.in_transaction:
+                raise LeaseProtocolError("Task-Beobachtung braucht bestätigte Daten")
+            return self._conn  # Isolated/embedded caller owns its connection.
+        path = self._local_observation_path()
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                               timeout=.2, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+
+    def _preflight_task_readiness(self, task_id, *, task_version, worker_id, review=False):
+        """Pure prospective denial checks; no Acquire, schema writes or grants."""
+        _identity(task_id)
+        if self.mode == "remote":
+            # Remote profiles retain the canonical HTTP authority. Its Acquire
+            # still owns private trace/creator checks not exposed by read APIs.
+            snapshot = self.task_snapshot(task_id)
+            lease = self.read(task_id)
+            if snapshot["task_version"] != task_version or lease.task_version != task_version:
+                return "stale_task_version"
+            if lease.leased:
+                return "held"
+            if snapshot["status"] not in {"pending", "open", "in_progress"}:
+                return "status_not_claimable"
+            from .task_schema import parse_task_dependency_ids
+            dependencies, invalid = parse_task_dependency_ids(snapshot.get("depends_on"))
+            if invalid:
+                return "dependencies_invalid"
+            for dependency in dependencies:
+                try:
+                    dependency_state = self.task_snapshot(dependency)
+                except LeaseError:
+                    return "dependencies_missing"
+                if dependency_state["status"] != "done":
+                    return "dependencies_unfinished"
+            return None
+        from . import task_lease as native
+        from hub._services.chat.worker_tool_trace import task_trace_recovery_state
+        conn = self._get_local_observation_connection()
+        try:
+            conn.execute("BEGIN")  # Short read transaction for native trace consistency.
+            row = native._row(conn, task_id)
+            if row is None or native.task_content_version(row) != task_version:
+                return "stale_task_version"
+            now = datetime.now(timezone.utc)
+            config = native.LeaseConfig.from_env()
+            if native._lease_state(row, now, config)["live"]:
+                return "held"
+            status = row.get("status")
+            if (status in native.TERMINAL_STATUSES
+                    or status not in native.CLAIMABLE_STATUSES and status != "in_progress"):
+                return "status_not_claimable"
+            dependencies = native.inspect_task_dependencies(conn, row.get("depends_on"))
+            if dependencies["blocked"]:
+                for reason in ("invalid", "missing", "unfinished"):
+                    if dependencies[reason]:
+                        return "dependencies_" + reason
+                return "not_claimable"
+            trace = task_trace_recovery_state(conn, task_id)
+            if trace == "unresolved":
+                return "unresolved_tool_trace"
+            if trace not in {"legacy", "clear"}:
+                raise LeaseProtocolError("Werkzeugspur nicht bestätigt")
+            created = native.parse_ts(row.get("created_at"))
+            window = native._creator_window_seconds(conn, task_id, config) if created else 0
+            if (created is not None and window > 0 and created <= now + timedelta(seconds=60)
+                    and now < created + timedelta(seconds=window)
+                    and not native._is_creator(worker_id, row.get("created_by")) and not review):
+                return "creator_priority"
+            return None
+        finally:
+            conn.rollback()
+            if self._conn is None:
+                conn.close()
+
+    def _review_eligible(self, task_id, **kwargs):
+        """Grant-free local review observation using the actual private authority."""
+        if self.mode != "local":
+            return False
+        from .worker_result_review import review_eligible
+        conn = self._get_local_observation_connection()
+        try:
+            return review_eligible(conn, task_id, clock=lambda: datetime.now(timezone.utc), **kwargs)
+        finally:
+            if self._conn is None:
+                conn.close()
+
+    def _task_policy_snapshot(self, task_id, *, _read_only=False):
         """Canonical persisted policy at the same task authority, no ensure_schema."""
         _identity(task_id)
         if self.mode == "remote":
@@ -479,9 +591,52 @@ class TaskLeaseClient:
                 self._raise_denied(task_id, data)
             return data
         from .worker_policy_settings import read_task_policy
-        conn = self._get_local_connection()
+        conn = (self._get_local_observation_connection() if _read_only
+                else self._get_local_connection())
         try:
             return read_task_policy(task_id, conn=conn)
+        finally:
+            if self._conn is None:
+                conn.close()
+
+    def close_worker_resolver(self, worker_id):
+        """Local controller only: close the worker's open resolver once it runs again."""
+        if self.mode != "local":
+            return None
+        from hub.task_audit import close_worker_error_resolver
+        conn = self._get_local_connection()
+        try:
+            if conn.in_transaction:
+                return None
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                closed = close_worker_error_resolver(conn, worker_id)
+                conn.commit()
+                return closed
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            if self._conn is None:
+                conn.close()
+
+    def ensure_worker_resolver(self, worker_id, error_code):
+        """Local controller only: one open resolver task for a worker that ended in error."""
+        if self.mode != "local":
+            return None
+        from hub.task_audit import ensure_worker_error_resolver
+        conn = self._get_local_connection()
+        try:
+            if conn.in_transaction:
+                return None
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                resolver = ensure_worker_error_resolver(conn, worker_id, error_code)
+                conn.commit()
+                return resolver
+            except BaseException:
+                conn.rollback()
+                raise
         finally:
             if self._conn is None:
                 conn.close()
@@ -499,11 +654,13 @@ class TaskLeaseClient:
                 conn.close()
 
     def _start_model_execution(self, binding, *, backend_id, requested_model, slot_id,
-                               request_sha256, route_sha256=None):
+                               request_sha256, route_sha256=None, pinned_model=None):
         kwargs = {"backend_id": backend_id, "requested_model": requested_model,
                   "slot_id": slot_id, "request_sha256": request_sha256}
         if route_sha256 is not None:
             kwargs["route_sha256"] = route_sha256
+        if pinned_model is not None:
+            kwargs["pinned_model"] = pinned_model
         return self._model_execution_call("start_execution", binding, **kwargs)
 
     def _finish_model_execution(self, binding, handle, *, result=None, failed=False, route_sha256=None,
@@ -522,10 +679,24 @@ class TaskLeaseClient:
         """Private local capture, never a remote worker self-attestation route."""
         if self.mode != "local" or getattr(binding, "_client", None) is not self:
             return False
-        from .worker_scope_evidence import capture_scope_evidence
+        from .worker_scope_evidence import capture_result_only_scope, capture_scope_evidence
         conn = self._get_local_connection()
         try:
+            if capture_result_only_scope(conn, binding):
+                return True
             return capture_scope_evidence(conn, binding)
+        finally:
+            if self._conn is None:
+                conn.close()
+
+    def _record_result_only_preflight(self, binding, slot, allowed_repositories):
+        """Controller-only witness for the already validated result-only lane."""
+        if self.mode != "local" or getattr(binding, "_client", None) is not self:
+            return False
+        from .worker_scope_evidence import record_result_only_preflight
+        conn = self._get_local_connection()
+        try:
+            return record_result_only_preflight(conn, binding, slot, allowed_repositories)
         finally:
             if self._conn is None:
                 conn.close()
@@ -569,15 +740,16 @@ class TaskLeaseClient:
             if self._conn is None:
                 conn.close()
 
-    def _review_candidates(self, limit=100, offset=0):
+    def _review_candidates(self, limit=100, offset=0, *, _read_only=False):
         """Read pending review jobs locally; remote leads carry no private grant authority."""
         if (type(limit) is not int or not 1 <= limit <= 100
                 or type(offset) is not int or offset < 0):
             raise LeaseProtocolError("Ungültige Review-Taskseite")
         if self.mode != "local":
             return {"tasks": [], "has_more": False, "offset": offset}
-        from .worker_result_review import list_review_candidates
-        conn = self._get_local_connection()
+        from .worker_result_review import REVIEW_INTENT_SCHEMAS, list_review_candidates
+        conn = (self._get_local_observation_connection() if _read_only
+                else self._get_local_connection())
         try:
             raw = list_review_candidates(conn, limit=limit, offset=offset)
             has_more = False
@@ -600,9 +772,7 @@ class TaskLeaseClient:
                 continue
             snapshot = self._public_snapshot(item)
             intent = item["review_intent"]
-            if (intent.get("schema") not in {
-                        "bach.worker-result-review-intent.v1",
-                        "bach.worker-result-review-intent.external-attested.v1"}
+            if (intent.get("schema") not in REVIEW_INTENT_SCHEMAS
                     or intent.get("review_task_id") != snapshot["id"]
                     or intent.get("task_version") != snapshot["task_version"]
                     or intent.get("status") not in {"pending", "open"}):
@@ -758,6 +928,12 @@ class TaskLeaseClient:
             suffix = {"acquire": "", "read": "", "renew": "/renew", "release": "/release", "decompose": "/decompose", "update": "/update"}[name]
             status, data = self._http_request("GET" if name == "read" else "POST",
                                              f"/api/tasks/{task_id}/lease{suffix}", payload, headers)
+            if status == 422:
+                detail = data.get("detail") if isinstance(data, dict) else None
+                if detail == "Vollständiger Selbstcheck erforderlich" or (
+                        isinstance(detail, dict) and detail.get("code") == "self_check_required"):
+                    raise LeaseSelfCheckRequiredError(LeaseSelfCheckRequiredError.user_message) from None
+                raise LeaseRequestRejectedError(LeaseRequestRejectedError.user_message) from None
         else:
             conn = self._get_local_connection()
             try:
@@ -797,6 +973,53 @@ class TaskLeaseClient:
                 raise LeaseProtocolError("Ungültiges Task-Ergebnislimit im Readback")
         return {key: value for key, value in data.items()
                 if key not in {"claim_id", "claim_request_id", "claim_task_version"}}
+
+    def observe_owned_task(self, task_id, *, lease_id, fence, task_version):
+        """Read one current owned lease and its task without schema/claim writes.
+
+        Local Lead/isolated authority only; no HTTP or projection fallback, no
+        supplied connection, no grant cache and no replacement for a write CAS.
+        """
+        _identity(task_id, lease_id, fence)
+        _version(task_version, required=True)
+        if lease_id is None or fence is None:
+            raise LeaseProtocolError("Own-Beobachtung braucht Capability und Fence")
+        if self.mode != "local" or self._conn is not None:
+            raise LeaseProtocolError("Own-Beobachtung braucht eine eigene lokale Nur-Lese-Verbindung")
+        conn = None
+        try:
+            conn = self._get_local_observation_connection()
+            row, result = _observe_owned_task(conn, task_id, lease_id=lease_id,
+                                              fence=fence, task_version=task_version)
+        except (LeaseValidationError, TaskNotFound, ValueError, TypeError, KeyError):
+            raise LeaseProtocolError("Native Own-Beobachtung nicht bestätigt") from None
+        except sqlite3.DatabaseError:
+            raise LeaseConnectionError("Lokale Task-Authority nicht lesbar") from None
+        finally:
+            if conn is not None:
+                conn.close()
+        if result.http_status != 200:
+            self._raise_denied(task_id, result.payload)
+        data = result.payload
+        if (not isinstance(data, dict) or type(data.get("task_id")) is not int
+                or data["task_id"] != task_id):
+            raise LeaseProtocolError("Own-Beobachtung passt nicht zur angefragten Task")
+        view = self._holder_readback(data, task_id)
+        observed_at = _wire_time(view.server_now)
+        issued_at = _wire_time(view.issued_at)
+        expires_at = _wire_time(view.expires_at)
+        if (not view.own or not view.leased or view.legacy or view.status != "in_progress"
+                or view.fence != fence or view.task_version != task_version
+                or not issued_at <= observed_at < expires_at
+                or not isinstance(view.holder, dict)
+                or not all(isinstance(view.holder.get(key), str) and view.holder[key].strip()
+                           for key in ("worker_id", "host"))
+                or not isinstance(view.ttl_profile, str) or not view.ttl_profile):
+            raise LeaseProtocolError("Own-Beobachtung bestätigt keinen lebenden nativen Halter")
+        task = self._public_snapshot({**row, "task_version": data["task_version"]}, task_id)
+        if task.get("status") != view.status:
+            raise LeaseProtocolError("Task und Lease stammen nicht aus derselben Beobachtung")
+        return OwnedTaskObservation(task=task, lease=view)
 
     def task_snapshot(self, task_id):
         """Read canonical content and version together, without bearer capabilities."""
@@ -1175,10 +1398,20 @@ class TaskLeaseClient:
         _version(data.get("next_task_version"), required=True)
         return data
 
-    def task_candidates(self, *, limit=100, offset=0):
-        """Canonical pending/open/in-progress page; Acquire decides claimability."""
+    def task_candidates(self, *, limit=100, offset=0, include_ticket_lease_markers=False,
+                        _read_only=False):
+        """Canonical pending/open/in-progress page; Acquire decides claimability.
+
+        ``include_ticket_lease_markers=True`` keeps ticket-master lease markers
+        in a *local* inventory page (restart reconciliation must see an old
+        generation's lease/trace on them). Ordinary pickup never sets it.
+        """
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
             raise LeaseProtocolError("Ungültige Task-Seite")
+        if type(include_ticket_lease_markers) is not bool:
+            raise LeaseProtocolError("Ungültige Task-Seite")
+        if include_ticket_lease_markers and self.mode == "remote":
+            raise LeaseProtocolError("Marker-Inventar ist nur lokal verfügbar")
         if self.mode == "remote":
             from urllib.parse import urlencode
             query = urlencode({"status": "pending,in_progress", "limit": limit, "offset": offset})
@@ -1186,24 +1419,15 @@ class TaskLeaseClient:
             if status != 200:
                 self._raise_denied(0, data)
         else:
-            conn = self._get_local_connection()
+            conn = (self._get_local_observation_connection() if _read_only else self._get_local_connection())
             try:
-                ensure_task_lease_schema(conn)
-                where = "LOWER(TRIM(status)) IN ('pending', 'open', 'in_progress', 'progress')"
+                if not _read_only:
+                    ensure_task_lease_schema(conn)
+                predicates = self._task_candidate_predicates(conn)
+                where = (predicates["selector_including_ticket_markers"]
+                         if include_ticket_lease_markers else predicates["selector"])
+                columns = predicates["columns"]
                 # Legacy isolated schemas need not have created_at.
-                columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
-                # Review metadata is never a positive authority here. The
-                # reserved marker and raw intent relation are exclusion-only,
-                # so damaged review jobs cannot leak into ordinary pickup.
-                if "source" in columns:
-                    where += " AND COALESCE(source, '') NOT LIKE 'worker-result-review:v1:%'"
-                intent_table = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' "
-                    "AND name='worker_result_review_intents'"
-                ).fetchone() is not None
-                if intent_table:
-                    where += " AND NOT EXISTS (SELECT 1 FROM worker_result_review_intents r " \
-                             "WHERE r.review_task_id=tasks.id)"
                 total = conn.execute(f"SELECT COUNT(*) FROM tasks WHERE {where}").fetchone()[0]
                 order = ("CASE UPPER(TRIM(priority)) "
                          "WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN '1' THEN 1 WHEN 'HIGH' THEN 1 WHEN 'HOCH' THEN 1 WHEN 'KRITISCH' THEN 1 "
@@ -1240,12 +1464,101 @@ class TaskLeaseClient:
             # from a title, category, source, or remote metadata.
             tasks = [item for item in tasks if not (
                 (type(item.get("source")) is str
-                 and item["source"].startswith("worker-result-review:v1:"))
+                 and (item["source"].startswith("worker-result-review:v1:")
+                      or (item["source"].startswith("ticket:")
+                          and item["source"].endswith(":ticket-master"))))
                 or isinstance(item.get("review_intent"), dict)
                 or item.get("category") == "worker-review")]
         if len({item["id"] for item in tasks}) != len(tasks):
             raise LeaseProtocolError("Doppelte Task in kanonischer Seite")
         return {"tasks": tasks, "total": data["total"], "has_more": data["has_more"], "offset": offset}
+
+    @staticmethod
+    def _task_candidate_predicates(conn):
+        """Return the canonical queue scope and marker predicates for local reads.
+
+        Keep this predicate shared by worker pages and the body-free inventory
+        summary so source-marker rules cannot drift between those projections.
+        """
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+        open_scope = "LOWER(TRIM(status)) IN ('pending', 'open', 'in_progress', 'progress')"
+        pending_scope = "LOWER(TRIM(status)) IN ('pending', 'open')"
+        in_progress_scope = "LOWER(TRIM(status)) IN ('in_progress', 'progress')"
+        review_terms = []
+        ticket_marker = "0"
+        if "source" in columns:
+            review_terms.append("COALESCE(source, '') LIKE 'worker-result-review:v1:%'")
+            ticket_marker = "COALESCE(source, '') LIKE 'ticket:%:ticket-master'"
+        intent_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='worker_result_review_intents'"
+        ).fetchone() is not None
+        if intent_table:
+            review_terms.append(
+                "EXISTS (SELECT 1 FROM worker_result_review_intents r "
+                "WHERE r.review_task_id=tasks.id)"
+            )
+        review_entry = "(" + " OR ".join(review_terms) + ")" if review_terms else "0"
+        selector_including_ticket_markers = f"({open_scope}) AND NOT ({review_entry})"
+        # Ticket-master markers are cross-host claim locks, not worker tasks.
+        # Only the local reconciliation inventory includes them; review entries
+        # remain excluded in both modes.
+        selector_row = f"NOT ({review_entry}) AND NOT ({ticket_marker})"
+        selector = f"({open_scope}) AND ({selector_row})"
+        return {
+            "open_scope": open_scope,
+            "pending_scope": pending_scope,
+            "in_progress_scope": in_progress_scope,
+            "selector": selector,
+            "selector_including_ticket_markers": selector_including_ticket_markers,
+            "selector_row": selector_row,
+            "review_entry": review_entry,
+            "ticket_marker": ticket_marker,
+            "columns": columns,
+        }
+
+    def task_inventory_summary(self):
+        """Return a local, read-only count snapshot using the worker queue scope.
+
+        Counts describe the selector's status/source universe, not tasks that
+        will pass dynamic slot policy or receive a lease. No task rows are
+        returned, and remote or caller-owned connections cannot supply this
+        authority.
+        """
+        if self.mode != "local" or self._conn is not None:
+            raise LeaseProtocolError("Task-Inventar braucht die lokale Lead-Datenbank")
+        conn = self._get_local_observation_connection()
+        try:
+            conn.execute("BEGIN")
+            predicates = self._task_candidate_predicates(conn)
+            selector_row = predicates["selector_row"]
+            review_entry = predicates["review_entry"]
+            ticket_marker = predicates["ticket_marker"]
+            row = conn.execute(
+                "SELECT COUNT(*) AS open_total, "
+                f"COALESCE(SUM(CASE WHEN ({selector_row}) THEN 1 ELSE 0 END), 0) AS selector_candidates, "
+                f"COALESCE(SUM(CASE WHEN ({selector_row}) AND ({predicates['pending_scope']}) THEN 1 ELSE 0 END), 0) AS selector_pending, "
+                f"COALESCE(SUM(CASE WHEN ({selector_row}) AND ({predicates['in_progress_scope']}) THEN 1 ELSE 0 END), 0) AS selector_in_progress, "
+                f"COALESCE(SUM(CASE WHEN NOT ({review_entry}) AND ({ticket_marker}) THEN 1 ELSE 0 END), 0) AS ticket_lease_markers, "
+                f"COALESCE(SUM(CASE WHEN ({review_entry}) THEN 1 ELSE 0 END), 0) AS review_entries "
+                f"FROM tasks WHERE {predicates['open_scope']}"
+            ).fetchone()
+            observed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            summary = {
+                "schema": "bach.worker-task-inventory.v1",
+                "observed_at": observed_at,
+                "open_total": int(row["open_total"]),
+                "selector_candidates": int(row["selector_candidates"]),
+                "selector_pending": int(row["selector_pending"]),
+                "selector_in_progress": int(row["selector_in_progress"]),
+                "ticket_lease_markers": int(row["ticket_lease_markers"]),
+                "review_entries": int(row["review_entries"]),
+            }
+            return summary
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
+            conn.close()
 
     def _grant(self, data, *, worker_id=None, host=None, lease_id=None, fence=None,
                task_version=None, result_generation=None, receive_time):
@@ -1265,7 +1578,9 @@ class TaskLeaseClient:
             raise LeaseProtocolError("Lease-ACK stimmt nicht mit der Workergeneration überein")
         ack = LeaseAck(**{key: data[key] for key in required},
                        replayed=data.get("replayed") is True, local_receive_time=receive_time,
-                       result_generation=generation)
+                       result_generation=generation,
+                       resume_after_429=data.get("resume_after_429") is True,
+                       cooldown_scope_id=data.get("cooldown_scope_id"))
         self._held[ack.task_id] = ack
         return ack
 
@@ -1359,6 +1674,16 @@ class TaskLeaseClient:
         headers = {"X-Lease-Id": lease_id} if lease_id else None
         body = {"lease_id": lease_id} if self.mode == "local" else None
         data = self._call("read", task_id, body, config=config, now=now, headers=headers)
+        if type(data.get("leased")) is not bool or type(data.get("fence")) is not int or data["fence"] < 0:
+            raise LeaseProtocolError("Ungültiger Lease-Readback")
+        _version(data.get("task_version"))
+        return LeaseHolderView(task_id=task_id, status=data.get("status"), leased=data["leased"],
+            fence=data["fence"], legacy=data.get("legacy") is True, server_now=data["server_now"],
+            holder=data.get("holder"), issued_at=data.get("issued_at"), expires_at=data.get("expires_at"),
+            ttl_profile=data.get("ttl_profile"), own=data.get("own") is True, task_version=data.get("task_version"))
+
+    @staticmethod
+    def _holder_readback(data, task_id):
         if type(data.get("leased")) is not bool or type(data.get("fence")) is not int or data["fence"] < 0:
             raise LeaseProtocolError("Ungültiger Lease-Readback")
         _version(data.get("task_version"))
@@ -1531,18 +1856,21 @@ class TaskLeaseClient:
         return {"schema": SCHEMA, "task_id": task_id, "events": events,
                 "count": len(events), "limit": limit, "offset": offset}
 
-    def submit_result(self, task_id, *, lease_id, fence, task_version, generation, result,
+    def submit_result(self, task_id, *, lease_id, fence, task_version, generation, result, cooldown_scope_id=None,
                       config=None, now=None, _review_binding=None, _project_binding=None):
         from .task_result_service import validate_submission
         _identity(task_id, lease_id, fence)
         _version(task_version, required=True)
+        payload = {"generation": generation, "result": result}
+        if cooldown_scope_id is not None:
+            payload["cooldown_scope_id"] = cooldown_scope_id
         try:
-            _, _, digest = validate_submission({"generation": generation, "result": result})
+            _, _, digest = validate_submission(payload)
         except ValueError as exc:
             raise LeaseProtocolError(str(exc)) from None
         data = self._call("release", task_id, {
             "lease_id": lease_id, "fence": fence, "task_version": task_version,
-            "outcome": "review", "worker_result": {"generation": generation, "result": result},
+            "outcome": "review", "worker_result": payload,
             **({"_review_binding": _review_binding} if _review_binding is not None else {}),
             **({"_project_binding": _project_binding} if _project_binding is not None else {}),
         }, config=config, now=now)
@@ -1555,6 +1883,7 @@ class TaskLeaseClient:
                 or type(record.get("fence")) is not int or record["fence"] != fence
                 or record.get("generation") != generation or record.get("task_version") != task_version
                 or record.get("result_sha256") != digest or record.get("result") != result
+                or record.get("cooldown_scope_id") != cooldown_scope_id
                 or record.get("accepted") is not False
                 or type(record.get("submission_event_id")) is not int
                 or type(record.get("status_revision")) is not int
@@ -1607,6 +1936,10 @@ class TaskLeaseClient:
                 or len(set(ids)) != len(ids) or type(data.get("created_count")) is not int
                 or data["created_count"] != len(ids)):
             raise LeaseProtocolError("Zerlegungs-ACK passt nicht zur Anfrage")
+        reused = data.get("reused_ids", [])  # absent on older authorities: nothing reused
+        if (not isinstance(reused, list) or len(set(reused)) != len(reused)
+                or any(type(i) is not int or i not in ids for i in reused)):
+            raise LeaseProtocolError("Zerlegungs-ACK passt nicht zur Anfrage")
         version = _version(data.get("task_version"), required=True)
         if version == task_version:
             raise LeaseProtocolError("Zerlegungs-ACK hat keine neue Inhaltsversion")
@@ -1615,7 +1948,8 @@ class TaskLeaseClient:
             self._held.pop(task_id, None)
         elif previous:
             self._held[task_id] = replace(previous, task_version=version)
-        return LeaseDecomposeAck(task_id, tuple(ids), len(ids), close_parent, fence, version, data["server_now"])
+        return LeaseDecomposeAck(task_id, tuple(ids), len(ids), close_parent, fence, version, data["server_now"],
+                                 tuple(reused))
 
     def _raise_denied(self, task_id, payload):
         raw_reason = payload.get("reason") if isinstance(payload, dict) else None
@@ -1637,6 +1971,21 @@ class TaskLeaseClient:
                     safe_payload["until"] = _format_denial_utc(until)
             else:
                 safe_payload["server_now"] = _format_denial_utc(server_now)
+
+        if reason == "not_claimable":
+            # Observation only: preserve the finite cause while never relaying
+            # arbitrary dependency tokens, task text, or lease material.
+            status = payload.get("status")
+            if type(status) is str and status in {
+                    "pending", "open", "in_progress", "review", "blocked",
+                    "done", "cancelled", "canceled", "closed", "failed"}:
+                safe_payload["status"] = status
+            blocked_by = payload.get("blocked_by")
+            if isinstance(blocked_by, dict):
+                blocks = {field: isinstance(blocked_by.get(field), list) and bool(blocked_by[field])
+                          for field in ("invalid", "missing", "unfinished")}
+                if any(blocks.values()):
+                    safe_payload["dependency_blocks"] = blocks
 
         classes = {"stale_fence": LeaseStaleFenceError, "expired": LeaseExpiredError,
                    "max_total_reached": LeaseMaxTotalReachedError}
@@ -1693,6 +2042,7 @@ class TaskResultServiceClient(TaskLeaseClient):
     _call = _deny_general_task_api
     _acquire_native_creator = _deny_general_task_api
     task_snapshot = _deny_general_task_api
+    observe_owned_task = _deny_general_task_api
     task_capabilities = _deny_general_task_api
     task_correction_context = _deny_general_task_api
     task_candidates = _deny_general_task_api

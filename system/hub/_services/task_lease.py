@@ -11,7 +11,7 @@ Grundsätze (Vertrag §3-§11):
   stabile ``tasks.id``.
 * **Serverzeit.** Der Lead bestimmt alle Zeitpunkte (UTC) und das TTL-Profil.
   Jede Antwort trägt ``server_now``.
-* **Atomar.** Jede Operation läuft in einer eigenen ``BEGIN IMMEDIATE``-
+* **Atomar.** Jede Mutation läuft in einer eigenen ``BEGIN IMMEDIATE``-
   Transaktion. Prüfung und Schreiben erfolgen unter derselben Schreibsperre;
   der abschließende UPDATE prüft Fence bzw. Vorzustand zusätzlich im WHERE.
 * **Fencing.** ``claim_fence`` steigt bei jedem erfolgreichen Acquire um 1
@@ -33,6 +33,7 @@ import json
 import os
 import re
 import sqlite3
+import unicodedata
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -42,6 +43,7 @@ from typing import Any
 try:
     from hub._services.task_schema import (
         ensure_task_claim_columns,
+        ensure_task_creation_origin,
         ensure_task_result_contract_columns,
         ensure_task_slot_columns,
         inspect_task_dependencies,
@@ -49,6 +51,7 @@ try:
 except ImportError:  # pragma: no cover - Paketimport aus system/hub
     from .task_schema import (
         ensure_task_claim_columns,
+        ensure_task_creation_origin,
         ensure_task_result_contract_columns,
         ensure_task_slot_columns,
         inspect_task_dependencies,
@@ -78,6 +81,30 @@ XL_MIN_ESTIMATED_MINUTES = 480
 
 CLAIMABLE_STATUSES = frozenset({"pending", "open"})
 TERMINAL_STATUSES = frozenset({"done", "completed", "cancelled", "blocked"})
+# Subtask idempotency (#2660): only open siblings are reused; done or cancelled ones never count.
+_CLOSED_CHILD_STATUSES = frozenset({"done", "completed", "cancelled"})
+_DECOMPOSE_NOTE = re.compile(
+    r"\[(?:In \d+ Teilaufgaben zerlegt|Teilaufgabe bereits offen, nicht erneut angelegt): \[([0-9, ]*)\]\]")
+
+
+def _normalized_title(title: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", title).casefold().split())
+
+
+def _open_children_by_title(conn: sqlite3.Connection, parent: Mapping[str, Any]) -> dict[str, int]:
+    """Open subtasks named in the parent's decomposition notes, keyed by normalized title."""
+    ids = sorted({int(value) for match in _DECOMPOSE_NOTE.finditer(parent.get("description") or "")
+                  for value in match.group(1).replace(" ", "").split(",") if value})
+    if not ids:
+        return {}
+    rows = conn.execute(
+        f"SELECT id, title, status FROM tasks WHERE id IN ({','.join('?' * len(ids))}) ORDER BY id", ids,
+    ).fetchall()
+    children = {}
+    for row in rows:
+        if row[2] not in _CLOSED_CHILD_STATUSES and isinstance(row[1], str):
+            children.setdefault(_normalized_title(row[1]), row[0])
+    return children
 RELEASE_OUTCOMES = {"return": "pending", "done": "done", "blocked": "blocked", "review": "review"}
 
 #: Additive Lease-Spalten (Vertrag §4 + §11.1). Keine Daten werden umgeschrieben.
@@ -272,6 +299,7 @@ def ensure_task_lease_schema(conn: sqlite3.Connection) -> None:
         ensure_task_claim_columns(conn)
         ensure_task_slot_columns(conn)
         ensure_task_result_contract_columns(conn)
+        ensure_task_creation_origin(conn)
         existing = _columns(conn)
         if not {"id", "status"} <= existing:
             raise RuntimeError("tasks-Tabelle mit id/status fehlt")
@@ -387,7 +415,43 @@ def _validate_task_version(value: Any, *, required: bool = False) -> str | None:
     return value
 
 
-def _ack(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+def resume_after_429(conn, task_id, fence):
+    """An ordinary return does not consume a cooldown before result submission."""
+    if fence <= 1:
+        return False
+    from .worker_rate_limit_cooldown import OPENROUTER_429_RETURN_REASON
+
+    row = conn.execute(
+        """SELECT json_extract(new_value, '$.outcome') FROM task_history
+           WHERE task_id=? AND action='lease_release'
+             AND CASE WHEN json_valid(new_value) THEN
+                 json_type(new_value, '$.fence')='integer'
+                 AND json_extract(new_value, '$.fence') BETWEEN 1 AND ?
+                 AND (json_extract(new_value, '$.outcome') IN ('review', 'done')
+                      OR (json_extract(new_value, '$.outcome')='return'
+                          AND json_extract(new_value, '$.note')=?))
+             END
+           ORDER BY id DESC LIMIT 1""",
+        (task_id, fence - 1, OPENROUTER_429_RETURN_REASON),
+    ).fetchone()
+    return row is not None and row[0] == "return"
+
+
+def _cooldown_scope_id(lease_id):
+    return hashlib.sha256(f"bach:cooldown-chat:{lease_id}".encode()).hexdigest()
+
+
+def cooldown_scope_for_lease(conn, task_id, lease_id, fence):
+    """Scope a result submission by this lease holder must carry, or None.
+
+    Same derivation as the grant ack; release still verifies it under the fence.
+    Lets the holder-run CLI (no ack at hand) satisfy the post-429 binding.
+    """
+    return _cooldown_scope_id(lease_id) if resume_after_429(conn, task_id, fence) else None
+
+
+def _ack(conn, row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+    resumed = resume_after_429(conn, row["id"], int(row["claim_fence"]))
     return {
         "granted": True,
         "task_id": row["id"],
@@ -401,6 +465,8 @@ def _ack(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
         "server_now": _fmt(now),
         "task_version": row.get("claim_task_version"),
         "result_generation": row.get("claim_result_generation"),
+        "resume_after_429": resumed,
+        **({"cooldown_scope_id": _cooldown_scope_id(row["claim_id"])} if resumed else {}),
     }
 
 
@@ -591,7 +657,7 @@ def _acquire_lease(conn: sqlite3.Connection, task_id: int, *, worker_id: str, ho
                     return _deny(task_id, "stale_task_version", now)
                 if row.get("claim_result_generation") != result_generation:
                     return _deny(task_id, "conflict", now)
-                return LeaseResult(_ack(row, now) | {"replayed": True})
+                return LeaseResult(_ack(conn, row, now) | {"replayed": True})
             conn.rollback()
             reason = "already_held_by_caller" if row.get("claimed_by") == worker_id else "held"
             return _deny(task_id, reason, now, holder=_holder_view(row, state),
@@ -672,7 +738,7 @@ def _acquire_lease(conn: sqlite3.Connection, task_id: int, *, worker_id: str, ho
             "requested_profile": (ttl_profile or cfg.default_profile).upper(),
             "took_over": state["kind"], "device": device,
         }, old_value=status)
-        ack = _ack(_row(conn, task_id) or {}, now)
+        ack = _ack(conn, _row(conn, task_id) or {}, now)
         conn.commit()
     except BaseException:
         if conn.in_transaction:
@@ -681,16 +747,8 @@ def _acquire_lease(conn: sqlite3.Connection, task_id: int, *, worker_id: str, ho
     return LeaseResult(ack)
 
 
-def read_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str | None = None,
-               config: LeaseConfig | None = None, now: datetime | None = None) -> LeaseResult:
-    """Vertrag §5.2. Holder-Ansicht ohne lease_id; ``own`` nur bei passender lease_id."""
-    cfg = config or LeaseConfig.from_env()
-    task_id = _validate_task_id(task_id)
-    ensure_task_lease_schema(conn)
-    now = now or _utcnow()
-    row = _row(conn, task_id)
-    if row is None:
-        raise TaskNotFound(task_id)
+def _lease_read_payload(task_id, row, now, cfg, lease_id=None):
+    """Serialize the same public holder view for reads and own observations."""
     state = _lease_state(row, now, cfg)
     payload: dict[str, Any] = {
         "task_id": task_id,
@@ -710,7 +768,58 @@ def read_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str | None =
         })
         if lease_id and state["kind"] == "lease" and lease_id == row.get("claim_id"):
             payload["own"] = True
-    return LeaseResult(payload)
+    return payload
+
+
+def read_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str | None = None,
+               config: LeaseConfig | None = None, now: datetime | None = None) -> LeaseResult:
+    """Vertrag §5.2. Holder-Ansicht ohne lease_id; own nur bei passender lease_id."""
+    cfg = config or LeaseConfig.from_env()
+    task_id = _validate_task_id(task_id)
+    ensure_task_lease_schema(conn)
+    now = now or _utcnow()
+    row = _row(conn, task_id)
+    if row is None:
+        raise TaskNotFound(task_id)
+    return LeaseResult(_lease_read_payload(task_id, row, now, cfg, lease_id))
+
+
+def _observe_owned_task(conn, task_id, *, lease_id, fence, task_version):
+    """SDK-only observation of an existing authority, never a grant or migration.
+
+    The SDK supplies its fresh mode=ro connection. A deferred read transaction
+    keeps the schema check and one holder/content row in the same snapshot.
+    """
+    task_id = _validate_task_id(task_id)
+    lease_id, fence = _validate_lease_ref(lease_id, fence)
+    _validate_task_version(task_version, required=True)
+    if conn.in_transaction or conn.execute("PRAGMA query_only").fetchone()[0] != 1:
+        raise LeaseValidationError("Own-Beobachtung braucht eine frische Nur-Lese-Verbindung")
+    cfg = LeaseConfig.from_env()
+    conn.execute("BEGIN")
+    try:
+        table = conn.execute(
+            "SELECT type FROM main.sqlite_master WHERE name = 'tasks'"
+        ).fetchone()
+        columns = {row[1]: row for row in conn.execute("PRAGMA main.table_info(tasks)")}
+        required = {"id", "status", "claimed_by", "claimed_at"} | {
+            name for name, _declaration in LEASE_COLUMNS
+        }
+        if (not table or table[0] != "table" or not required <= columns.keys()
+                or str(columns["id"][2]).upper() != "INTEGER"
+                or [name for name, col in columns.items() if col[5]] != ["id"]):
+            raise LeaseValidationError("Vollständiges natives Task-Lease-Schema erforderlich")
+        now = _utcnow()
+        row, reason = _load_for_holder(conn, task_id, lease_id, fence, now, cfg, task_version)
+        if reason:
+            return None, _deny(task_id, reason, now)
+        # SQLite's dynamic typing must not weaken the holder's exact fence.
+        if type(row.get("claim_fence")) is not int or row["claim_fence"] != fence:
+            raise LeaseValidationError("Ungültiger nativer Lease-Fence")
+        payload = _lease_read_payload(task_id, row, now, cfg, lease_id)
+        return row, LeaseResult(payload)
+    finally:
+        conn.rollback()
 
 
 def read_worker_leases(conn: sqlite3.Connection, worker_id: str, *,
@@ -739,7 +848,7 @@ def read_worker_leases(conn: sqlite3.Connection, worker_id: str, *,
 
 
 def _load_for_holder(conn, task_id, lease_id, fence, now, cfg, task_version=None):
-    """Gemeinsame Prüfung für renew/release unter Schreibsperre."""
+    """Gemeinsame Halterprüfung; mutierende Aufrufer halten die Schreibsperre."""
     row = _row(conn, task_id)
     if row is None:
         raise TaskNotFound(task_id)
@@ -794,7 +903,7 @@ def renew_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fence:
             return _deny(task_id, "stale_fence", now)
         _history(conn, task_id, "lease_renew", row.get("claimed_by") or "unknown", now,
                  {"fence": fence, "expires_at": new_expires})
-        ack = _ack(_row(conn, task_id) or {}, now)
+        ack = _ack(conn, _row(conn, task_id) or {}, now)
         conn.commit()
     except BaseException:
         if conn.in_transaction:
@@ -883,6 +992,11 @@ def release_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fenc
             return _deny(task_id, "completion_guard", now,
                          detail="Native Worker geben ihr generationgebundenes Ergebnis zur getrennten Review-Abnahme ab")
         if worker_result is not None:
+            resume = resume_after_429(conn, task_id, fence)
+            expected_scope = _cooldown_scope_id(lease_id) if resume else None
+            if worker_result.get("cooldown_scope_id") != expected_scope:
+                conn.rollback()
+                return _deny(task_id, "completion_guard", now, detail="429-Session-Scope fehlt oder ist ungültig")
             from .worker_result_review import review_task_marker, validate_review_release
             if review_task_marker(conn, task_id) and not validate_review_release(
                     conn, row, worker_result, _review_binding):
@@ -890,13 +1004,16 @@ def release_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fenc
                 return _deny(task_id, "completion_guard", now,
                              detail="Review-Abgabe hat keinen aktuellen privaten Ziel- und Ausführungsbeleg")
         if worker_result is not None:
-            from .task_result_service import (WorkerSelfCheckRequired, insert_submission,
+            from .task_result_service import (CooldownResultUnchanged, WorkerSelfCheckRequired, insert_submission,
                                               result_reference)
             try:
                 submitted = insert_submission(
                     conn, row, worker_result, worker=worker, now=_local_naive(now),
                     max_chars=row.get("result_max_chars"),
                 )
+            except CooldownResultUnchanged as exc:
+                conn.rollback()
+                return _deny(task_id, "completion_guard", now, detail=str(exc))
             except WorkerSelfCheckRequired:
                 raise LeaseSelfCheckRequired("Vollständiger Selbstcheck erforderlich") from None
             except ValueError as exc:
@@ -906,7 +1023,8 @@ def release_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fenc
         try:
             apply_task_field_changes(conn, task_id, row, {"status": new_status},
                                      changed_by=worker, allow_reopen=True,
-                                     lease_authorized=True)
+                                     lease_authorized=True,
+                                     block_reason=f"lease_release: {note or outcome}")
         except (ValueError, GateReopenBlocked) as exc:  # z. B. Abschluss-Guard "Codeänderungen ohne PR"
             conn.rollback()
             return _deny(task_id, "completion_guard", now, detail=str(exc))
@@ -923,6 +1041,8 @@ def release_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fenc
         receipt = None
         if submitted is not None:
             from .task_result_service import prepare_submission_receipt
+            if expected_scope is not None:
+                submitted["cooldown_scope_id"] = expected_scope
             receipt = prepare_submission_receipt(conn, submitted)
             release_detail["submission_receipt"] = receipt
         event_id = _history(conn, task_id, "lease_release", worker, now,
@@ -1003,7 +1123,8 @@ def reclaim_unresolved_lease(conn: sqlite3.Connection, task_id: int, *, operator
             conn.rollback()
             return _deny(task_id, "no_unresolved_trace", now)
         apply_task_field_changes(conn, task_id, row, {"status": "blocked"},
-                                 changed_by=operator, lease_authorized=True)
+                                 changed_by=operator, lease_authorized=True,
+                                 block_reason=f"reclaim-unresolved (unklärbarer Werkzeug-Trace): {reason}")
         assignments = ", ".join(f"{name} = NULL" for name in _CLEARED_ON_RELEASE)
         cursor = conn.execute(
             f"UPDATE tasks SET {assignments} WHERE id = ? AND claim_id = ? AND claim_fence = ?",
@@ -1105,6 +1226,22 @@ def update_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fence
     return LeaseResult(payload)
 
 
+def _decomposition_request_digest(subtasks, close_parent, sequential):
+    """Correlate a native decomposition retry without storing request text."""
+    if (not isinstance(subtasks, list) or not 1 <= len(subtasks) <= 100
+            or type(close_parent) is not bool or type(sequential) is not bool
+            or any(not isinstance(item, dict) or not isinstance(item.get("title"), str)
+                   or not item["title"].strip() for item in subtasks)):
+        return None
+    normalized = [{**item, "title": item["title"].strip()} for item in subtasks]
+    try:
+        raw = json.dumps({"subtasks": normalized, "close_parent": close_parent,
+                          "sequential": sequential}, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def decompose_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fence: int,
                     task_version: str, subtasks: list[dict[str, Any]], close_parent: bool = True,
                     sequential: bool = False, config: LeaseConfig | None = None,
@@ -1163,7 +1300,14 @@ def decompose_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fe
             conn.rollback()
             return _deny(task_id, "completion_guard", now, detail="Native Zerlegung darf den Parent nicht als Done abschließen")
         created = []
+        reused = []
+        open_children = _open_children_by_title(conn, parent)
         for item in normalized:
+            existing = open_children.get(_normalized_title(item["title"]))
+            if existing is not None and existing not in created:
+                created.append(existing)
+                reused.append(existing)
+                continue
             dependency = item.get("depends_on") or (str(created[-1]) if sequential and created else "")
             dependencies = inspect_task_dependencies(conn, dependency)
             if dependencies["missing"] or dependencies["invalid"]:
@@ -1171,8 +1315,8 @@ def decompose_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fe
             cursor = conn.execute(
                 """INSERT INTO tasks (title, description, priority, category, assigned_to,
                                       depends_on, created_by, required_model, assigned_slot,
-                                      result_max_chars, status, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+                                      result_max_chars, creation_origin, status, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'worker', 'pending', ?, ?)""",
                 (item["title"], item.get("description", ""), item.get("priority") or parent.get("priority") or "P3",
                  item.get("category") or parent.get("category") or "",
                  item.get("assigned_to") or parent.get("assigned_to") or "bach", dependency,
@@ -1183,9 +1327,12 @@ def decompose_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fe
                  _local_naive(now), _local_naive(now)),
             )
             created.append(cursor.lastrowid)
-        changes = {"description": (parent.get("description") or "") +
-                   f"\n[In {len(created)} Teilaufgaben zerlegt: {created}]"}
-        if parent.get("needs_split"):
+        new_ids = [value for value in created if value not in reused]
+        notes = f"\n[In {len(new_ids)} Teilaufgaben zerlegt: {new_ids}]" if new_ids else ""
+        if reused:
+            notes += f"\n[Teilaufgabe bereits offen, nicht erneut angelegt: {reused}]"
+        changes = {"description": (parent.get("description") or "") + notes}
+        if parent.get("needs_split") and new_ids:
             changes["needs_split"] = 0
         if close_parent:
             changes["status"] = "done"
@@ -1213,9 +1360,12 @@ def decompose_lease(conn: sqlite3.Connection, task_id: int, *, lease_id: str, fe
             conn.rollback()
             return _deny(task_id, "stale_fence", now)
         _history(conn, task_id, "lease_decompose", parent.get("claimed_by") or "lease-holder", now,
-                 {"fence": fence, "created_ids": created, "parent_closed": close_parent,
-                  "previous_task_version": task_version, "task_version": version})
-        payload = {"decomposed": True, "task_id": task_id, "created_ids": created,
+                 {"fence": fence, "created_ids": created, "reused_ids": reused, "parent_closed": close_parent,
+                  "previous_task_version": task_version, "task_version": version,
+                  "request_sha256": _decomposition_request_digest(normalized, close_parent, sequential),
+                  "child_task_versions": {str(child_id): task_content_version(_row(conn, child_id))
+                                          for child_id in created}})
+        payload = {"decomposed": True, "task_id": task_id, "created_ids": created, "reused_ids": reused,
                    "created_count": len(created), "parent_closed": close_parent,
                    "fence": fence, "task_version": version, "server_now": _fmt(now)}
         conn.commit()

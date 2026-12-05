@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS devices (
 """
 
 BROWSER_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+MAX_BROWSER_SESSIONS_PER_DEVICE = 64
 
 BROWSER_SESSIONS_TABLE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS browser_sessions (
@@ -63,6 +64,11 @@ CREATE TABLE IF NOT EXISTS browser_sessions (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     expires_at TEXT NOT NULL
 );
+"""
+
+BROWSER_SESSIONS_INDEX_SCHEMA = """
+CREATE INDEX IF NOT EXISTS idx_browser_sessions_expires_at
+ON browser_sessions(expires_at);
 """
 
 
@@ -81,6 +87,7 @@ def init_devices_db(connection: sqlite3.Connection | None = None) -> None:
     try:
         connection.execute(DEVICES_TABLE_SCHEMA)
         connection.execute(BROWSER_SESSIONS_TABLE_SCHEMA)
+        connection.execute(BROWSER_SESSIONS_INDEX_SCHEMA)
         connection.commit()
     finally:
         if close_after:
@@ -325,14 +332,16 @@ def validate_token(token: str, connection: sqlite3.Connection | None = None) -> 
             return None
 
         device_id = row["id"] if hasattr(row, "keys") else row[0]
+        prev_seen = row["last_seen_at"] if hasattr(row, "keys") else row[5]
         from datetime import datetime, timezone
 
         now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        connection.execute(
-            "UPDATE devices SET last_seen_at = ? WHERE id = ?",
-            (now_ts, device_id),
-        )
-        connection.commit()
+        if prev_seen != now_ts:
+            connection.execute(
+                "UPDATE devices SET last_seen_at = ? WHERE id = ?",
+                (now_ts, device_id),
+            )
+            connection.commit()
 
         if isinstance(row, sqlite3.Row) or hasattr(row, "keys"):
             res = dict(row)
@@ -350,6 +359,28 @@ def validate_token(token: str, connection: sqlite3.Connection | None = None) -> 
     finally:
         if close_after:
             connection.close()
+
+
+def _prune_browser_sessions(connection: sqlite3.Connection, device_id: int) -> None:
+    """Delete expired browser sessions and bound active sessions per device."""
+    connection.execute(
+        "DELETE FROM browser_sessions WHERE expires_at <= CURRENT_TIMESTAMP"
+    )
+    keep_prior = max(0, int(MAX_BROWSER_SESSIONS_PER_DEVICE) - 1)
+    connection.execute(
+        """
+        DELETE FROM browser_sessions
+        WHERE device_id = ?
+          AND session_hash NOT IN (
+              SELECT session_hash
+              FROM browser_sessions
+              WHERE device_id = ?
+              ORDER BY expires_at DESC, created_at DESC, rowid DESC
+              LIMIT ?
+          )
+        """,
+        (device_id, device_id, keep_prior),
+    )
 
 
 def create_browser_session(
@@ -377,9 +408,7 @@ def create_browser_session(
         ).fetchone()
         if not active:
             return None
-        connection.execute(
-            "DELETE FROM browser_sessions WHERE expires_at <= CURRENT_TIMESTAMP"
-        )
+        _prune_browser_sessions(connection, int(device["id"]))
         connection.execute(
             "INSERT INTO browser_sessions (session_hash, device_id, expires_at) "
             "VALUES (?, ?, ?)",
@@ -486,9 +515,7 @@ def create_browser_session_for_device_id(
             "%Y-%m-%d %H:%M:%S"
         )
         session_token = secrets.token_urlsafe(32)
-        connection.execute(
-            "DELETE FROM browser_sessions WHERE expires_at <= CURRENT_TIMESTAMP"
-        )
+        _prune_browser_sessions(connection, int(device["id"]))
         connection.execute(
             "INSERT INTO browser_sessions (session_hash, device_id, expires_at) "
             "VALUES (?, ?, ?)",

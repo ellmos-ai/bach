@@ -25,6 +25,8 @@ from typing import Dict, List, Optional, Tuple
 from .base import BaseHandler
 
 
+from hub._services.ocean_stack_bridge import deprecated_legacy_bach
+@deprecated_legacy_bach("receipt-validator")
 class TuevHandler(BaseHandler):
     """Handler fuer bach tuev - Workflow-TUeV"""
 
@@ -395,6 +397,10 @@ class UsecaseHandler(BaseHandler):
                     continue
                 seen.add(normalized)
                 candidates.append(self.base_path / variant)
+                lowered = normalized.lower()
+                if lowered != normalized and lowered not in seen:
+                    seen.add(lowered)
+                    candidates.append(self.base_path / Path(lowered))
 
         add_candidate(row["workflow_path"])
 

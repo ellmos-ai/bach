@@ -32,6 +32,7 @@ from hub._services.worker_completion_policy import (
     evaluate_current_result,
     reconcile_current_result,
 )
+from hub._services.worker_completion_contract import evaluate_contract, parse_contract
 from hub._services.worker_review_identity import KEY as IDENTITY_KEY
 from hub._services.chat import worker_write_guard
 from system.tests.test_task_lease_client import _init_db, _insert_task, mem_db
@@ -44,7 +45,7 @@ def _legacy_db():
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     _init_db(conn)
-    conn.execute("CREATE TABLE system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     conn.commit()
     return conn
 
@@ -105,6 +106,38 @@ def _self_check(*, complete=True, work="Konkrete Aufgabe vollständig bearbeitet
     return json.dumps({"schema": "bach.worker-self-check.v1", "complete": complete,
         "completed_work": work, "checks": checks if checks is not None else ["Ergebnis geprüft."],
         "remaining_required_work": remaining if remaining is not None else []}, ensure_ascii=False)
+
+
+def _text_contract(kind, text):
+    return json.dumps({"schema": "bach.worker-task-contract.v1",
+        "criteria": [{"kind": kind, "text": text}]}, ensure_ascii=False,
+        sort_keys=True, separators=(",", ":"))
+
+
+@pytest.mark.parametrize("kind", ["result_contains_text", "result_exact_text"])
+def test_text_contract_uses_literal_case_sensitive_unicode(kind):
+    from hub._services.worker_completion_contract import SCHEMA
+
+    raw = _text_contract(kind, "Größe äöü")
+    assert parse_contract(raw) == {"schema": SCHEMA,
+        "criteria": [{"kind": kind, "text": "Größe äöü"}]}
+    passing_result = "Vollständiges Ergebnis: Größe äöü" if kind == "result_contains_text" else "Größe äöü"
+    failing_result = "Größe äÖü" if kind == "result_contains_text" else "Größe äöü "
+    assert evaluate_contract(raw, result=passing_result, snapshot=None)["met"] is True
+    failed = evaluate_contract(raw, result=failing_result, snapshot=None)
+    assert failed["availability"] == "available"
+    assert failed["reason"] == "criterion_failed" and failed["criterion_index"] == 0
+    assert parse_contract(_text_contract(kind, "  \t")) is None
+    assert parse_contract(_text_contract(kind, "x" * 3001)) is None
+
+
+def test_text_contract_rejects_malformed_surrogates_and_requires_scope_for_git():
+    assert parse_contract('{"schema":"bach.worker-task-contract.v1","criteria":['
+        '{"kind":"result_exact_text","text":"\\ud800"}]}') is None
+    git_raw = _contract(12, include_readme_blob=True)
+    assert evaluate_contract(git_raw, result=RESULT_TEXT, snapshot=None)["reason"] == "contract_scope_unavailable"
+    assert parse_contract('{"schema":"bach.worker-task-contract.v1","criteria":['
+        '{"kind":[],"text":"x"}]}') is None
 
 
 @pytest.fixture
@@ -280,6 +313,56 @@ def _record_independent_review(world, *, status="approved", task_contract_met=No
     assert evidence["independent"] is True
     assert evidence["result_revision"] == world["target"]["result_revision"]
     return evidence
+
+
+def test_approved_review_cannot_waive_failed_text_criterion_and_requests_correction(
+        completion_world, monkeypatch):
+    from hub import worker_git
+    from hub._services.task_result_service import active_correction_request
+
+    world = completion_world(mode="balanced", contract_min_chars=None,
+        contract_json_override=_text_contract("result_contains_text", "erforderlicher Beleg"))
+    conn, task_id = world["conn"], world["task_id"]
+    monkeypatch.setattr(worker_git, "get_live_repo_root", lambda: world["tree"]["repo"])
+    monkeypatch.setattr(worker_git, "get_worktrees_dir", lambda: world["tree"]["worktrees"])
+    initial = evaluate_current_result(conn, task_id, **_paths(world))
+    assert initial["contract"]["reason"] == "criterion_failed"
+    assert initial["decision"]["state"] == "result_incomplete"
+
+    _record_independent_review(world, status="approved", task_contract_met=True,
+                               read_current_evidence=False)
+    assert read_result(conn, task_id)["status"] == "pending"
+    request = active_correction_request(conn, task_id)
+    assert request is not None and request["source_result_id"] == initial["result_id"]
+    assert "Textkriterium nicht" in request["correction_note"]
+    assert "Reviewbeleg mit konkreten Beobachtungen" not in request["correction_note"]
+    review_row = conn.execute("SELECT receipt,receipt_sha256 FROM worker_result_model_reviews "
+        "WHERE target_task_id=? AND target_result_id=?", (task_id, initial["result_id"])).fetchone()
+    assert review_row is not None
+    receipt = json.loads(review_row[0])
+    assert review._digest(receipt) == review_row[1]
+    assert receipt["status"] == "approved"
+    assert receipt["reviewer_asserted_task_contract_met"] is True
+    assert receipt["target_revision"] == initial["result_revision"]
+    decision_row = conn.execute("SELECT new_value FROM task_history WHERE task_id=? "
+        "AND action='worker_completion_decision'", (task_id,)).fetchone()
+    assert decision_row is not None
+    decision = json.loads(decision_row[0])["decision"]
+    assert decision["state"] == "correction_required"
+    assert decision["reason"] == "predeclared_text_criterion_failed"
+    assert decision["completion_allowed"] is False
+    assert conn.execute("SELECT COUNT(*) FROM worker_task_results WHERE task_id=? "
+        "AND accepted_by IS NOT NULL", (task_id,)).fetchone()[0] == 0
+
+
+def test_failed_text_criterion_without_current_review_remains_result_incomplete(completion_world):
+    world = completion_world(mode="balanced", contract_min_chars=None,
+        contract_json_override=_text_contract("result_exact_text", "exactly this"))
+    observed = evaluate_current_result(world["conn"], world["task_id"], **_paths(world))
+    assert observed["decision"]["state"] == "result_incomplete"
+    reconciled = reconcile_current_result(world["conn"], world["task_id"], **_paths(world))
+    assert reconciled["status"] == "review"
+    assert _correction_count(world["conn"], world["task_id"]) == 0
 
 
 def test_simple_policy_evaluation_is_read_only_and_completion_is_idempotent(completion_world):
@@ -618,6 +701,7 @@ def test_high_security_findings_create_one_correction_and_allow_a_fresh_submissi
     pending = evaluate_current_result(conn, task_id, **_paths(world))
     assert pending["decision"]["state"] == "awaiting_review"
     assert pending["decision"]["eligible_reviewer_ids"] == [TOP_REVIEWER]
+    # An open review gates this result, while the worker remains free for other tasks.
     assert pending["decision"]["worker_may_claim_next"] is True
     assert world["binding"].closed is True
     assert client.read(task_id).leased is False
@@ -1317,6 +1401,132 @@ def test_retained_result_reviews_never_run_before_next_queue_claim(has_current_b
 
     assert telegram_chat._poll_worker_completion(control) is True
     assert reconciled == []
+
+
+@pytest.mark.parametrize("mode", ["simple_task", "balanced", "high_security"])
+def test_missing_scope_revision_does_not_hold_a_confirmed_native_submission(
+        completion_world, mode):
+    from hub._services.chat import telegram_chat
+
+    world = completion_world(mode=mode, missing_scope=True)
+    binding, client, task_id, conn = (world[key] for key in
+                                    ("binding", "client", "task_id", "conn"))
+    before = client.task_result_snapshot(task_id)
+    assert before["result"]["result_revision"] is None
+    assert before["result"]["submission"]["availability"] == "available"
+    control = telegram_chat._WorkerControl(worker_id=AUTHOR_SLOT, generation=GENERATION)
+    control.task_binding = binding
+    assert telegram_chat._poll_worker_completion(control) is True
+    after = client.task_result_snapshot(task_id)
+    assert after["status"] == before["status"] == "review"
+    assert after["status_revision"] == before["status_revision"]
+    assert after["result"]["accepted"] is False
+    assert after["result"]["result_revision"] is None
+    assert conn.execute("SELECT COUNT(*) FROM task_history WHERE task_id=? "
+                        "AND action='result_acceptance'", (task_id,)).fetchone()[0] == 0
+    next_id = _insert_task(conn, "Next ordinary task after native submission")
+    conn.execute("UPDATE tasks SET assigned_to='BACH' WHERE id=?", (next_id,))
+    conn.commit()
+    next_binding = WorkerLeaseBinding.acquire_next(client,
+        slot={"id": AUTHOR_SLOT, "backend": "ollama", "model": AUTHOR_MODEL},
+        worker_id="completion-author@HOST", host="HOST", generation=GENERATION,
+        is_current=lambda: True, stop_event=threading.Event(), clock=lambda: T0)
+    assert next_binding is not None and next_binding.task_id == next_id
+    assert next_binding.return_lease() is True
+    assert client.task_result_snapshot(task_id)["result"]["accepted"] is False
+
+
+@pytest.mark.parametrize("damage", [
+    "missing-ack-revision", "missing-readback-revision", "stale-ack-revision",
+    "malformed-result-revision", "stale-ack-result-revision", "missing-receipt",
+    "receipt-digest", "submission-event", "status-event", "boolean-event",
+    "legacy-receipt", "legacy-policy", "scope-required-in-ack",
+    "boolean-receipt-version", "missing-ack-receipt-version", "malformed-ack-revision",
+    "later-status-event", "later-status-pending", "malformed-ack-full-revision",
+])
+def test_scope_missing_submission_fallback_rejects_incomplete_or_changed_proof(
+        completion_world, monkeypatch, damage):
+    import copy
+    from types import SimpleNamespace
+    from hub._services.chat import telegram_chat
+
+    world = completion_world(mode="high_security", missing_scope=True)
+    task_id = world["task_id"]
+    readback = copy.deepcopy(world["client"].task_result_snapshot(task_id))
+    submitted = copy.deepcopy(world["binding"].submitted_result)
+    assert readback["result"]["result_revision"] is None
+    assert telegram_chat._same_native_submission_receipt(readback["result"], submitted)
+    record = readback["result"]
+    if damage == "missing-ack-revision":
+        submitted.pop("submission_revision")
+    elif damage == "missing-readback-revision":
+        record.pop("submission_revision")
+    elif damage == "stale-ack-revision":
+        submitted["submission_revision"] = "sha256:" + "0" * 64
+    elif damage == "malformed-result-revision":
+        record["result_revision"] = "malformed"
+    elif damage == "stale-ack-result-revision":
+        submitted["result_revision"] = "0" * 64
+    elif damage == "missing-receipt":
+        record.pop("submission_receipt_sha256")
+    elif damage == "receipt-digest":
+        record["submission"]["receipt_sha256"] = "0" * 64
+    elif damage == "submission-event":
+        record["submission_event_id"] += 1
+    elif damage == "status-event":
+        record["submission"]["submitted_status_event_id"] += 1
+    elif damage == "boolean-event":
+        record["submitted_status_event_id"] = True
+    elif damage == "legacy-receipt":
+        record["submission"]["availability"] = "legacy_release_only"
+    elif damage == "legacy-policy":
+        record["completion_policy_version"] = None
+    elif damage == "scope-required-in-ack":
+        submitted["result_revision"] = "1" * 64
+    elif damage == "boolean-receipt-version":
+        record["submission_receipt_version"] = True
+    elif damage == "missing-ack-receipt-version":
+        submitted.pop("submission_receipt_version")
+    elif damage == "malformed-ack-revision":
+        submitted["result_revision"] = 1
+    elif damage == "later-status-event":
+        readback["status_revision"] += 1
+    elif damage == "later-status-pending":
+        readback["status"] = "pending"
+        record["reason"] = "acceptance_not_current"
+    elif damage == "malformed-ack-full-revision":
+        record["result_revision"] = "1" * 64
+        submitted["result_revision"] = 1
+    client = SimpleNamespace(task_result_snapshot=lambda _: copy.deepcopy(readback))
+    binding = SimpleNamespace(task_id=task_id, _client=client, submitted_result=submitted)
+    control = telegram_chat._WorkerControl(worker_id=AUTHOR_SLOT, generation=GENERATION)
+    control.task_binding = binding
+    assert telegram_chat._poll_worker_completion(control) is False
+    assert world["client"].task_result_snapshot(task_id)["status"] == "review"
+
+
+@pytest.mark.parametrize("scope_reason", [
+    "scope_not_recorded", "current_git_changed", "current_git_unavailable", "scope_invalid",
+])
+def test_scope_repair_remains_separate_from_an_exact_submission_queue_gate(
+        completion_world, scope_reason):
+    import copy
+    from types import SimpleNamespace
+    from hub._services.chat import telegram_chat
+
+    world = completion_world(mode="high_security", missing_scope=True)
+    task_id = world["task_id"]
+    readback = world["client"].task_result_snapshot(task_id)
+    readback["result"]["scope"] = {"schema": "bach.worker-scope-evidence.v1",
+        "availability": "unavailable", "reason": scope_reason, "result_revision": None}
+    binding = SimpleNamespace(task_id=task_id,
+        _client=SimpleNamespace(task_result_snapshot=lambda _: copy.deepcopy(readback)),
+        submitted_result=world["binding"].submitted_result)
+    control = telegram_chat._WorkerControl(worker_id=AUTHOR_SLOT, generation=GENERATION)
+    control.task_binding = binding
+    assert telegram_chat._poll_worker_completion(control) is True
+    current = world["client"].task_result_snapshot(task_id)
+    assert current["status"] == "review" and current["result"]["accepted"] is False
 
 
 def test_negative_self_check_does_not_submit_or_complete(completion_world):

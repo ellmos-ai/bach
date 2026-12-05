@@ -1,8 +1,34 @@
 """Module/managed tool providers must preserve the private native task context."""
+import json
 import pytest
 
 from system.tests.test_worker_lease_binding import binding, mem_db
 from hub._services.chat import bach_tools
+
+
+@pytest.fixture(autouse=True)
+def _isolated_empty_repo_registry(tmp_path, monkeypatch):
+    """Provide a valid empty repo registry for non-repository tool provider tests."""
+    home = tmp_path / "home"
+    local_bach = home / ".bach"
+    local_bach.mkdir(parents=True, exist_ok=True)
+    local_bach.chmod(0o700)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("BACH_LOCAL_DIR", str(local_bach))
+    reg_file = local_bach / "worker_repo_registry.v1.json"
+    reg_file.write_text(json.dumps({
+        "schema": "bach.worker-repo-registry.v1",
+        "repositories": {
+            "ellmos-ai/bach": {
+                "origin": "https://github.com/ellmos-ai/bach",
+                "default_branch": "main",
+                "visibility": "public",
+            }
+        },
+        "tasks": {},
+    }), encoding="utf-8")
+    reg_file.chmod(0o600)
 
 
 class NoLegacyTaskApp:
@@ -182,3 +208,47 @@ def test_invalid_options_cannot_partially_mutate_content(binding, tail):
                                   "safe", bach_app=NoLegacyTaskApp(), worker_task_binding=binding)
     assert "BLOCKIERT" in result
     assert binding._client.task_snapshot(binding.task_id) == before
+
+
+def test_bound_worker_file_tool_schemas_guide_relative_worktree_paths():
+    bound = {t["function"]["name"]: t for t in bach_tools.tools_for_mode("full", bound_worker=True)}
+    unbound = {t["function"]["name"]: t for t in bach_tools.tools_for_mode("full", bound_worker=False)}
+    for tool_name in ("list_directory", "read_file", "search_text", "write_file", "edit_file"):
+        bound_desc = bound[tool_name]["function"]["parameters"]["properties"]["path"]["description"]
+        unbound_desc = unbound[tool_name]["function"]["parameters"]["properties"]["path"]["description"]
+        assert "relativer Pfad im gebundenen Task-Arbeitsbaum" in bound_desc
+        assert "relativer Pfad im gebundenen Task-Arbeitsbaum" not in unbound_desc
+
+
+def test_task_read_scope_denied_includes_actionable_relative_path_hint(binding, monkeypatch):
+    monkeypatch.setattr(bach_tools, "_task_code_reader_enabled", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        bach_tools,
+        "_authorize_task_reader",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("outside worktree")),
+    )
+    for name, args in (
+        ("list_directory", {"path": "/Users/example/live"}),
+        ("read_file", {"path": "/Users/example/live/README.md"}),
+        ("search_text", {"pattern": "foo", "path": "/Users/example/live"}),
+    ):
+        result = bach_tools.exec_tool(name, args, "full", worker_task_binding=binding)
+        assert "BLOCKIERT: Task-Lesebereich nicht bestätigt." in result
+        assert "relative Pfade" in result
+        assert "/Users/example/live" not in result
+
+
+def test_system_status_resolves_sbin_sysctl_when_present(monkeypatch):
+    seen = []
+    real_is_file = bach_tools.Path.is_file
+
+    def fake_is_file(path_obj):
+        if str(path_obj).replace("\\", "/") == "/usr/sbin/sysctl":
+            return True
+        return real_is_file(path_obj)
+
+    monkeypatch.setattr(bach_tools.Path, "is_file", fake_is_file)
+    monkeypatch.setattr(bach_tools, "run_shell", lambda cmd: seen.append(cmd) or "ok")
+    out = bach_tools.exec_tool("system_status", {}, "safe")
+    assert "CPU: ok" in out
+    assert "/usr/sbin/sysctl -n machdep.cpu.brand_string" in seen

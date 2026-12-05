@@ -3,9 +3,15 @@ from __future__ import annotations
 
 import json
 from .base import BaseHandler
-from ._services import worker_policy_settings as service
+try:
+    from hub._services.ocean_stack_bridge import load_worker_policy_module
+    service = load_worker_policy_module()
+except Exception:
+    from ._services import worker_policy_settings as service
 
 
+from hub._services.ocean_stack_bridge import deprecated_legacy_bach
+@deprecated_legacy_bach("ellmos-core")
 class WorkerPolicyHandler(BaseHandler):
     @property
     def profile_name(self):
@@ -37,5 +43,5 @@ class WorkerPolicyHandler(BaseHandler):
             else:
                 return False, "Erwartet: status | task_show ID | set JSON | task_set ID JSON"
             return True, json.dumps(result, ensure_ascii=False, sort_keys=True)
-        except (service.PolicyUnavailable, service.PolicyConflict, ValueError, TypeError, KeyError) as exc:
+        except (service.PolicyUnavailable, service.PolicyConflict, PermissionError, ValueError, TypeError, KeyError) as exc:
             return False, str(exc)
