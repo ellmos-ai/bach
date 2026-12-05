@@ -1,3 +1,4 @@
+# BACH Adapter: report render plan (generic DOCX template operations)
 """Generic render plan for a DOCX report template.
 
 The caller (a report provider) turns its own report into a *render plan*: markers, values and operations only. This module
@@ -49,6 +50,14 @@ def _check_text(value: Any, code: str) -> str:
     return value
 
 
+def _check_marker(value: Any, code: str) -> str:
+    """A marker, anchor or label: an empty one is a substring of every text and would match the whole document."""
+    text = _check_text(value, code)
+    if not text.strip():
+        raise RenderPlanError(code)
+    return text
+
+
 def _check_rows(value: Any, code: str) -> list[list[str]]:
     if not isinstance(value, list) or len(value) > _MAX_ITEMS:
         raise RenderPlanError(code)
@@ -67,7 +76,7 @@ def validate_plan(plan: Any) -> dict[str, Any]:
     placeholders = plan.get("placeholders", {})
     if not isinstance(placeholders, Mapping) or len(placeholders) > _MAX_ITEMS:
         raise RenderPlanError("render_plan_invalid")
-    out["placeholders"] = {_check_text(k, "render_plan_invalid"): _check_text(v, "render_plan_invalid") for k, v in placeholders.items()}
+    out["placeholders"] = {_check_marker(k, "render_plan_invalid"): _check_text(v, "render_plan_invalid") for k, v in placeholders.items()}
     rows = plan.get("rows", {})
     if not isinstance(rows, Mapping) or len(rows) > _MAX_ITEMS:
         raise RenderPlanError("render_plan_invalid")
@@ -76,7 +85,7 @@ def validate_plan(plan: Any) -> dict[str, Any]:
         if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z][0-9]{1,5}", code) or not isinstance(fields, Mapping):
             raise RenderPlanError("render_plan_invalid")
         out["rows"][code.upper()] = {
-            _check_text(k, "render_plan_invalid"): _check_text(v, "render_plan_invalid") for k, v in fields.items()
+            _check_marker(k, "render_plan_invalid"): _check_text(v, "render_plan_invalid") for k, v in fields.items()
         }
     boxes = plan.get("checkboxes", [])
     if not isinstance(boxes, list) or len(boxes) > _MAX_ITEMS:
@@ -87,7 +96,7 @@ def validate_plan(plan: Any) -> dict[str, Any]:
             raise RenderPlanError("render_plan_invalid")
         out["checkboxes"].append(
             {
-                "label": _check_text(box.get("label"), "render_plan_invalid"),
+                "label": _check_marker(box.get("label"), "render_plan_invalid"),
                 "checked": box["checked"],
                 "scope": _check_text(box.get("scope", ""), "render_plan_invalid"),
             }
@@ -95,7 +104,7 @@ def validate_plan(plan: Any) -> dict[str, Any]:
     remove = plan.get("remove", [])
     if not isinstance(remove, list) or len(remove) > _MAX_ITEMS:
         raise RenderPlanError("render_plan_invalid")
-    out["remove"] = [_check_text(item, "render_plan_invalid") for item in remove]
+    out["remove"] = [_check_marker(item, "render_plan_invalid") for item in remove]
     if set(out["remove"]) & set(out["placeholders"]):
         raise RenderPlanError("render_plan_invalid")
     for key, anchor in (("table_rows", "after_table_with"), ("append_rows", "table_with")):
@@ -106,11 +115,11 @@ def validate_plan(plan: Any) -> dict[str, Any]:
         for item in items:
             if not isinstance(item, Mapping) or set(item) != {anchor, "rows"}:
                 raise RenderPlanError("render_plan_invalid")
-            out[key].append({anchor: _check_text(item[anchor], "render_plan_invalid"), "rows": _check_rows(item["rows"], "render_plan_invalid")})
+            out[key].append({anchor: _check_marker(item[anchor], "render_plan_invalid"), "rows": _check_rows(item["rows"], "render_plan_invalid")})
     must = plan.get("must_not_contain", [])
     if not isinstance(must, list) or len(must) > _MAX_ITEMS:
         raise RenderPlanError("render_plan_invalid")
-    out["must_not_contain"] = [_check_text(item, "render_plan_invalid") for item in must]
+    out["must_not_contain"] = [_check_marker(item, "render_plan_invalid") for item in must]
     return out
 
 
@@ -217,7 +226,7 @@ def execute_render_plan(service: Any, document: Any, plan: Any) -> None:
     text = _document_text(document)
     if _ROW_PLACEHOLDER.search(text):
         raise RenderPlanError("template_placeholders_left")
-    if any(marker and marker in text for marker in plan["must_not_contain"]):
+    if any(marker in text for marker in plan["must_not_contain"]):
         raise RenderPlanError("template_placeholders_left")
     for index, data in resized:
         table = tables[index]
