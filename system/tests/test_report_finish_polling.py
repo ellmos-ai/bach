@@ -191,3 +191,14 @@ def test_the_adapter_passes_the_artifact_refs_of_a_draft_status_and_nothing_else
         dict(state("draft", "draft_created", ["artifact_1"]), private_path="x"),
     ):
         assert adapter_status(bad)["status"] == "unknown", bad
+
+
+def test_a_running_run_is_visible_as_running_and_polling_waits_for_it(monkeypatch, provider):
+    # the provider's run store says "running" while a finish is executing; the adapter used to turn that into unknown
+    running = adapter_status(state("running", "provider_effect_unknown"))
+    assert running["status"] == "running" and running["reason_code"] == "provider_effect_unknown"
+    script = use(monkeypatch, provider, Script(rp._ControlTimeout("t"), [
+        state("running", "provider_effect_unknown")] * 3 + [state("draft", "draft_created", ["artifact_1"])] * 2))
+    result = run(provider.finish(RUN, APPROVAL))
+    assert result["status"] == "draft" and result["artifact_refs"] == ["artifact_1"]
+    assert len(script.calls) == 6

@@ -49,7 +49,7 @@ _SOURCE_MEDIA_TYPES = frozenset({
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 })
 _SAFE_STATES = frozenset({
-    "disabled", "enabled", "queued", "prepared", "draft", "blocked",
+    "disabled", "enabled", "queued", "prepared", "running", "draft", "blocked",
     "unavailable", "unknown", "cleaned", "cleanup_failed",
 })
 
