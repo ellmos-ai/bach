@@ -228,5 +228,6 @@ def test_blank_directory_or_foreign_service_files_in_the_folder_are_no_key(monke
     _put(home, "CREDENTIALS/anthropic", "other_key", "sk-not-the-agreed-name")  # only the agreed file name counts
     _put(home, "CREDENTIALS/openai", "api_key", "")
     assert telegram_chat._load_api_key("openai") == "" and telegram_chat._load_api_key("claude-api") == ""
+    (home / "CREDENTIALS" / "anthropic" / "api_key").rmdir()
     _put(home, "CREDENTIALS/anthropic", "api_key", "sk-anthropic-only")
     assert telegram_chat._load_api_key("openai") == "", "the anthropic folder never serves openai"
