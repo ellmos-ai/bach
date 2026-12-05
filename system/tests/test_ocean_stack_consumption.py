@@ -20,6 +20,7 @@ from hub._services.ocean_resources_adapter import (
     evaluate_ocean_ram_admission,
 )
 from hub._services.ocean_stack_bridge import (
+    CANONICAL_MODULES,
     ocean_governance_audit,
     ocean_software_inventory,
     ocean_stack_status,
@@ -40,6 +41,7 @@ def test_ocean_stack_status_all_modules_bound():
     assert status["schema"] == "bach.ocean-stack-bindings.v1"
     assert status["stack_role"] == "branded-partial-os-stack-of-ocean"
     assert status["legacy_mode"] == "deprecated-fallback-only"
+    assert set(status["modules"]) == set(CANONICAL_MODULES)
     for mod_name, info in status["modules"].items():
         assert info["bound"] is True, f"Module {mod_name} not bound: {info}"
 
