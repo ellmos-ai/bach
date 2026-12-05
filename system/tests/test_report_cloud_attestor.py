@@ -63,7 +63,8 @@ def test_aliases_and_inexact_model_ids_are_rejected(model):
     "https://127.0.0.1/v1", "https://127.1.2.3/v1", "https://[::1]/v1", "https://[::ffff:127.0.0.1]/v1", "https://0.0.0.0/v1",
     "https://localhost/v1", "https://LOCALHOST/v1", "https://foo.localhost/v1", "https://localhost.localdomain/v1",
     "https://api.openai.com/v2", "https://api.openai.com/v1/../v2", "https://api.openai.com/other",
-    "https://api.openai.com/v1?x=1", "https://api.openai.com/v1#frag",
+    "https://api.openai.com/v1?x=1", "https://api.openai.com/v1#frag", "https://api.openai.com/v1?", "https://api.openai.com/v1#",
+    "https://api.openai.com?", "https://api.openai.com#",
     "https://api.openai.com\\@evil.example/v1", " https://api.openai.com/v1", "https://api.openai.com/v1 ", "", None, 7,
 ])
 def test_endpoint_bypass_attempts_are_rejected(url):
@@ -94,6 +95,20 @@ def test_only_the_exact_provider_classes_count_not_subclasses_or_local_backends(
         object(), None,
     ):
         assert not verified(attest_cloud_route(backend, "gpt-4o")), type(backend).__name__
+
+
+def test_a_subclass_of_the_provider_classes_is_not_the_exact_class():
+    class Sub(OpenAIBackend):
+        pass
+
+    class SubAnthropic(AnthropicBackend):
+        pass
+
+    sub = Sub(api_key=KEY, default_model="gpt-4o")
+    assert sub.base_url == "https://api.openai.com/v1"  # a valid endpoint and key: only the class differs
+    assert attest_cloud_route(sub, "gpt-4o")["reason_code"] == "backend_not_supported"
+    sub_anthropic = SubAnthropic(api_key=KEY, default_model="claude-sonnet-4-6")
+    assert attest_cloud_route(sub_anthropic, "claude-sonnet-4-6")["reason_code"] == "backend_not_supported"
 
 
 def test_instance_chat_override_and_missing_credentials_are_rejected():
@@ -131,6 +146,8 @@ def test_cloud_model_dependency_has_no_default_and_fails_closed(monkeypatch):
     assert cloud_model_dependency("openai", " gpt-4o", api_key=KEY) is None
     assert cloud_model_dependency("openai", "AUTO", api_key=KEY) is None
     assert cloud_model_dependency(None, "gpt-4o", api_key=KEY) is None
+    for unhashable in (["openai"], {"a": 1}, {"openai"}, 5, b"openai"):
+        assert cloud_model_dependency(unhashable, "gpt-4o", api_key=KEY) is None, unhashable
     keys["openai"] = KEY
     dependency = cloud_model_dependency("openai", "gpt-4o")
     assert set(dependency) == {"backend", "model", "cloud_attestor"} and dependency["model"] == "gpt-4o"

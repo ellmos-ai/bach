@@ -1,3 +1,4 @@
+# BACH Adapter: report cloud-route attestor (privacy gate)
 # SPDX-License-Identifier: MIT
 """Cloud-route attestor for report providers (privacy gate, fail closed).
 
@@ -51,7 +52,7 @@ def _model_problem(model: Any) -> str | None:
 
 def _endpoint(base_url: Any, host: str, path_prefix: str) -> tuple[str, str] | None:
     """Return the normalized (host, path) when the base URL is exactly the provider endpoint."""
-    if not isinstance(base_url, str) or not base_url or base_url != base_url.strip():
+    if not isinstance(base_url, str) or not base_url or base_url != base_url.strip() or "?" in base_url or "#" in base_url:
         return None
     try:
         parts = urlsplit(base_url)
@@ -127,7 +128,7 @@ def cloud_model_dependency(backend_id: Any, model: Any, *, api_key: str = "") ->
     """
     from hub._services.llm.model_backend import create_backend
 
-    if backend_id not in _CLOUD_BACKENDS or _model_problem(model) is not None:
+    if not isinstance(backend_id, str) or backend_id not in _CLOUD_BACKENDS or _model_problem(model) is not None:
         return None
     try:
         key = api_key or _load_key(backend_id)
