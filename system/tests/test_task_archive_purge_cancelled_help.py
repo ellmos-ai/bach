@@ -23,6 +23,9 @@ def handler(tmp_path, monkeypatch):
     schema = Path(__file__).parents[1] / "data/schema/schema.sql"
     with sqlite3.connect(db) as conn:
         conn.executescript(schema.read_text(encoding="utf-8"))
+        # runtime migrations add the legacy claim columns to a real bach.db
+        conn.execute("ALTER TABLE tasks ADD COLUMN claimed_by TEXT")
+        conn.execute("ALTER TABLE tasks ADD COLUMN claimed_at TEXT")
     monkeypatch.setenv("BACH_RHEINGOLD_DISABLED", "1")
     monkeypatch.setattr(bach_api, "_resolve_db_path", lambda: db)
     monkeypatch.setattr(hooks, "emit", lambda *_args, **_kwargs: None)
@@ -39,9 +42,9 @@ def _insert(handler, title, status, created_by=None, claimed_by=None, descriptio
             (title, status, created_by, claimed_by, "2026-12-01 10:00:00" if claimed_by else None, description),
         )
         conn.execute(
-            "INSERT INTO task_history(task_id, action, field, old_value, new_value, changed_by) "
-            "VALUES(?,?,?,?,?,?)",
-            (cursor.lastrowid, "created", "status", None, status, "test"),
+            "INSERT INTO task_history(task_id, action, field_changed, old_value, new_value, changed_by, changed_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (cursor.lastrowid, "created", "status", None, status, "test", "2026-12-01 10:00:00"),
         )
         return cursor.lastrowid
 
@@ -130,3 +133,18 @@ def test_help_text_states_the_verified_behaviour():
         "zeigt aber auch keine Vorschau",
     ):
         assert needle in flat, needle
+
+
+def test_archive_refuses_a_task_with_a_live_lease_capability(handler):
+    """Documented limit: a lease (claim_id) must be released before the status can change."""
+    with sqlite3.connect(handler.db_path) as conn:
+        conn.execute("ALTER TABLE tasks ADD COLUMN claim_id TEXT")
+        conn.execute("ALTER TABLE tasks ADD COLUMN claim_expires_at TEXT")
+    task = _insert(handler, "leased", "in_progress", claimed_by="worker-x")
+    with sqlite3.connect(handler.db_path) as conn:
+        conn.execute("UPDATE tasks SET claim_id='lease-1' WHERE id=?", (task,))
+    from hub.task_audit import LeaseRequired
+
+    with pytest.raises(LeaseRequired):
+        handler.handle("archive", [str(task), "--reason", "x"])
+    assert _row(handler, task)["status"] == "in_progress"
