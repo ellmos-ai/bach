@@ -26,7 +26,7 @@ from hub._services.document.foerderbericht_pipeline import FoerderberichtPipelin
 
 CLIENT, DOB = "Annika Berghofer", "03.07.2014"
 PARENTS = ["Mara Berghofer", "Wolfgang Hauser"]
-ADDRESS = "Lindenweg 12, 79102 Freiburg"
+ADDRESS = "Lindenweg 12, 12345 Musterstadt"
 TERMS = ["Kirchzarten"]
 
 
@@ -223,15 +223,15 @@ def test_gate_lets_generated_fake_phone_numbers_pass(service):
 
 # --- F3: Namen in Ableitungen und Komposita -------------------------------------------------------
 
-DERIVED = ["Die Berghofersche Villa.", "Die Hausersche Familie.", "Eine Freiburgerin.", "Die Kirchzartenerin.",
-           "Den Berghoferschen Garten.", "BERGHOFERSCHE Akte.", "Zwei Freiburgerinnen."]
+DERIVED = ["Die Berghofersche Villa.", "Die Hausersche Familie.", "Eine Musterstadterin.", "Die Kirchzartenerin.",
+           "Den Berghoferschen Garten.", "BERGHOFERSCHE Akte.", "Zwei Musterstadterinnen."]
 
 
 @pytest.mark.parametrize("leak", DERIVED)
 def test_names_in_derivations_are_replaced(service, leak):
     session, profile = _profile(service)
     replaced = _replace(profile, leak)
-    for part in ("berghofer", "hauser", "freiburg", "kirchzarten"):
+    for part in ("berghofer", "hauser", "musterstadt", "kirchzarten"):
         assert part not in _fold(replaced), replaced
     _prompt(service, session, replaced)  # keine Sperre
 
@@ -299,7 +299,7 @@ def test_street_name_is_replaced_without_the_same_house_number(service, leak):
 
 @pytest.mark.parametrize("leak", ["Hauptstr. 5", "Hauptstrasse 5", "Hauptstraße", "Hauptstr 7"])
 def test_street_type_abbreviations_are_replaced(service, leak):
-    session, profile = _profile(service, client_address="Hauptstraße 5, 79102 Freiburg")
+    session, profile = _profile(service, client_address="Hauptstraße 5, 12345 Musterstadt")
     replaced = _replace(profile, leak)
     assert "hauptstr" not in _fold(replaced), replaced
     _prompt(service, session, replaced)  # keine Sperre

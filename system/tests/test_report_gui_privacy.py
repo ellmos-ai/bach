@@ -26,8 +26,8 @@ from hub._services.document import report_workflow_service as rws  # noqa: E402
 THIRD_PARTY = "Mirko Tannhäuser"  # nur ueber die Namenserkennung auffindbar
 PHONE = "0000 1234 567"  # eindeutig fiktiv, nur ueber den Akten-Scan auffindbar
 FORBIDDEN = [
-    "jonas", "leonhardt", "sabine", "markus", "mirko", "tannhäuser", "gartenstraße", "79102",
-    "freiburg", PHONE, "14.05.2017", "14.5.2017", "14. mai 2017", "2017-05-14",
+    "jonas", "leonhardt", "sabine", "markus", "mirko", "tannhäuser", "gartenstraße", "12345",
+    "musterstadt", PHONE, "14.05.2017", "14.5.2017", "14. mai 2017", "2017-05-14",
 ]
 
 
@@ -35,7 +35,7 @@ def _akte(root: Path) -> Path:
     akte = root / "akte"
     akte.mkdir(parents=True)
     (akte / "Aktendeckblatt.txt").write_text(
-        "Name: Jonas Leonhardt\nGeboren am 14.05.2017\nAdresse: Gartenstraße 18, 79102 Freiburg\n"
+        "Name: Jonas Leonhardt\nGeboren am 14.05.2017\nAdresse: Gartenstraße 18, 12345 Musterstadt\n"
         "Eltern: Sabine Leonhardt, Markus Leonhardt\n", encoding="utf-8")
     (akte / "Verlaufsprotokoll_2025.txt").write_text(
         "Jonas Leonhardt (geb. 14.5.2017, laut Arztbrief 14. Mai 2017, im Formular 2017-05-14) "
@@ -75,7 +75,7 @@ def _session(client) -> str:
 PROFILE = {
     "client_name": "Jonas Leonhardt", "geburtsdatum": "14.05.2017",
     "parent_names": ["Sabine Leonhardt", "Markus Leonhardt"],
-    "client_address": "Gartenstraße 18, 79102 Freiburg", "additional_terms": ["Gartenstraße"],
+    "client_address": "Gartenstraße 18, 12345 Musterstadt", "additional_terms": ["Gartenstraße"],
 }
 
 

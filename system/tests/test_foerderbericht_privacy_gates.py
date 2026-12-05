@@ -35,14 +35,14 @@ def _case(base: Path) -> dict:
     client = base / "data_roh" / "Leonhardt, Jonas"
     client.mkdir(parents=True, exist_ok=True)
     (client / "Aktendeckblatt.txt").write_text(
-        "Name: Jonas Leonhardt\nGeboren am 14.05.2017\nAdresse: Gartenstraße 18, 79102 Freiburg\n"
+        "Name: Jonas Leonhardt\nGeboren am 14.05.2017\nAdresse: Gartenstraße 18, 12345 Musterstadt\n"
         "Eltern: Sabine Leonhardt, Markus Leonhardt\n", encoding="utf-8")
     (client / "Verlaufsprotokoll_2025.txt").write_text(
         "Jonas Leonhardt (geb. 14.5.2017, laut Arztbrief 14. Mai 2017, im Formular 2017-05-14) "
         "zeigte Fortschritte in der Feinmotorik.\n", encoding="utf-8")
     return dict(client_name="Jonas Leonhardt", geburtsdatum="14.05.2017",
                 parent_names=["Sabine Leonhardt", "Markus Leonhardt"],
-                client_address="Gartenstraße 18, 79102 Freiburg", additional_terms=["Gartenstraße"])
+                client_address="Gartenstraße 18, 12345 Musterstadt", additional_terms=["Gartenstraße"])
 
 
 @pytest.fixture

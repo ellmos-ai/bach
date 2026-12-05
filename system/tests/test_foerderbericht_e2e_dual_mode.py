@@ -63,7 +63,7 @@ def _create_synthetic_case(base_path: Path) -> dict:
     (client_dir / "Aktendeckblatt.txt").write_text(
         "Name: Jonas Leonhardt\n"
         "Geboren am 14.05.2017\n"
-        "Adresse: Gartenstraße 18, 79102 Freiburg\n"
+        "Adresse: Gartenstraße 18, 12345 Musterstadt\n"
         "Eltern: Sabine Leonhardt, Markus Leonhardt\n"
         "Telefon: 0761-5550100\n"
         "E-Mail: sabine.leonhardt@example.org\n"
@@ -74,14 +74,14 @@ def _create_synthetic_case(base_path: Path) -> dict:
         "Im Berichtszeitraum zeigte Jonas Leonhardt deutliche Fortschritte in der Feinmotorik "
         "und im Sozialverhalten. Mutter Sabine Leonhardt und Vater Markus Leonhardt berichteten "
         "im Elterngespraech mit Frau Bergmann ueber entspanntere Hausaufgabensituationen in "
-        "der Gartenstraße 18 in Freiburg.\n",
+        "der Gartenstraße 18 in Musterstadt.\n",
         encoding="utf-8",
     )
     return {
         "client_name": "Jonas Leonhardt",
         "geburtsdatum": "14.05.2017",
         "parent_names": ["Sabine Leonhardt", "Markus Leonhardt"],
-        "client_address": "Gartenstraße 18, 79102 Freiburg",
+        "client_address": "Gartenstraße 18, 12345 Musterstadt",
         "additional_terms": ["Frau Bergmann", "Gartenstraße"],
         "forbidden_in_cloud_prompt": [
             "Jonas",
@@ -92,8 +92,8 @@ def _create_synthetic_case(base_path: Path) -> dict:
             "14.05.2017",
             "Gartenstraße",
             "Gartenstrasse",
-            "Freiburg",
-            "79102",
+            "Musterstadt",
+            "12345",
             "0761-5550100",
             "sabine.leonhardt@example.org",
         ],
