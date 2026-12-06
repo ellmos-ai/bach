@@ -26,7 +26,7 @@ from hub._services.document.foerderbericht_pipeline import FoerderberichtPipelin
 
 CLIENT, DOB = "Annika Berghofer", "03.07.2014"
 PARENTS = ["Mara Berghofer", "Wolfgang Hauser"]
-ADDRESS = "Lindenweg 12, 79102 Freiburg"
+ADDRESS = "Musterweg 12, 12345 Musterstadt"
 TERMS = ["Kirchzarten"]
 
 
@@ -181,9 +181,9 @@ def test_pipeline_reads_the_birth_date_from_the_cover_sheet_in_other_forms(servi
 # --- F2: Telefon-, Konto- und Kennnummern ---------------------------------------------------------
 
 CONTACT_LEAKS = {
-    "+49 (0)761 1234567": "1234567",
-    "(0761) 7654321": "7654321",
-    "0049 (0) 761 / 555 0199": "5550199",
+    "+49 (0)30 23125100": "23125100",
+    "(030) 23125200": "23125200",
+    "0049 (0) 30 / 2312 5300": "23125300",
     "DE89370400440532013000": "370400440532013000",
     "DE89 3704 0044 0532 0130 00": "370400440532013000",
     "COBADEFFXXX": "COBADEFF",
@@ -217,21 +217,21 @@ def test_gate_blocks_contact_bank_and_id_numbers_the_scan_did_not_map(service, l
 
 def test_gate_lets_generated_fake_phone_numbers_pass(service):
     session, profile = _profile(service)
-    profile.mappings["phones"]["0761 5550123"] = "07742/123456"
-    _prompt(service, session, _replace(profile, "Rueckruf unter 0761 5550123."))  # keine Sperre
+    profile.mappings["phones"]["030 23125123"] = "07742/123456"
+    _prompt(service, session, _replace(profile, "Rueckruf unter 030 23125123."))  # keine Sperre
 
 
 # --- F3: Namen in Ableitungen und Komposita -------------------------------------------------------
 
-DERIVED = ["Die Berghofersche Villa.", "Die Hausersche Familie.", "Eine Freiburgerin.", "Die Kirchzartenerin.",
-           "Den Berghoferschen Garten.", "BERGHOFERSCHE Akte.", "Zwei Freiburgerinnen."]
+DERIVED = ["Die Berghofersche Villa.", "Die Hausersche Familie.", "Eine Musterstadterin.", "Die Kirchzartenerin.",
+           "Den Berghoferschen Garten.", "BERGHOFERSCHE Akte.", "Zwei Musterstadterinnen."]
 
 
 @pytest.mark.parametrize("leak", DERIVED)
 def test_names_in_derivations_are_replaced(service, leak):
     session, profile = _profile(service)
     replaced = _replace(profile, leak)
-    for part in ("berghofer", "hauser", "freiburg", "kirchzarten"):
+    for part in ("berghofer", "hauser", "musterstadt", "kirchzarten"):
         assert part not in _fold(replaced), replaced
     _prompt(service, session, replaced)  # keine Sperre
 
@@ -263,7 +263,7 @@ def test_replacement_never_splits_a_compound_of_a_common_word_name(service):
 
 
 COUNTERCHECK = ("Fortschritte in der Feinmotorik und Wahrnehmung, Hausaufgaben, Bergwanderung, Annahme, "
-                "Lindenblüte, Wolfsburg-Ausflug, Marathonlauf, Freizeit am Bergsee.")
+                "Musterlösung, Wolfsburg-Ausflug, Marathonlauf, Freizeit am Bergsee.")
 
 
 def test_counterchecks_keep_technical_terms_and_pass_the_gate(service):
@@ -288,31 +288,31 @@ def test_compound_false_positive_can_be_released_by_the_whitelist(service):
 
 # --- F4: Strassenname ohne gleiche Hausnummer -----------------------------------------------------
 
-@pytest.mark.parametrize("leak", ["Treffpunkt Lindenweg.", "Lindenweg Nr. 12", "Lindenweg 12a", "Lindenstr. 12",
-                                  "Lindenstraße 12", "LINDENWEG 12"])
+@pytest.mark.parametrize("leak", ["Treffpunkt Musterweg.", "Musterweg Nr. 12", "Musterweg 12a", "Musterstr. 12",
+                                  "Musterstraße 12", "MUSTERWEG 12"])
 def test_street_name_is_replaced_without_the_same_house_number(service, leak):
     session, profile = _profile(service)
     replaced = _replace(profile, leak)
-    assert "linden" not in _fold(replaced), replaced
+    assert "muster" not in _fold(replaced), replaced
     _prompt(service, session, replaced)  # keine Sperre
 
 
-@pytest.mark.parametrize("leak", ["Hauptstr. 5", "Hauptstrasse 5", "Hauptstraße", "Hauptstr 7"])
+@pytest.mark.parametrize("leak", ["Musterstr. 5", "Musterstrasse 5", "Musterstraße", "Musterstr 7"])
 def test_street_type_abbreviations_are_replaced(service, leak):
-    session, profile = _profile(service, client_address="Hauptstraße 5, 79102 Freiburg")
+    session, profile = _profile(service, client_address="Musterstraße 5, 12345 Musterstadt")
     replaced = _replace(profile, leak)
-    assert "hauptstr" not in _fold(replaced), replaced
+    assert "musterstr" not in _fold(replaced), replaced
     _prompt(service, session, replaced)  # keine Sperre
 
 
 def test_gate_blocks_the_street_name_alone(service):
     session, _ = _profile(service)
-    _assert_blocked(service, session, "Treffpunkt Lindenweg.")
+    _assert_blocked(service, session, "Treffpunkt Musterweg.")
 
 
 def test_street_without_postcode_is_still_split(service):
-    session, profile = _profile(service, client_address="Lindenweg 12")
-    assert "linden" not in _fold(_replace(profile, "Am Lindenweg 14 gespielt."))
+    session, profile = _profile(service, client_address="Musterweg 12")
+    assert "muster" not in _fold(_replace(profile, "Am Musterweg 14 gespielt."))
 
 
 # --- F5: Import nach dem Profil ------------------------------------------------------------------
@@ -324,7 +324,7 @@ def test_import_after_the_profile_invalidates_scan_and_bundle(service, tmp_path)
     service.generate_prompt(session, include_wissensdatenbank=False)  # vorher ok
     later = tmp_path / "spaeter"
     later.mkdir()
-    (later / "Nachtrag_Protokoll.txt").write_text("Rueckruf unter 0761 5550123, Frau Ilse Kaltenbach.",
+    (later / "Nachtrag_Protokoll.txt").write_text("Rueckruf unter 030 23125123, Frau Ilse Kaltenbach.",
                                                   encoding="utf-8")
 
     service.import_from_folder(session, later)
@@ -344,7 +344,7 @@ def test_new_profile_after_the_later_import_scans_the_new_file(service, tmp_path
     service.create_cloud_profile(session, CLIENT, DOB)
     later = tmp_path / "spaeter"
     later.mkdir()
-    (later / "Nachtrag_Protokoll.txt").write_text("Rueckruf unter 0761 5550123.", encoding="utf-8")
+    (later / "Nachtrag_Protokoll.txt").write_text("Rueckruf unter 030 23125123.", encoding="utf-8")
     service.import_from_folder(session, later)
 
     service.create_cloud_profile(session, CLIENT, DOB)
@@ -372,7 +372,7 @@ def api(tmp_path, monkeypatch):
         f"Verlauf: {CLIENT}, geb. {DOB}, zeigte Fortschritte in der Feinmotorik.\n", encoding="utf-8")
     later = tmp_path / "spaeter"
     later.mkdir()
-    (later / "Nachtrag_Protokoll.txt").write_text("Rueckruf unter 0761 5550123.", encoding="utf-8")
+    (later / "Nachtrag_Protokoll.txt").write_text("Rueckruf unter 030 23125123.", encoding="utf-8")
     return TestClient(server.app, raise_server_exceptions=False, headers={"Authorization": "Bearer report-fixture"})
 
 
