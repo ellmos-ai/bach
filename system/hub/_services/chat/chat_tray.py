@@ -111,6 +111,19 @@ TRAY_LOCK_FILE = Path.home() / ".bach" / "chat_tray.lock"
 MILE201_LOGO_PATH = Path(__file__).resolve().parent / "mile201_logo.png"
 
 
+def is_mile201_brand(brand: str | None) -> bool:
+    """Return True only when the normalized tray brand uses the mile201 identity."""
+    return (brand or "mile201").strip().lower() in ("mile201", "ocean")
+
+
+def resolve_tray_lock_file(brand: str | None) -> Path:
+    """Resolve the single-instance lock file, normalizing visible mile201 aliases."""
+    norm = (brand or "mile201").strip().lower()
+    if norm in ("mile201", "ocean", "bach"):
+        return TRAY_LOCK_FILE
+    return Path.home() / ".bach" / f"{norm}_tray.lock"
+
+
 def _is_terminal_parked(task) -> bool:
     """Fuer den idle-worker terminal (nicht neu aufziehbar), wenn der Task
     erledigt (completed_at), geparkt (status='blocked') oder an eine zukuenftige
@@ -1316,8 +1329,8 @@ class Mile201Tray:
     # --- Icons ---
 
     def _make_icon(self, color):
-        brand = getattr(self, "brand", "mile201")
-        if MILE201_LOGO_PATH.is_file():
+        brand = (getattr(self, "brand", "mile201") or "mile201").strip().lower()
+        if is_mile201_brand(brand) and MILE201_LOGO_PATH.is_file():
             try:
                 resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
                 base_img = Image.open(MILE201_LOGO_PATH).convert("RGBA").resize((64, 64), resampling)
@@ -2458,7 +2471,7 @@ def main():
         tray._check_module_updates(force=True)
         print(json.dumps(tray.modular_status_smoke_snapshot(), ensure_ascii=False, indent=2))
         return
-    lock_file = TRAY_LOCK_FILE if args.brand in ("mile201", "bach") else Path.home() / ".bach" / f"{args.brand}_tray.lock"
+    lock_file = resolve_tray_lock_file(args.brand)
     lock = acquire_single_instance_lock(lock_file)
     if lock is None:
         print(f"mile201 Tray ({args.brand}) läuft bereits (Single-Instance-Lock: {lock_file}).", file=sys.stderr)
