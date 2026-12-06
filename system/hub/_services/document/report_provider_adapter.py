@@ -1052,13 +1052,17 @@ class BachModelRoutePort:
             return None
 
     async def _structured_server_confirmed(self, target):
-        """Same server version and digest check as the dispatch (A13 05.12.: Ollama 0.40.17 vs. pin 0.33.3)."""
+        """Same server version and digest check as the dispatch; returns the verified server version or None."""
+        from hub._services.llm.model_backend import STRUCTURED_VERIFIED_SERVER_VERSIONS
+
         try:
             metadata = await self._backend.structured_metadata(self._model)
         except Exception:  # noqa: BLE001 -- unverifiable server: no announcement, the plain route stays
-            return False
-        return (metadata.get("server_version") == "0.33.3"
-                and metadata.get("digest") == target["model_digest"])
+            return None
+        version = metadata.get("server_version")
+        if version in STRUCTURED_VERIFIED_SERVER_VERSIONS and metadata.get("digest") == target["model_digest"]:
+            return version
+        return None
 
     def _signature(self) -> tuple[str, str, str]:
         from hub._services.llm.model_backend import backend_identifier
@@ -1074,13 +1078,15 @@ class BachModelRoutePort:
             snapshot = self._local_route_snapshot()
             local = snapshot is not None
             target = self._structured_target(snapshot) if local else None
-            if target is not None and not await self._structured_server_confirmed(target):
+            server_version = await self._structured_server_confirmed(target) if target is not None else None
+            if target is not None and server_version is None:
                 target = None  # announce only what the dispatch check will accept
             return {
                 "available": local,
                 "mode": "local",
                 "verified_local": local,
-                **({"structured_contract": "bach.report-structured-local.v1", "target": target}
+                **({"structured_contract": "bach.report-structured-local.v1", "target": target,
+                    "structured_server_version": server_version}
                    if target is not None else {}),
                 "cloud_route": False,
                 "local_only": True,
@@ -1174,7 +1180,8 @@ class BachModelRoutePort:
             "cloud_route": self._mode == "cloud",
             "local_only": local_flag,
             "fallback_disabled": True,
-            **({"structured_contract": status["structured_contract"], "target": dict(status["target"])}
+            **({"structured_contract": status["structured_contract"], "target": dict(status["target"]),
+                "structured_server_version": status["structured_server_version"]}
                if "structured_contract" in status else {}),
         }
 
@@ -1274,7 +1281,8 @@ class BachModelRoutePort:
                 or status.get("structured_contract") != "bach.report-structured-local.v1"
                 or status.get("target") != pin[4] or status.get("route_id") != route_id
                 or pin[4]["model_digest"] != expected_model_digest
-                or required_server_version != "0.33.3" or type(self._backend) is not OllamaBackend):
+                or required_server_version != status.get("structured_server_version")
+                or type(self._backend) is not OllamaBackend):
             raise ReportHostPortError("structured_route_unverified")
         try:
             payload, digest = self._backend.structured_request(request, model=self._model,
@@ -1286,7 +1294,8 @@ class BachModelRoutePort:
             raise ReportHostPortError("structured_route_unverified")
         operation = asyncio.create_task(self._generate_local(
             [{"role": "user", "content": payload["prompt"]}], expected_route_id=route_id,
-            expected_binding=pin[3], structured_request=payload, structured_target=pin[4]))
+            expected_binding=pin[3], structured_request=payload, structured_target=pin[4],
+            structured_version=required_server_version))
         cancelled = False
         while True:
             try:
@@ -1353,6 +1362,7 @@ class BachModelRoutePort:
         expected_binding: dict[str, Any],
         structured_request: dict | None = None,
         structured_target: dict | None = None,
+        structured_version: str | None = None,
         warmup: bool = False,
     ) -> Any:
         """Use the owning ChatRuntime gates and re-attest at backend dispatch.
@@ -1428,7 +1438,7 @@ class BachModelRoutePort:
                 from hub._services.chat.local_resource_reserve import read_policy
                 expected_policy_version = read_policy()[1]
                 metadata = await self._backend.structured_metadata(self._model)
-                if (metadata.get("server_version") != "0.33.3"
+                if (metadata.get("server_version") != structured_version
                         or metadata.get("digest") != structured_target["model_digest"]):
                     raise ReportHostPortError("structured_metadata_changed")
             try:
