@@ -101,6 +101,53 @@ def test_an_msg_whose_attachment_extractor_failed_is_incomplete(tmp_path, marker
     assert error.value.reason_code == "source_extraction_incomplete"
 
 
+@pytest.mark.parametrize("name", ["befund.pdf", "notiz.txt", "bericht.docx"])
+def test_an_msg_with_an_attachment_is_refused_whatever_its_type(tmp_path, name):
+    """Attachments are read into the mail text by the pipeline: a report source is text only, so the mail is refused."""
+    source = tmp_path / "mail.msg"
+    source.write_bytes(b"synthetic msg fixture")
+
+    class Extractor:
+        def _extract_text_from_file(self, _path):
+            return f"Betreff: Synthetisch\n\nMailtext\n\n[Anhang: {name}]\nInhalt des Anhangs"
+
+    with pytest.raises(ReportHostPortError) as error:
+        BachDocumentReaderPort(Extractor()).extract(source, expected_revision=_revision(source), run_id="run-test")
+    assert error.value.reason_code == "source_extraction_incomplete"
+
+
+def test_an_eml_needs_a_text_part_and_no_attachment(tmp_path):
+    def read(message):
+        source = tmp_path / "mail.eml"
+        source.write_bytes(bytes(message))
+        return BachDocumentReaderPort().extract(source, expected_revision=_revision(source), run_id="run-test")
+
+    base = {"From": "a@example.invalid", "To": "b@example.invalid", "Subject": "S"}
+    html_only = EmailMessage()
+    for key, value in base.items():
+        html_only[key] = value
+    html_only.set_content("<p>nur html</p>", subtype="html")
+    with pytest.raises(ReportHostPortError) as error:
+        read(html_only)
+    assert error.value.reason_code == "source_extraction_incomplete"
+
+    with_attachment = EmailMessage()
+    for key, value in base.items():
+        with_attachment[key] = value
+    with_attachment.set_content("Mailtext")
+    with_attachment.add_attachment(b"%PDF-synthetic", maintype="application", subtype="pdf", filename="befund.pdf")
+    with pytest.raises(ReportHostPortError) as error:
+        read(with_attachment)
+    assert error.value.reason_code == "source_extraction_incomplete"
+
+    both = EmailMessage()
+    for key, value in base.items():
+        both[key] = value
+    both.set_content("Mailtext plain")
+    both.add_alternative("<p>Mailtext html</p>", subtype="html")
+    assert "Mailtext plain" in read(both)["content"]
+
+
 def test_other_formats_stay_unsupported(tmp_path):
     source = tmp_path / "mail.mbox"
     source.write_bytes(b"x")

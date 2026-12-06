@@ -448,8 +448,24 @@ class BachDocumentReaderPort:
         r"^\[(?:FEHLER bei |DOCX-Fehler:|python-docx nicht installiert\]|PDF-Extraktion fehlgeschlagen"
         r"|OCR nicht verfuegbar|OCR Import-Fehler:|OCR-Fehler:)", re.MULTILINE)
 
+    # A .msg attachment is read into the mail text under a "[Anhang: name]" line (and to a temporary file); a report source is
+    # text only, so any such line makes the mail unusable instead of letting attachment content slip into the prompt unseen.
+    _ATTACHMENT_LINE = re.compile(r"^\[Anhang", re.MULTILINE)
+
     def __init__(self, service: Any = None) -> None:
         self._service = service
+
+    @staticmethod
+    def _eml_is_text_only(raw: bytes) -> bool:
+        """An .eml is accepted only with a text/plain body and no attachment: html-only or attached files would be cut silently."""
+        from email import policy
+        from email.parser import BytesParser
+
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+        parts = list(message.walk())
+        return any(part.get_content_type() == "text/plain" for part in parts) and not any(
+            part.get_content_disposition() == "attachment" for part in parts
+        )
 
     def extract(self, path: str | os.PathLike[str], *, expected_revision: str, run_id: str) -> dict[str, Any]:
         _opaque(run_id, "run_id")
@@ -482,7 +498,10 @@ class BachDocumentReaderPort:
             if pdf_text is not None and text.strip() != pdf_text:
                 raise ReportHostPortError("source_extraction_incomplete")
             if source_path.suffix.lower() == ".msg" and (
-                    self._ATTACHMENT_ERROR.search(text) or self._EMBEDDED_ERROR.search(text)):
+                    self._ATTACHMENT_LINE.search(text) or self._ATTACHMENT_ERROR.search(text)
+                    or self._EMBEDDED_ERROR.search(text)):
+                raise ReportHostPortError("source_extraction_incomplete")
+            if source_path.suffix.lower() == ".eml" and not self._eml_is_text_only(original):
                 raise ReportHostPortError("source_extraction_incomplete")
             after_sha = hashlib.sha256(source_path.read_bytes()).hexdigest()
             if after_sha != expected_revision:
