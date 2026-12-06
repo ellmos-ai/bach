@@ -42,7 +42,7 @@ def _make_profile():
             "addresses": {"Musterstr. 5": "Waldweg 12"},
             "misc": {
                 "max.mustermann@beispiel.de": "felix.bergmann@example.org",
-                "07761/123456": "07741/987654",
+                "07761/123456": "030/23125987",
             },
         },
     )
@@ -89,7 +89,7 @@ def test_anonymize_eml_headers_body_and_deanonymize_roundtrip(tmp_path):
     assert "Felix Bergmann" in str(msg["Subject"])
     body = msg.get_body(preferencelist=("plain",)).get_content()
     assert "Felix Bergmann" in body
-    assert "07741/987654" in body
+    assert "030/23125987" in body
 
     # De-Anonymisierung (Rueckweg ueber DocumentDeanonymizer / Reverse-Mappings)
     ok2, _ = DocumentDeanonymizer().deanonymize_file(str(path), _make_profile())

@@ -217,8 +217,19 @@ def test_gate_blocks_contact_bank_and_id_numbers_the_scan_did_not_map(service, l
 
 def test_gate_lets_generated_fake_phone_numbers_pass(service):
     session, profile = _profile(service)
-    profile.mappings["phones"]["030 23125123"] = "07742/123456"
+    profile.mappings["phones"]["030 23125123"] = anonymizer_service._generate_fake_phone(["030 23125123"])
     _prompt(service, session, _replace(profile, "Rueckruf unter 030 23125123."))  # keine Sperre
+
+
+def test_generated_fake_phone_numbers_are_drama_numbers_unique_and_never_a_real_one():
+    real = [f"+49 (0)30 23125{i:03d}" for i in range(0, 1000, 2)]  # die Akte enthaelt jede gerade Nummer
+    fakes = []
+    for _ in range(50):
+        fakes.append(anonymizer_service._generate_fake_phone(real + fakes))
+    assert len(set(fakes)) == 50
+    assert all(re.fullmatch(r"030/23125\d\d[13579]", number) for number in fakes), fakes
+    with pytest.raises(ValueError):
+        anonymizer_service._generate_fake_phone(anonymizer_service.TARN_TELEFON)
 
 
 # --- F3: Namen in Ableitungen und Komposita -------------------------------------------------------
