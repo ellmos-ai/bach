@@ -31,6 +31,18 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
 _RUN_ID = re.compile(r"^[0-9a-f]{32}$")
 _TOOL_ROUND_ACTIVITY = re.compile(r"^Tool \[(\d+)\]:")
 _MAX_RESPONSE_BYTES = 2_000_000
+_RESOURCE_START_BLOCKS = {
+    "local_reserve_waiting_memory_reserve": "Für den Worker ist derzeit zu wenig Arbeitsspeicher frei.",
+    "local_reserve_waiting_disk_reserve": "Für den Worker ist derzeit zu wenig Speicherplatz frei.",
+    "local_reserve_unknown_model_observation": "Der Modellstatus des Workers ist derzeit nicht prüfbar.",
+    "local_reserve_unknown_resources": "Die verfügbaren Ressourcen des Workers sind derzeit nicht prüfbar.",
+    "local_reserve_budget_exceeds_host": "Das Modellbudget des Workers überschreitet den Arbeitsspeicher des Hosts.",
+    "local_reserve_model_budget_conflict": "Modell und Ressourcenbudget des Workers stimmen nicht überein.",
+    "local_reserve_missing_model_budget": "Für das Modell des Workers fehlt ein bestätigtes Ressourcenbudget.",
+    "local_reserve_invalid_policy": "Die Einstellungen für die Ressourcenreserve des Workers sind ungültig.",
+    "local_reserve_unknown_model": "Das Modell des Workers ist nicht bestätigt.",
+    "local_reserve_unsupported_provider": "Für den Modellanbieter des Workers fehlt eine lokale Ressourcenprüfung.",
+}
 _SAFE_TEXT_FIELDS = (
     "name", "backend", "model", "resolved_model", "mode", "sub_mode", "role_id", "status", "pause_basis",
     "current_activity", "created_at", "expires_at",
@@ -814,6 +826,17 @@ def _configured_task_prompt(worker_id: str) -> str | None:
     return prompt.strip() or None
 
 
+def _require_worker_readiness(worker_id: str, *, device_token: str, timeout: float = 5.0) -> None:
+    readiness = _request_control_api(
+        "GET", "readiness", device_token=device_token,
+        params={"chat_id": worker_id}, timeout=timeout,
+    )
+    if readiness.get("available") is not True:
+        reason_code = readiness.get("reason_code")
+        reason = _RESOURCE_START_BLOCKS.get(reason_code) if isinstance(reason_code, str) else None
+        raise WorkerActionRejected(reason or "Gewähltes Modell ist derzeit nicht bereit", 503)
+
+
 def start_worker(worker_id: str, *, device_token: str, timeout: float = 8.0,
                  expected_worker_configuration_version: str | None = None,
                  run_prompt: str | None = None) -> dict[str, Any]:
@@ -851,12 +874,7 @@ def start_worker(worker_id: str, *, device_token: str, timeout: float = 8.0,
     if worker.get("status") in {"expired", "deleted"}:
         raise WorkerActionRejected("Worker-Lease ist abgelaufen", 409)
 
-    readiness = _request_control_api(
-        "GET", "readiness", device_token=device_token,
-        params={"chat_id": worker_id}, timeout=timeout,
-    )
-    if readiness.get("available") is not True:
-        raise WorkerActionRejected("Gewähltes Modell ist derzeit nicht bereit", 503)
+    _require_worker_readiness(worker_id, device_token=device_token, timeout=timeout)
 
     task_prompt = run_prompt
     if task_prompt is None:
@@ -941,10 +959,7 @@ def dispatch_blueprint_worker(worker_id: str, configuration_version: str, *,
     agent = next((item for item in snapshot.get("agents", []) if item.get("id") == worker_id), {})
     if not agent or agent.get("enabled") is not True or agent.get("execution_kind") != "worker":
         raise WorkerActionRejected("Worker-Steckplatz fehlt oder ist ausgeschaltet", 409)
-    ready = _request_control_api("GET", "readiness", device_token=device_token,
-                                 params={"chat_id": worker_id})
-    if ready.get("available") is not True:
-        raise WorkerActionRejected("Gewähltes Modell ist derzeit nicht bereit", 503)
+    _require_worker_readiness(worker_id, device_token=device_token)
     admitted = _request_control_api("POST", "workers/run", device_token=device_token,
         body={"id": worker_id, "start_request_id": start_request_id,
               "expected_service_instance": instance, "configuration_version": configuration_version})

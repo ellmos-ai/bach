@@ -589,8 +589,27 @@ def load_skill_instructions(pins: list[dict], *, roots: list[Path] | None = None
     return text
 
 
-def check_write_locks(path: Path) -> None:
-    """Use the installed canonical scanner, including parent and twin locks."""
+def _write_lock_command(target: Path) -> list[str]:
+    roots_file = os.environ.get("BACH_LOCK_ROOTS_FILE")
+    if roots_file:
+        workspace = Path(os.environ.get("BACH_OCEAN_INSTALL_WORKSPACE", ""))
+        state = workspace / "state"
+        scanner = workspace / "modules" / "lock-master" / "lock_scan.py"
+        config = Path(roots_file)
+        if (os.environ.get("BACH_MODE") != "isolated" or not workspace.is_absolute()
+                or not target.is_relative_to(state) or not config.is_relative_to(state)
+                or os.environ.get("BACH_HARVEST_LOCK_SCAN") != str(scanner)):
+            raise PermissionError("Ocean-Sperrprüfung ist auf den eigenen Laufzeitzustand begrenzt")
+        try:
+            verified = (state.resolve(strict=True) == state and target.resolve(strict=True) == target
+                        and config.resolve(strict=True) == config and config.is_file()
+                        and scanner.resolve(strict=True) == scanner and scanner.is_file())
+        except (OSError, RuntimeError) as exc:
+            raise PermissionError("Ocean-Sperrprüfung ist nicht vollständig eingerichtet") from exc
+        if not verified:
+            raise PermissionError("Ocean-Sperrprüfung ist nicht vollständig eingerichtet")
+        return [sys.executable, "-S", str(scanner), "--roots-file", str(config)]
+
     configured = os.environ.get("BACH_LOCK_TOOLS_ROOT")
     if configured:
         directory = Path(configured).expanduser()
@@ -604,6 +623,11 @@ def check_write_locks(path: Path) -> None:
     config = directory / "lock_roots.json"
     if not scanner.is_file() or not config.is_file():
         raise PermissionError("Kanonischer Lock-Scanner ist für Skill-Schreibzugriffe nicht konfiguriert")
+    return [sys.executable, "-S", str(scanner)]
+
+
+def check_write_locks(path: Path) -> None:
+    """Use the installed canonical scanner, including parent and twin locks."""
     target = path if path.is_dir() else path.parent
     while not target.exists() and target != target.parent:
         target = target.parent
@@ -611,7 +635,7 @@ def check_write_locks(path: Path) -> None:
     # Recursively scanning every ancestor also scans unrelated sibling trees.
     from hub._services.chat.worker_write_guard import _darwin_hydrate_argv, has_blocking_hook_guards
     argv = _darwin_hydrate_argv(
-        [sys.executable, "-S", str(scanner), "--check-dir", str(target), "--strict", "--json"],
+        [*_write_lock_command(target), "--check-dir", str(target), "--strict", "--json"],
         run_fn=subprocess.run,
     )
     try:

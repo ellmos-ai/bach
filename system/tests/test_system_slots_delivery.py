@@ -464,6 +464,45 @@ def test_off_switch_saves_desired_state_and_requests_actual_controller_pause(con
     assert next(item for item in result["agents"] if item["id"] == "buddha_always_on")["running"] is None
 
 
+def test_toggle_reports_saved_configuration_and_rejected_start(config_file, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from gui.api import unified_api
+
+    slot_id = "buddha_always_on"
+    version = slots.core_system_agents_snapshot()["configuration_version"]
+    slots.change_core_system_agent(slot_id, version, {"enabled": False})
+    version = slots.core_system_agents_snapshot()["configuration_version"]
+    monkeypatch.setattr(unified_api, "_require_memory_device_token", lambda request: "test-device")
+    control_requests = []
+
+    def control(method, endpoint, **kwargs):
+        control_requests.append((method, endpoint))
+        assert kwargs["device_token"] == "test-device"
+        assert slots.get_system_slot(slot_id)["enabled"] is True
+        if endpoint == "workers":
+            return {"ok": True, "workers": [{"id": slot_id, "status": "idle"}]}
+        if endpoint == "readiness":
+            return {"available": False, "reason_code": "local_reserve_waiting_memory_reserve"}
+        pytest.fail(f"Unerwartete Control-Anfrage: {method} {endpoint}")
+
+    monkeypatch.setattr(adapter, "_request_control_api", control)
+    app = FastAPI()
+    app.include_router(api.router)
+    with TestClient(app) as client:
+        endpoint = f"/api/system/core-agents/{slot_id}/toggle"
+        response = client.post(endpoint, json={"enabled": True, "configuration_version": version})
+        stale = client.post(endpoint, json={"enabled": False, "configuration_version": version})
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "Schalter gespeichert. Start nicht bestätigt. Für den Worker ist derzeit zu wenig Arbeitsspeicher frei."
+    )
+    assert stale.status_code == 409
+    assert slots.get_system_slot(slot_id)["enabled"] is True
+    assert control_requests and all(method == "GET" for method, _ in control_requests)
+
+
 def test_profile_readiness_does_not_replace_active_profile_prompt(config_file, monkeypatch):
     from hub._services.chat import telegram_chat as control
     chat_id = "agent:4:slot:buddha_chat:" + "a" * 32

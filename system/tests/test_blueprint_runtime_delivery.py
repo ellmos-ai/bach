@@ -179,6 +179,24 @@ def test_dispatcher_rejects_uncorrelated_or_invalid_controller_receipts(monkeypa
     assert body['configuration_version']==version and body['expected_service_instance']==instance
 
 
+def test_blueprint_dispatch_reports_resource_block_before_controller_start(monkeypatch):
+    worker_id = "system-blueprint-17"
+    version = "a" * 64
+    call = Mock(side_effect=[
+        {"configuration_version": version, "service_instance": "c" * 32,
+         "agents": [{"id": worker_id, "enabled": True, "execution_kind": "worker"}]},
+        {"available": False, "reason_code": "local_reserve_waiting_disk_reserve"},
+    ])
+    monkeypatch.setattr(adapter, "_request_control_api", call)
+
+    with pytest.raises(adapter.WorkerActionRejected) as exc:
+        adapter.dispatch_blueprint_worker(worker_id, version, device_token="test-device", start_request_id="b" * 32)
+
+    assert exc.value.status_code == 503
+    assert str(exc.value) == "Für den Worker ist derzeit zu wenig Speicherplatz frei."
+    assert [entry.args[:2] for entry in call.call_args_list] == [("GET", "system-slots"), ("GET", "readiness")]
+
+
 def test_changing_grants_revokes_an_admitted_blueprint_generation(state):
     from hub._services.chat import telegram_chat as control
     bp = save(state)

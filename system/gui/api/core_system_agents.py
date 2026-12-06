@@ -178,11 +178,22 @@ async def toggle_core_system_agent(slot_id: str, request: Request, payload: dict
     enabled = payload.get("enabled")
     if type(enabled) is not bool:
         raise HTTPException(400, "Gewünschter Schalterzustand erforderlich")
+    from .unified_api import _require_memory_device_token
+    from .worker_status_adapter import read_worker_status, start_worker, worker_action
+
+    token = _require_memory_device_token(request)
     try:
-        from .unified_api import _require_memory_device_token
-        from .worker_status_adapter import worker_action, start_worker, read_worker_status
-        token = _require_memory_device_token(request)
         change_core_system_agent(slot_id, _version(payload), {"enabled": enabled})
+    except KeyError as exc:
+        raise HTTPException(404, "Unbekannte System-Agenten-ID") from exc
+    except RuntimeError as exc:
+        if str(exc) == "configuration_version_conflict":
+            raise HTTPException(409, "Konfiguration wurde inzwischen geändert") from exc
+        raise HTTPException(503, "Schalterzustand konnte nicht bestätigt werden") from exc
+    except (OSError, ValueError, TypeError) as exc:
+        raise HTTPException(503, "Schalterzustand konnte nicht bestätigt werden") from exc
+
+    try:
         action = None
         worker_slot = slot_id == "buddha_always_on" or current.get("execution_kind") == "worker"
         if worker_slot:
@@ -204,13 +215,10 @@ async def toggle_core_system_agent(slot_id: str, request: Request, payload: dict
         }
         return result
     except WorkerActionRejected as exc:
-        raise HTTPException(exc.status_code, str(exc))
-    except RuntimeError:
-        raise HTTPException(409, "Konfiguration wurde inzwischen geändert")
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(503, "Schalter gespeichert; Ausführungszustand nicht bestätigt. Status neu prüfen.")
+        operation = "Start" if enabled else "Pause"
+        raise HTTPException(exc.status_code, f"Schalter gespeichert. {operation} nicht bestätigt. {exc}") from exc
+    except (HTTPException, RuntimeError, OSError, ValueError, TypeError) as exc:
+        raise HTTPException(503, "Schalter gespeichert. Ausführungszustand nicht bestätigt.") from exc
 
 
 
