@@ -66,6 +66,7 @@ Die Fehlermeldung nennt immer beides: was gefunden wurde und wie man es geradezi
 
 import importlib
 import inspect
+import re
 from collections import namedtuple
 
 try:  # Python 3.8+
@@ -126,6 +127,23 @@ def _declared_urls(distribution_name):
     return tuple(urls)
 
 
+# Umzug ellmos-ai -> open201miles: Ein per SHA gepinnter Modulstand von VOR dem Umzug
+# nennt in seinen Paket-Metadaten weiter die alte Adresse -- der Pin laesst sich nicht
+# nachtraeglich umschreiben. GitHub leitet die alte Adresse auf das umgezogene Repo um,
+# sie bezeichnet also dasselbe Repository und ist kein fremdes Paket. Gilt nur fuer den
+# Eigentuemer-Wechsel bei gleichem Repo-Namen; jede andere Herkunft bleibt fremd.
+_MOVED_OWNER = ("github.com/open201miles/", "github.com/ellmos-ai/")
+
+
+def _accepted_origins(repo_url):
+    """Erwartete Herkunft, dazu dieselbe Adresse unter dem frueheren Eigentuemer."""
+    erwartet = repo_url.lower()
+    neu, alt = _MOVED_OWNER
+    if erwartet.startswith(neu):
+        return (erwartet, alt + erwartet[len(neu):])
+    return (erwartet,)
+
+
 def _points_elsewhere(seam):
     """Nennt die installierte Distribution eine Herkunft, und ist es nicht unsere?
 
@@ -135,8 +153,10 @@ def _points_elsewhere(seam):
     # Gross-/Kleinschreibung ignorieren: Hosts sind case-insensitive, und eine
     # Distribution darf `https://GitHub.com/ellmos-ai/...` schreiben, ohne deshalb
     # als fremd zu gelten (Hinweis aus dem Zweitmodell-Review zu PR #43).
-    erwartet = seam.repo_url.lower()
-    return bool(urls) and not any(erwartet in url.lower() for url in urls)
+    erwartet = _accepted_origins(seam.repo_url)
+    # Repo-Name muss enden: `.../web-scraper-fork` ist nicht `.../web-scraper`.
+    muster = [re.compile(re.escape(e) + r"(?:\.git)?(?:[/#?]|$)") for e in erwartet]
+    return bool(urls) and not any(m.search(url.lower().strip()) for m in muster for url in urls)
 
 
 def _foreign_package_hint(seam):

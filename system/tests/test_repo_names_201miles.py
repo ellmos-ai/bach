@@ -18,11 +18,14 @@ OLD, NEW = "ellmos-ai/bach", "open201miles/mile200"
 
 def test_names_new_first_and_nothing_else():
     assert repo_names.names(OLD) == repo_names.names(NEW) == (NEW, OLD)
-    assert repo_names.names("open201miles/201miles-adaptive-installer") == ("open201miles/201miles-adaptive-installer", "open201miles/201miles-adaptive-installer")
+    assert repo_names.names("ellmos-ai/open-ocean") == ("open201miles/201miles-adaptive-installer", "ellmos-ai/open-ocean")
+    assert repo_names.names("open201miles/201miles-adaptive-installer") == repo_names.names("ellmos-ai/open-ocean")
+    for new, old in repo_names.MOVED.items():
+        assert new != old, "an entry that maps a name to itself drops the old-name fallback"
     assert repo_names.names("open201miles/skills") == ("open201miles/skills",)
     assert repo_names.same(NEW, OLD) and repo_names.same("Ellmos-AI/Bach", NEW)
     assert not repo_names.same("open201miles/bach", OLD)
-    assert not repo_names.same("open201miles/201miles-adaptive-installer", OLD)
+    assert not repo_names.same("ellmos-ai/open-ocean", OLD)
 
 
 @pytest.mark.parametrize("registered, expected", [
@@ -190,7 +193,7 @@ def test_observer_talks_to_the_name_github_answers_with(monkeypatch, live, ok):
 
 
 @pytest.mark.parametrize("url, admitted", [
-    ("https://github.com/open201miles/marblerun.git", True),
+    ("https://github.com/ellmos-ai/marblerun.git", True),
     ("https://github.com/open201miles/marblerun.git", True),
     ("https://github.com/open201miles/marblerun-fork.git", False),
     ("https://github.com/someone/marblerun.git", False),
