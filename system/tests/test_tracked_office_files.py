@@ -13,7 +13,24 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 ALLOWLIST = Path(__file__).with_name("office_mail_allowlist.txt")
-EXTENSIONS = ("docx", "doc", "xlsx", "xls", "odt", "ods", "pdf", "msg", "eml")
+EXTENSIONS = (
+    "docx",
+    "doc",
+    "docm",
+    "dotx",
+    "xlsx",
+    "xls",
+    "xlsm",
+    "pptx",
+    "ppt",
+    "odt",
+    "ods",
+    "odp",
+    "pdf",
+    "rtf",
+    "msg",
+    "eml",
+)
 OFFICE_OR_MAIL = re.compile(rf"\.(?:{'|'.join(EXTENSIONS)})$", re.IGNORECASE)
 
 
@@ -63,8 +80,22 @@ def test_allowlist_entries_are_tracked_justified_and_not_ignored():
 
 
 def test_gitignore_blocks_every_office_and_mail_extension():
-    probes = [f"system/hub/neuer-bericht.{ext}" for ext in EXTENSIONS]
+    # Auch großgeschrieben: Linux vergleicht groß/klein getrennt (core.ignorecase=false).
+    probes = [
+        f"system/hub/neuer-bericht.{e}"
+        for ext in EXTENSIONS
+        for e in (ext, ext.upper())
+    ]
     # Negativkontrolle: gleicher Ort, andere Endung, darf nicht gesperrt sein.
     control = "system/hub/neuer-bericht.py"
-    ignored = set(_git("check-ignore", "--no-index", *probes, control).splitlines())
+    ignored = set(
+        _git(
+            "-c",
+            "core.ignorecase=false",
+            "check-ignore",
+            "--no-index",
+            *probes,
+            control,
+        ).splitlines()
+    )
     assert ignored == set(probes)
