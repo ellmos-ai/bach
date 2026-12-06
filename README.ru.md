@@ -486,7 +486,7 @@ SchedulerService для задач по расписанию (цепочки, з
 
 | Уровень | Проект | Описание | Репозиторий |
 |------|---------|-------------|-------------|
-| 1 | **USMC** | United Shared Memory Client — родник (только общая память) | [github.com/ellmos-ai/usmc](https://github.com/ellmos-ai/usmc) |
+| 1 | **USMC** | United Shared Memory Client — родник (только общая память) | [github.com/open201miles/usmc](https://github.com/open201miles/usmc) |
 | 2 | **Rinnsal** | Ручеёк — USMC + llmauto (оркестрация LLM), предельно компактная система | [github.com/ellmos-ai/rinnsal](https://github.com/ellmos-ai/rinnsal) |
 | 3 | **BACH** | Поток, объединяющий всё: 113+ обработчиков, 1870+ навыков, агенты, GUI, мост | [github.com/ellmos-ai/bach](https://github.com/ellmos-ai/bach) |
 

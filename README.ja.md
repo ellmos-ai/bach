@@ -486,7 +486,7 @@ SchedulerServiceによる時刻ベースのジョブ（チェーン、タスク�
 
 | Tier | プロジェクト | 説明 | リポジトリ |
 |------|------------|------|-------------|
-| 1 | **USMC** | United Shared Memory Client — 共有メモリのみの泉 | [github.com/ellmos-ai/usmc](https://github.com/ellmos-ai/usmc) |
+| 1 | **USMC** | United Shared Memory Client — 共有メモリのみの泉 | [github.com/open201miles/usmc](https://github.com/open201miles/usmc) |
 | 2 | **Rinnsal** | せせらぎ — USMC + llmauto（LLMオーケストレーション）の非常にコンパクトな構成 | [github.com/ellmos-ai/rinnsal](https://github.com/ellmos-ai/rinnsal) |
 | 3 | **BACH** | すべてを結びつける流れ — 113以上のハンドラー、1870以上のスキル、エージェント、GUI、ブリッジ | [github.com/ellmos-ai/bach](https://github.com/ellmos-ai/bach) |
 

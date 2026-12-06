@@ -42,7 +42,7 @@ def test_disabled_provider_does_not_import_or_initialize(monkeypatch):
 
 @pytest.mark.parametrize("url,commit,version", [("https://other.invalid/policy-registry", adapter.PIN, adapter.VERSION),
     (adapter.REPOSITORY, "b"*40, adapter.VERSION), (adapter.REPOSITORY, adapter.PIN, "999"),
-    ("https://user:password@github.com/ellmos-ai/policy-registry", adapter.PIN, adapter.VERSION)])
+    ("https://user:password@github.com/open201miles/policy-registry", adapter.PIN, adapter.VERSION)])
 def test_foreign_or_unpinned_package_is_rejected_before_import(monkeypatch, url, commit, version):
     monkeypatch.setenv("BACH_POLICY_REGISTRY_ENABLED", "1")
     record = {"url": url, "vcs_info": {"vcs": "git", "commit_id": commit}}

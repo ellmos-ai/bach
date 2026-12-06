@@ -68,47 +68,47 @@ pyautogui>=0.9.54         # GUI automation (prompt session, ATI)
 # Assistant-Fachkerne (Nachrichten Welle 1, Notify Welle 3): privates Repo; auf Hosts als Klon + `pip install -e` bereitstellen
 assistant-core @ git+https://github.com/ellmos-ai/assistant-core.git@5b8ec5e689e25d0d342e44c68a4ba2024427b0be
 # Konten-Fachkern (Welle 2, D-20260903-003 = A): bank_accounts core (gui/server.py, hub/steuer.py CAMT import)
-accounts-core @ git+https://github.com/ellmos-ai/accounts-core.git@v0.1.1
+accounts-core @ git+https://github.com/open201miles/accounts-core.git@v0.1.1
 # Scheduler-Fachkern (TRANSFER-03, MODULRUECKTRANSFER Stufe 3): Provider-Seam hub/scheduler_provider.py;
 # Rollback via BACH_USE_EXTERNAL_SCHEDULER=0; Legacy-Job-Store bleibt Fail-Closed-Fallback
-ellmos-scheduler @ git+https://github.com/ellmos-ai/ellmos-scheduler.git@698b22ceccde4f83c2680d2d957e394317667869
+ellmos-scheduler @ git+https://github.com/open201miles/201miles-scheduler.git@698b22ceccde4f83c2680d2d957e394317667869
 # Topologie- & Health-Checks (TRANSFER-05, MODULRUECKTRANSFER Stufe 5): Provider-Seam hub/explorer_provider.py;
 # native Port-/Zombie-/Lock-Audits in hub/system_audit.py bleiben unabhaengig; Rollback via BACH_USE_EXTERNAL_EXPLORER=0
-system-explorer @ git+https://github.com/ellmos-ai/system-explorer.git@bd250b1a5e081ea95df2cfdbc21a676d1db40712
+system-explorer @ git+https://github.com/open201miles/system-explorer.git@bd250b1a5e081ea95df2cfdbc21a676d1db40712
 # Memory-Lifecycle-Hooks (TRANSFER-06, MODULRUECKTRANSFER Stufe 6): Provider-Seam hub/memory_hook_provider.py;
 # BachMemoryBackend liefert die read-only-API fuer memoryhookers reservierten bach-Backend-Slot; Rollback via BACH_USE_EXTERNAL_MEMORYHOOKS=0
-memoryhooker @ git+https://github.com/ellmos-ai/memoryhooker.git@e70e6fd8225336de058b7e988c63e6e947d607ce
+memoryhooker @ git+https://github.com/open201miles/memoryhooker.git@e70e6fd8225336de058b7e988c63e6e947d607ce
 # Workflow-Lifecycle-Checks (TRANSFER-06, MODULRUECKTRANSFER Stufe 6): Interceptor-Slot in core/hooks.py,
 # Provider-Seam hub/workflow_hook_provider.py, Installation ueber hub/__init__.py; Rollback via BACH_USE_EXTERNAL_WORKFLOWHOOKS=0
 # 0.3.1 declares hook-master as an install dependency; keep this pin and memoryhooker on the same hook-master commit (b9e15ec).
-workflowhooker @ git+https://github.com/ellmos-ai/WORKFLOWHOOKER.git@dc4a9a59ccc79026a40f0f0f2f3566fcf1e281da
+workflowhooker @ git+https://github.com/open201miles/workflowhooker.git@dc4a9a59ccc79026a40f0f0f2f3566fcf1e281da
 # Multi-Host Delta-Replikation (TRANSFER-07, MODULRUECKTRANSFER Stufe 7): Provider-Seam
 # hub/transit_sync_provider.py, Verdrahtung in hub/db_sync.py; Rollback via BACH_USE_EXTERNAL_TRANSITSYNC=0
-sqlite-transit-sync @ git+https://github.com/ellmos-ai/sqlite-transit-sync.git@d1509e5f25bbd35e6658d2889b9bfb9f1ff9b573
+sqlite-transit-sync @ git+https://github.com/open201miles/sqlite-transit-sync.git@d1509e5f25bbd35e6658d2889b9bfb9f1ff9b573
 # Web-Scrape-Kern (Einheit 4c, T-20260818-903104603): canonical ist seit PR #38 der Default,
 # daher Kern- statt Optional-Abhaengigkeit. SHA-Pin statt Paketname -- der Name `web-scraper`
 # ist auf PyPI fremd belegt (Vahid Vaezian 1.0, 2018); kein Tag im Repo, 3078116 = max_redirects.
-web-scraper @ git+https://github.com/ellmos-ai/web-scraper.git@3078116fa4d3d9a94f6e012645b4af5d7fe9de3e
+web-scraper @ git+https://github.com/open201miles/web-scraper.git@3078116fa4d3d9a94f6e012645b4af5d7fe9de3e
 # Dokumentextraktions-Fachkern (Einheit 5b, T-20260818-903104603): Der kanonische Seam
 # verlangt für regelbasierte Abnehmer Fließtext. Direkt per SHA beziehen statt als
 # Paket. Fresh-Start 2026-09-26 (T-20260926-943955506-Folge): das alte Repo trug einen
 # realen lokalen Pfad in einer frühen Commit-Historie; archiviert als privates
-# ellmos-ai/doc-services-history, neu aufgesetzt als ellmos-ai/doc-services mit genau
+# ellmos-ai/doc-services-history, neu aufgesetzt als open201miles/doc-services mit genau
 # einem Commit. CI schließt doc-services weiterhin aus (PR #111), der Pin wird dennoch
 # nachgezogen, damit ein lokaler Install nicht ins Leere zeigt.
-doc-services @ git+https://github.com/ellmos-ai/doc-services.git@cdd2f6a7fffdef75e6aeb1b7d7008d384b6ecdc0
+doc-services @ git+https://github.com/open201miles/doc-services.git@cdd2f6a7fffdef75e6aeb1b7d7008d384b6ecdc0
 # Session-Checkpoint-Fachkern (S5, T-20260920-823767362): neutraler K9-Carrier fuer
 # hub/session_checkpoint_adapter.py; SnapshotHandler bleibt bis zur Verdrahtung unveraendert.
-session-checkpoint @ git+https://github.com/ellmos-ai/session-checkpoint.git@a0b89ad135f723c825f64cba8e8fb4d9f8d529b5
+session-checkpoint @ git+https://github.com/open201miles/session-checkpoint.git@a0b89ad135f723c825f64cba8e8fb4d9f8d529b5
 # Chat-Runtime (Welle 2, D-20260830-002): neutraler Fachkern fuer hub/_services/chat/chat_runtime.py
 ellmos-chat @ git+https://github.com/ellmos-ai/ellmos-chat.git@1a12f79aa2bb81487758458f9f94a524afc84906
 # Abschlussvertrag worker_policy + worker_selection (Task #2456): taskplan 0.7.3 liefert
 # taskplan.worker_policy (worker-review-policy.v1alpha1) und taskplan.worker_selection (worker-selection.v1).
 # Pin = Stand, den der Mac-Dienst (~/.venvs/bach) tatsaechlich ausfuehrt (T-20261203-371786226, 05.12.2026).
-taskplan @ git+https://github.com/ellmos-ai/task-master.git@23ddcb3b66bdbff03342872adf5a096333a4a30c
+taskplan @ git+https://github.com/open201miles/task-master.git@23ddcb3b66bdbff03342872adf5a096333a4a30c
 
 python-telegram-bot
 # Native agent/skill sequences: reviewed API v1 from the canonical MarbleRun module.
-llmauto @ git+https://github.com/ellmos-ai/marblerun.git@e136ab3a632bcd663a510ef1c2ed666f6300b6bf
+llmauto @ git+https://github.com/open201miles/marblerun.git@e136ab3a632bcd663a510ef1c2ed666f6300b6bf
 # Standard-library TOML parser compatibility for supported Python 3.10 hosts.
 tomli>=2.0; python_version < "3.11"

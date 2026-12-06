@@ -309,7 +309,7 @@ def test_legacy_path_is_used_when_explicitly_selected(handler, monkeypatch):
 
 RECORDED_GET = {
     "operation": "get",
-    "url": "https://raw.githubusercontent.com/ellmos-ai/web-scraper/main/README.md",
+    "url": "https://raw.githubusercontent.com/open201miles/web-scraper/main/README.md",
     "status": 200,
     "content_type": "text/plain; charset=utf-8",
     "length": 6467,

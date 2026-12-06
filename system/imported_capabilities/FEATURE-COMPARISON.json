@@ -820,7 +820,7 @@
           "ruff>=0.6"
         ],
         "templates": [
-          "report-forge @ git+https://github.com/ellmos-ai/report-forge.git@d581596084037b0b3a4768cda1e9c938a8687eaa"
+          "report-forge @ git+https://github.com/open201miles/report-forge.git@d581596084037b0b3a4768cda1e9c938a8687eaa"
         ]
       },
       "dependency_manifests": {
@@ -1386,7 +1386,7 @@
               "name": "report-forge",
               "version": "1.1.4",
               "source": {
-                "git": "https://github.com/ellmos-ai/report-forge.git?rev=d581596084037b0b3a4768cda1e9c938a8687eaa#d581596084037b0b3a4768cda1e9c938a8687eaa"
+                "git": "https://github.com/open201miles/report-forge.git?rev=d581596084037b0b3a4768cda1e9c938a8687eaa#d581596084037b0b3a4768cda1e9c938a8687eaa"
               },
               "dependencies": [
                 {
@@ -111330,7 +111330,7 @@
       "surface_role": "declared-api",
       "path": "src/sentinel_fleet/core/skills.py",
       "git_blob": "b1a42079895c5f32d8d5b42c31bb3cfa263a0850",
-      "docstring": "Skill Registry, Discovery & Governance Engine based on ellmos-ai/skills and ControlCenter-MCP.",
+      "docstring": "Skill Registry, Discovery & Governance Engine based on open201miles/skills and ControlCenter-MCP.",
       "imports": [
         {
           "module": "os",

@@ -11,7 +11,7 @@ Der maßgebliche GUI-Kit-Pin steht in [../system/gui/kit_manifest.json](../syste
 
 | Fakt | Wert | Beleg |
 |---|---|---|
-| Repository | github.com/ellmos-ai/ellmos-system-gui | kit_manifest.json:3 |
+| Repository | github.com/open201miles/201miles-universal-gui | kit_manifest.json:3 |
 | Source-Commit (Pin) | a42adda6a9fe8d892578db3f7a09f7c1bef653ef | kit_manifest.json:4 |
 | Version | 0.2.29 | kit_manifest.json:5 |
 | Manifest-Schema | ellmos-system-gui.dist.v1 | kit_manifest.json:6 |

@@ -486,7 +486,7 @@ SchedulerService 用于基于时间的任务（链、任务、脚本），hook �
 
 | 层级 | 项目 | 描述 | 仓库 |
 |------|------|------|------|
-| 1 | **USMC** | United Shared Memory Client — 泉眼（仅共享记忆） | [github.com/ellmos-ai/usmc](https://github.com/ellmos-ai/usmc) |
+| 1 | **USMC** | United Shared Memory Client — 泉眼（仅共享记忆） | [github.com/open201miles/usmc](https://github.com/open201miles/usmc) |
 | 2 | **Rinnsal** | 细流 — USMC + llmauto（LLM 编排），极其精简 | [github.com/ellmos-ai/rinnsal](https://github.com/ellmos-ai/rinnsal) |
 | 3 | **BACH** | 汇流成一体的溪流 — 113+ 个处理器、1870+ 项技能、代理、GUI 和桥接 | [github.com/ellmos-ai/bach](https://github.com/ellmos-ai/bach) |
 

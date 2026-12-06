@@ -8,7 +8,7 @@
 |---|---|---|
 | **Gemeinsame GUI (`ellmos-system-gui`)** | Einzige kanonische GUI (`v0.2.30`, 42 Seiten inkl. 4-Stufen-Onboarding `SET-02`) auf Windows & Mac Studio aktiv | Release `v0.2.30` (`1277f0afc6e5`, SHA-256 `f6f9d7c5...`, 42 Seiten) gebaut, veröffentlicht und in `kit_manifest.json` / `gui-consumer.v1.json` gepinnt |
 | **Ocean-Stack-Consumer-Brücke (`ocean_stack_bridge.py`)** | Alle 12 kanonischen Kernmodule produktiv in `ocean_stack_status()` gebunden | **12 / 12 gebunden** (`ocean-resources`, `task-master`, `ellmos-worker`, `review-policy`, `escalation-ladder`, `persona-routing`, `learning-loop`, `agent-library`, `capability-views`, `governance-bridge`, `doc-keeper`, `agents-heart`) |
-| **Neue Modul-Repos (`ocean-resources`, `agents-heart`)** | Eigenständige GitHub-Repos unter `ellmos-ai/*` + Katalog-Registrierung | **`ellmos-ai/ocean-resources` (`06aa475`)** & **`ellmos-ai/agents-heart` (`a4ec348`)** erstellt, gepusht, geklont und in `.MODULES/modules.catalog.json` registriert |
+| **Neue Modul-Repos (`ocean-resources`, `agents-heart`)** | Eigenständige GitHub-Repos unter `ellmos-ai/*` + Katalog-Registrierung | **`open201miles/201miles-resources` (`06aa475`)** & **`open201miles/agents-heart` (`a4ec348`)** erstellt, gepusht, geklont und in `.MODULES/modules.catalog.json` registriert |
 | **Desktop-Harness (`#2337`) & Store-Readiness (`#2497`)** | Gemeinsamer Desktop-Vertrag + 15/15 Store-Readiness-Checks grün | `desktop_harness_contract.py` in `open-ocean`, `ellmos-system-gui` & `bach`; `store_readiness.py` 15/15 grün |
 | **Automatische API-/CLI-Referenz (`#2556`)** | Aus Code generierte HTTP-/CLI-Referenz mit CI-Drift-Test | `system/tools/generate_api_cli_reference.py`, `docs/api/*` und `test_api_cli_reference_drift.py` aktiv |
 
@@ -37,7 +37,7 @@ Mit dem GUI-Meilenstein `v3.15.0` (*„BACH fließt ins Meer – gemeinsame GUI�
    - **Programm „Modell-Backend = das Herz von BACH“ (unten ab Z. 860):** Die offenen Punkte vom 13.09.2026 sind entschieden und modular aufgeteilt: Besetzung/Autorisierung in `agents-heart` + `persona-routing`, Vorlagen in `agent-library`, Ressourcen/RAM-Distributor in `ocean-resources`, atomarer Task-Claim in SALT (`task_lease.py` / `taskplan.lease`) und Single-Writer-Schutz in Polarstern (`resource_lease.py`).
    - **Trithon / Muschelgrund / Polarstern:** Polarstern (`resource_lease.py`) und SALT-Taskleases laufen produktiv; Muschelgrund (`trithon/muschelgrund.py`) ist als idempotente, datenschutzgefilterte Fact/Lesson-Projektion abgeschlossener Receipts (`status == "done"`) nach USMC definiert; die Herauslösung von `trithon` in ein eigenes Ocean-Modul folgt für den Multi-Host-Verbundmodus.
    - **SentinelFleet-/Schwester-Repo-Übernahmen (unten ab Z. 2040):** Durch Nutzerentscheidung vom 25.10.2026 (MIT-Neulizenzierung durch Lukas Geiger) wandern die Fähigkeiten aus der isolierten Kopie `system/imported_capabilities/` in echte Ocean-Module (`content-guard` in `ellmos-development-system`, DNS-Pinning in `web-scraper`, Außenwirkungs-Raster in Governance).
-   - **Quellenübergreifender Wissensindex (unten ab Z. 2019):** **ERLEDIGT durch `gardener`** (`ellmos-ai/GARDENER`, FTS5-Tabelle `everything` über Dual-DB `~/.gardener/gardener.db` + `~/.gardener/user.db`).
+   - **Quellenübergreifender Wissensindex (unten ab Z. 2019):** **ERLEDIGT durch `gardener`** (`open201miles/gardener`, FTS5-Tabelle `everything` über Dual-DB `~/.gardener/gardener.db` + `~/.gardener/user.db`).
 
 ## Verbindliche Produkt- & Meilenstein-Roadmap (Nutzerentscheidung 2026-10-31)
 
@@ -314,7 +314,7 @@ Automatisierter Lauf (BACH TASKS UND DEV). Befund, erledigte Roadmap-Ziele und S
   - Task #-10 erledigt gemeldet.
 
 - **Lokales Ocean-Resources Repository gebunden:**
-  - `https://github.com/ellmos-ai/ocean-resources.git` geklont unter `C:\_Local_DEV\repos\ocean-resources`.
+  - `https://github.com/open201miles/201miles-resources.git` geklont unter `C:\_Local_DEV\repos\ocean-resources`.
 
 - **PromptBoard GUI Drag & Drop JSON-Import (Task #-12, Erledigt):**
   - Prompt-Bibliothek (`system/gui/templates/prompt-library.html`) um Drag & Drop-Dateiupload und Datei-Auswahl (`.json`) erweitert.
@@ -1398,7 +1398,7 @@ Wahl. Die Schritte 5 bis 9 bleiben bis zur Antwort gesperrt.
 
 BACH betrieb ursprünglich einen **eigenen Fork** der clutch-Idee (`hub/_services/delegation/` +
 `hub/clutch.py` + `hub/partner.py`). Das eigenständige Package **clutch**
-(`.TOPICS/.AI/.MODULES/clutch`, `ellmos-ai/clutch`) ist zur state-of-the-art Routing-Anwendung
+(`.TOPICS/.AI/.MODULES/clutch`, `open201miles/clutch`) ist zur state-of-the-art Routing-Anwendung
 ausgebaut worden: Engine + Kimi (CLI/API/Ollama, **API live getestet**), zweck-/bildbewusstes
 Routing, Modell-Discovery, CLI, Service-Layer (Sessions/Prompts/Profile/ChatRuntime), Web-UI,
 Toolset-Permissions (default-deny), 230 Tests grün.
@@ -1423,7 +1423,7 @@ kein Feature-Sync mehr). BACH soll den Umgang mit dem Modul prüfen und seinen F
 - **Doku-Nachlauf (Stand 2026-09-16: ERLEDIGT, BACH-Task 1228):** Die
   `clutch/docs/BACH_MIGRATION.md` steht im kanonischen Modul-Bus
   (`.TOPICS/.AI/.MODULES/.ORCHESTRATION/clutch/docs/`) und im lokalen Klon
-  (`ellmos-ai/clutch`) auf dem Ist-Stand „ABGESCHLOSSEN“ (Cutover 2026-07-22,
+  (`open201miles/clutch`) auf dem Ist-Stand „ABGESCHLOSSEN“ (Cutover 2026-07-22,
   BACH-Task 1150); eine „vorbereitet“-Fassung existiert nicht mehr. Das Dokument
   bleibt als interne Doku bewusst nicht oeffentlich (clutch-.gitignore: interne
   Planungs-/Migrationsdocs mit BACH-Pfaden/Refs). Die frühere Task-Referenz
@@ -2411,7 +2411,7 @@ BACH **ist** bereits ein MCP-Server: `system/tools/mcp_server.py` v2.2.0 (FastMC
 
 - Machbarkeitsanalyse: diese ROADMAP-Sektion
 - Bestehender Server: `system/tools/mcp_server.py` (v2.2.0)
-- Control-Plane: `ellmos-ai/ellmos-controlcenter-mcp` (lokal `.AI/.MCP/ellmos-controlcenter-mcp`)
+- Control-Plane: `open201miles/controlcenter-mcp` (lokal `.AI/.MCP/ellmos-controlcenter-mcp`)
 - Plugin-Muster (bereits in BACH): `core/registry.py`, `core/plugin_api.py` (vgl. `.AI/.MODULES/plugin_system_example`)
 - Gegenanalyse „lokal redundant": `wiki/mcp_toolstack.txt`
 - Distributionshinweise: `system/skills/workflows/npm-mcp-publish.md` und diese ROADMAP-Sektion
@@ -2421,7 +2421,7 @@ BACH **ist** bereits ein MCP-Server: `system/tools/mcp_server.py` v2.2.0 (FastMC
 
 ## Cross-Source-Wissensindex (Notiz 2026-07-06) — ERLEDIGT durch `gardener`
 
-> **Status (2026-10-31): KOMPLETT / ERLEDIGT durch `gardener` (`ellmos-ai/GARDENER`).** Gardener stellt über seine FTS5-Tabelle `everything` und die Dual-DB-Architektur (`~/.gardener/gardener.db` für Systemwissen + `~/.gardener/user.db` für Nutzerdaten, `find()` via `ATTACH`) genau diesen passiven, quellenübergreifenden Wissensindex für BACH, Rinnsal und Ocean bereit (siehe `SYSTEM-MANIFEST.md` §3.1).
+> **Status (2026-10-31): KOMPLETT / ERLEDIGT durch `gardener` (`open201miles/gardener`).** Gardener stellt über seine FTS5-Tabelle `everything` und die Dual-DB-Architektur (`~/.gardener/gardener.db` für Systemwissen + `~/.gardener/user.db` für Nutzerdaten, `find()` via `ATTACH`) genau diesen passiven, quellenübergreifenden Wissensindex für BACH, Rinnsal und Ocean bereit (siehe `SYSTEM-MANIFEST.md` §3.1).
 
 Erkenntnis aus dem ctx-/n8n-manager-Strang (Luca King / ctxrs).
 

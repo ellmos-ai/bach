@@ -4,7 +4,7 @@ Dieses Dokument definiert den Meilenstein und seine Abnahmekriterien. Versionsme
 
 ## Architektur des Meilensteins
 
-- Einzige Quelle für die gemeinsame Web-GUI: `ellmos-ai/ellmos-system-gui`.
+- Einzige Quelle für die gemeinsame Web-GUI: `open201miles/201miles-universal-gui`.
 - BACH konsumiert einen festen GUI-Quellcommit und ein geprüftes Releasearchiv. Renderer, Clientskripte und Assets werden im gemeinsamen GUI-Repository weiterentwickelt.
 - BACH behält seine API, Fachlogik, kanonische TaskDB und private Konfiguration. Die gemeinsame GUI besitzt diese Daten nicht.
 - `system/gui/web` ist eine gekennzeichnete Übergangs-/Archivkopie. Der bestehende Rückweg für Hosts ohne Release-Konfiguration bleibt bis zu einer gesonderten Caller- und Hostabnahme erhalten.

@@ -492,7 +492,7 @@ def test_worker_repository_gate_accepts_only_after_native_enrollment(native, mon
     native.dispatcher().dispatch()
     assert WorkerLeaseBinding._repository_rejection_reason(row, slot) is None
     assert WorkerLeaseBinding._repository_rejection_reason(
-        row, {"allowed_repositories": ["ellmos-ai/open-ocean"]}) == "repository_not_allowed"
+        row, {"allowed_repositories": ["open201miles/201miles-adaptive-installer"]}) == "repository_not_allowed"
 
 
 def test_create_hook_sees_committed_private_receipt(native, monkeypatch):
@@ -510,7 +510,7 @@ def test_create_hook_sees_committed_private_receipt(native, monkeypatch):
 
 
 def test_source_repository_mismatch_never_creates_a_task(native):
-    _git(native.root, "remote", "set-url", "origin", "https://github.com/ellmos-ai/open-ocean")
+    _git(native.root, "remote", "set-url", "origin", "https://github.com/open201miles/201miles-adaptive-installer")
     with pytest.raises(RuntimeError, match="maintenance_source_unverified"):
         native.dispatcher().dispatch()
     assert native.rows() == []
@@ -725,7 +725,7 @@ def test_new_task_rechecks_live_source_and_fences_after_external_proof(native, m
                     _git(native.root, "add", "docs/README.md")
                     _git(native.root, "commit", "-m", "Concurrent live source advancement")
             elif change == "origin":
-                _git(native.root, "remote", "set-url", "origin", "https://github.com/ellmos-ai/open-ocean")
+                _git(native.root, "remote", "set-url", "origin", "https://github.com/open201miles/201miles-adaptive-installer")
             changed.append(change)
         return {"source_sha": native.revision}
 

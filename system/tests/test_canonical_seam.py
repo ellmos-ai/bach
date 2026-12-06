@@ -36,7 +36,7 @@ def make_seam(**overrides):
         module="stub_canonical_module",
         attribute="WebScraper",
         distribution="web-scraper",
-        repo_url="github.com/ellmos-ai/web-scraper",
+        repo_url="github.com/open201miles/web-scraper",
         params=("timeout", "max_bytes", "max_redirects"),
         operations=("get", "headers"),
         env_var="BACH_WEB_SCRAPE_ENGINE",
@@ -153,7 +153,7 @@ def test_metadata_pointing_at_another_repository_is_rejected(monkeypatch):
 
     message = str(excinfo.value)
     assert "vvaezian" in message, "say what was actually found"
-    assert "github.com/ellmos-ai/web-scraper" in message, "and what was expected"
+    assert "github.com/open201miles/web-scraper" in message, "and what was expected"
 
 
 def test_a_distribution_without_urls_is_not_treated_as_foreign(monkeypatch):
@@ -173,17 +173,17 @@ def test_url_case_does_not_decide_identity(monkeypatch):
     install(monkeypatch, "stub_canonical_module", good_module())
     monkeypatch.setattr(
         canonical_seam, "_declared_urls",
-        lambda _name: ("https://GitHub.com/ellmos-AI/Web-Scraper",),
+        lambda _name: ("https://GitHub.com/open201miles/web-scraper",),
     )
 
-    assert require_canonical(make_seam(repo_url="github.com/ellmos-ai/web-scraper"))
+    assert require_canonical(make_seam(repo_url="github.com/open201miles/web-scraper"))
 
 
 def test_our_own_urls_are_accepted(monkeypatch):
     install(monkeypatch, "stub_canonical_module", good_module())
     monkeypatch.setattr(
         canonical_seam, "_declared_urls",
-        lambda _name: ("Homepage, https://github.com/ellmos-ai/web-scraper",),
+        lambda _name: ("Homepage, https://github.com/open201miles/web-scraper",),
     )
 
     assert require_canonical(make_seam()) is not None

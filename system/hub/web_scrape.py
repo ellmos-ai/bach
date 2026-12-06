@@ -114,7 +114,7 @@ CANONICAL_SEAM = CanonicalSeam(
     module="web_scraper",
     attribute="WebScraper",
     distribution="web-scraper",
-    repo_url="github.com/ellmos-ai/web-scraper",
+    repo_url="github.com/open201miles/web-scraper",
     params=("timeout", "max_bytes", "max_redirects"),
     # Nur `get` und `headers` -- das sind die beiden Operationen, die dieser Seam
     # tatsaechlich aufruft. Das Modul kann mehr (links, forms, screenshot, extract),

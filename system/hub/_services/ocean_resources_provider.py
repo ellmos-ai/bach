@@ -16,9 +16,9 @@ from urllib.parse import unquote, urlsplit
 
 from . import repo_names
 
-REPOSITORY = "https://github.com/ellmos-ai/ocean-resources"
+REPOSITORY = "https://github.com/open201miles/201miles-resources"
 # ocean-resources moves to open201miles; a clone or an install may name either address, nothing else.
-_SOURCES = frozenset(f"https://github.com/{name}" for name in repo_names.names("ellmos-ai/ocean-resources"))
+_SOURCES = frozenset(f"https://github.com/{name}" for name in repo_names.names("open201miles/201miles-resources"))
 VERSION = "0.2.0"
 PIN_PATH = Path(__file__).with_name("ocean_resources_pin.json")
 _VERIFIED_ROOT = None

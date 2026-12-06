@@ -486,7 +486,7 @@ SchedulerService للمهام المعتمدة على الوقت (سلاسل و�
 
 | المستوى | المشروع | الوصف | المستودع |
 |------|---------|-------------|-------------|
-| 1 | **USMC** | United Shared Memory Client — النبع (ذاكرة مشتركة فقط) | [github.com/ellmos-ai/usmc](https://github.com/ellmos-ai/usmc) |
+| 1 | **USMC** | United Shared Memory Client — النبع (ذاكرة مشتركة فقط) | [github.com/open201miles/usmc](https://github.com/open201miles/usmc) |
 | 2 | **Rinnsal** | الجدول الصغير — USMC + llmauto (تنسيق LLM)، صغير للغاية | [github.com/ellmos-ai/rinnsal](https://github.com/ellmos-ai/rinnsal) |
 | 3 | **BACH** | المجرى الذي يجمع كل شيء — 113+ معالجاً و1870+ مهارة ووكلاء وGUI وجسر | [github.com/ellmos-ai/bach](https://github.com/ellmos-ai/bach) |
 

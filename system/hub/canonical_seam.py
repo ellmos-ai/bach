@@ -80,7 +80,7 @@ CanonicalSeam = namedtuple(
         "module",          # Import-Name, z. B. "web_scraper"
         "attribute",       # was der Seam daraus holt, z. B. "WebScraper"
         "distribution",    # Paketname, z. B. "web-scraper"
-        "repo_url",        # erwartete Herkunft, z. B. "github.com/ellmos-ai/web-scraper"
+        "repo_url",        # erwartete Herkunft, z. B. "github.com/open201miles/web-scraper"
         "params",          # Parameter, auf die der Seam sich verlaesst
         "operations",      # Methoden/Attribute, die vorhanden sein muessen
         "env_var",         # Schalter, der den kanonischen Modus waehlt

@@ -1,7 +1,7 @@
 # Native resource host connection — #4218
 
 BACH's local model-call boundary can use the canonical extracted
-`ellmos-ai/ocean-resources` module. `ocean_resources_pin.json` pins the module
+`open201miles/201miles-resources` module. `ocean_resources_pin.json` pins the module
 version, exact reviewed commit and every Python/JSON package file. Both the
 existing read-only pipeline projection and the new native connection use this
 same provider verifier. The obsolete `open-ocean` distribution pin is removed
