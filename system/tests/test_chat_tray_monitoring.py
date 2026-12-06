@@ -13,8 +13,10 @@ from unittest.mock import MagicMock, patch
 
 from hub._services.chat.chat_tray import (
     MILE201_LOGO_PATH,
+    MILE201_TRAY_LOCK_FILE,
     TRAY_LOCK_FILE,
     BACHTray,
+    is_legacy_brand,
     resolve_tray_lock_file,
 )
 
@@ -116,11 +118,17 @@ class TestChatTrayMonitoring(unittest.TestCase):
             # Status dot at bottom-right stays filled with status color
             self.assertEqual(img.getpixel((50, 50))[:3], (0, 200, 100))
 
-    def test_resolve_tray_lock_file_normalizes_ocean_to_mile201(self):
-        """ocean shares the visible mile201 brand and must use the same single-instance lock."""
-        self.assertEqual(resolve_tray_lock_file("ocean"), TRAY_LOCK_FILE)
-        self.assertEqual(resolve_tray_lock_file("mile201"), TRAY_LOCK_FILE)
-        self.assertNotEqual(resolve_tray_lock_file("mile200"), TRAY_LOCK_FILE)
+    def test_resolve_tray_lock_file_isolates_legacy_from_mile201(self):
+        """Legacy bach/mile200 share chat_tray.lock while ocean/mile201 share mile201_tray.lock."""
+        self.assertEqual(resolve_tray_lock_file("bach"), TRAY_LOCK_FILE)
+        self.assertEqual(resolve_tray_lock_file("mile200"), TRAY_LOCK_FILE)
+        self.assertEqual(resolve_tray_lock_file(" BACH "), TRAY_LOCK_FILE)
+        self.assertEqual(resolve_tray_lock_file("mile201"), MILE201_TRAY_LOCK_FILE)
+        self.assertEqual(resolve_tray_lock_file("ocean"), MILE201_TRAY_LOCK_FILE)
+        self.assertEqual(resolve_tray_lock_file(" Ocean "), MILE201_TRAY_LOCK_FILE)
+        self.assertNotEqual(resolve_tray_lock_file("bach"), resolve_tray_lock_file("mile201"))
+        self.assertTrue(is_legacy_brand(" BACH "))
+        self.assertFalse(is_legacy_brand("mile201"))
 
 
 if __name__ == "__main__":

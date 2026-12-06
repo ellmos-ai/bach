@@ -108,19 +108,32 @@ DEFAULT_PROMPTS = {
 PROMPTBOARD_LIBRARY_ENV = "BACH_PROMPTBOARD_LIBRARY"
 PROMPTBOARD_APP_ENV = "BACH_PROMPTBOARD_APP"
 TRAY_LOCK_FILE = Path.home() / ".bach" / "chat_tray.lock"
+MILE201_TRAY_LOCK_FILE = Path.home() / ".bach" / "mile201_tray.lock"
 MILE201_LOGO_PATH = Path(__file__).resolve().parent / "mile201_logo.png"
+
+
+def _normalize_brand(brand: str | None) -> str:
+    """Normalize an optional tray brand identifier."""
+    return (brand or "mile201").strip().lower()
+
+
+def is_legacy_brand(brand: str | None) -> bool:
+    """Return True when the normalized tray brand uses the legacy mile200/bach identity."""
+    return _normalize_brand(brand) in ("mile200", "bach")
 
 
 def is_mile201_brand(brand: str | None) -> bool:
     """Return True only when the normalized tray brand uses the mile201 identity."""
-    return (brand or "mile201").strip().lower() in ("mile201", "ocean")
+    return _normalize_brand(brand) in ("mile201", "ocean")
 
 
 def resolve_tray_lock_file(brand: str | None) -> Path:
-    """Resolve the single-instance lock file, normalizing visible mile201 aliases."""
-    norm = (brand or "mile201").strip().lower()
-    if norm in ("mile201", "ocean", "bach"):
+    """Resolve the single-instance lock file, isolating legacy bach/mile200 from mile201."""
+    norm = _normalize_brand(brand)
+    if norm in ("bach", "mile200"):
         return TRAY_LOCK_FILE
+    if norm in ("mile201", "ocean"):
+        return MILE201_TRAY_LOCK_FILE
     return Path.home() / ".bach" / f"{norm}_tray.lock"
 
 
@@ -1329,7 +1342,7 @@ class Mile201Tray:
     # --- Icons ---
 
     def _make_icon(self, color):
-        brand = (getattr(self, "brand", "mile201") or "mile201").strip().lower()
+        brand = _normalize_brand(getattr(self, "brand", "mile201"))
         if is_mile201_brand(brand) and MILE201_LOGO_PATH.is_file():
             try:
                 resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
@@ -1342,7 +1355,7 @@ class Mile201Tray:
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
         draw.rounded_rectangle([4, 4, 60, 60], radius=12, fill=color)
-        badge = "200" if brand in ("mile200", "bach") else "201"
+        badge = "200" if is_legacy_brand(brand) else "201"
         try:
             if sys.platform == "darwin":
                 font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 22)
@@ -1903,7 +1916,7 @@ class Mile201Tray:
 
         # ── Zugangswege ──
         brand = getattr(self, "brand", "mile201")
-        is_legacy = brand in ("mile200", "bach")
+        is_legacy = is_legacy_brand(brand)
         gui_label = "mile200 Dashboard" if is_legacy else "mile201 Dashboard"
         items.append(pystray.MenuItem(gui_label, self._open_gui, default=True))
         chat_label = "mile200 Chat" if is_legacy else "mile201 Chat"
@@ -2414,9 +2427,9 @@ class Mile201Tray:
 
     def run(self):
         self._refresh()
-        brand = getattr(self, "brand", "mile201")
+        brand = _normalize_brand(getattr(self, "brand", "mile201"))
         app_name = f"{brand}-system" if hasattr(self, "brand") else "mile201-system"
-        app_title = "mile200 System" if brand in ("mile200", "bach") else "mile201"
+        app_title = "mile200 System" if is_legacy_brand(brand) else "mile201"
         self.icon = pystray.Icon(
             app_name,
             self._icon_image,
