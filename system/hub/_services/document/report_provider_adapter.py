@@ -38,6 +38,7 @@ from .report_provider_contract import (
     _wire,
     is_neutral_reason_code,
 )
+from .report_render_plan import RENDER_PLAN_SCHEMA, RenderPlanError, execute_render_plan
 
 
 log = logging.getLogger(__name__)
@@ -379,7 +380,8 @@ class BachWordTemplatePort:
                 if len(placeholders) > 512:
                     raise ReportHostPortError("invalid_report_data")
 
-        collect(report, "")
+        if schema_version != RENDER_PLAN_SCHEMA:
+            collect(report, "")
 
         try:
             with tempfile.TemporaryDirectory(prefix="bach-report-render-") as directory:
@@ -387,7 +389,14 @@ class BachWordTemplatePort:
                 output_path = Path(directory) / "draft.docx"
                 template_copy.write_bytes(content)
                 document = self._service.load_template(str(template_copy))
-                self._service.replace_placeholders(document, placeholders)
+                if schema_version == RENDER_PLAN_SCHEMA:
+                    # The provider's own render plan: markers, values and generic operations, carried out as a whole.
+                    try:
+                        execute_render_plan(self._service, document, report)
+                    except RenderPlanError as exc:
+                        raise ReportHostPortError(str(exc)) from None
+                else:
+                    self._service.replace_placeholders(document, placeholders)
                 self._service.save(document, str(output_path))
                 output = output_path.read_bytes()
             if len(output) > 32_000_000:
