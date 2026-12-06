@@ -19,6 +19,42 @@ _REQUEST_ERROR_KINDS = {
 }
 
 
+def normalize_provider_failure(raw):
+    """Project diagnostics without granting a retry or returning provider text."""
+    if (not isinstance(raw, dict) or raw.get("provider") != "ollama"
+            or raw.get("kind") != "empty_completed_reply"):
+        return None
+    reason = raw.get("done_reason")
+    result = {"provider": "ollama", "kind": "empty_completed_reply",
+              "done_reason": reason if reason in ("stop", "length", "load", "unload") else "unknown"}
+    for key in ("eval_count", "prompt_eval_count", "thinking_chars", "chunk_count"):
+        value = raw.get(key)
+        result[key] = value if type(value) is int and 0 <= value <= 1_000_000 else None
+    num_ctx = raw.get("num_ctx")
+    result["num_ctx"] = num_ctx if type(num_ctx) is int and 512 <= num_ctx <= 262_144 else None
+    for key in ("thinking_present", "think_flag"):
+        value = raw.get(key)
+        result[key] = value if type(value) is bool else None
+    return result
+
+
+def project_provider_failure(raw):
+    """Read an observed worker failure from native persisted state."""
+    diagnostic = normalize_provider_failure(raw)
+    if diagnostic is None:
+        return None
+    observed_at = raw.get("observed_at")
+    if not isinstance(observed_at, str) or not 20 <= len(observed_at) <= 32:
+        return None
+    try:
+        parsed = datetime.fromisoformat(observed_at)
+    except ValueError:
+        return None
+    if parsed.tzinfo != timezone.utc:
+        return None
+    return {**diagnostic, "observed_at": parsed.isoformat()}
+
+
 def _normalize_request_error(raw):
     kind = raw.get("kind")
     if not isinstance(kind, str) or kind not in _REQUEST_ERROR_KINDS:

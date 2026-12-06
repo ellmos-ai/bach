@@ -281,15 +281,36 @@ def test_core_api_keeps_runtime_unknown_when_control_is_unavailable(config_file,
 
 def test_timeline_uses_actual_events_and_never_task_creation_dates(monkeypatch):
     calls = []
+    failure = {"provider": "ollama", "kind": "empty_completed_reply", "done_reason": "length",
+               "eval_count": 11, "observed_at": "2026-10-07T22:00:00Z", "private": "PROVIDER_BODY"}
     def request(method, endpoint, **kwargs):
         calls.append((method, endpoint))
-        return {"ok": True, "history": [{"timestamp": "2026-10-07T22:00:00Z", "source": "worker-a",
-            "task_id": 12, "event": "finished", "status": "review", "details": {"private": "omitted"}}]}
+        return {"ok": True, "history": [
+            {"timestamp": "2026-10-07T22:00:00Z", "source": "worker-a",
+             "task_id": 12, "event": "failed", "status": "error", "reason": "backend_error",
+             "details": {"private": "omitted"}},
+            {"timestamp": "2026-10-07T21:00:00Z", "source": "legacy-worker",
+             "event": "failed", "status": "error", "reason": "private provider message",
+             "details": {"private": "omitted"}},
+            {"timestamp": "2026-10-07T20:00:00Z", "source": "bad-id-worker",
+             "task_id": "12", "event": "failed", "status": "error", "reason": "backend_error"},
+            {"timestamp": "2026-10-07T22:00:00Z", "source": "worker-a", "status": "error",
+             "details": {"provider_failure": failure}},
+            {"timestamp": "2026-10-07T22:00:00Z", "source": "worker-a", "status": "error",
+             "details": {"provider_failure": {**failure, "observed_at": "invalid"}}},
+        ]}
     monkeypatch.setattr(adapter, "_request_control_api", request)
     result = asyncio.run(api.system_agent_timeline())
     assert calls == [("GET", "activity")]
     assert result["events"][0]["task_id"] == 12
+    assert result["events"][0]["reason"] == "backend_error"
     assert "details" not in result["events"][0]
+    assert "task_id" not in result["events"][1] and "reason" not in result["events"][1]
+    assert "task_id" not in result["events"][2]
+    assert result["events"][3]["provider_failure"]["eval_count"] == 11
+    assert result["events"][3]["provider_failure"]["observed_at"] == "2026-10-07T22:00:00+00:00"
+    assert "PROVIDER_BODY" not in json.dumps(result)
+    assert "provider_failure" not in result["events"][4]
 
 
 def test_new_profile_chat_reads_its_slot_backend_without_creating_unbound_ram(config_file, monkeypatch):
