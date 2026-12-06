@@ -39,22 +39,22 @@ def _revision_schema_transaction(conn: sqlite3.Connection):
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield
+            conn.execute("COMMIT")
         except BaseException:
             if getattr(conn, "in_transaction", False):
                 conn.execute("ROLLBACK")
             raise
-        conn.execute("COMMIT")
         return
 
     savepoint = "ensure_blueprint_revision_schema"
     conn.execute(f"SAVEPOINT {savepoint}")
     try:
         yield
+        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
     except BaseException:
         conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
         conn.execute(f"RELEASE SAVEPOINT {savepoint}")
         raise
-    conn.execute(f"RELEASE SAVEPOINT {savepoint}")
 
 
 def _move_legacy_layout(conn: sqlite3.Connection) -> None:

@@ -161,3 +161,54 @@ def test_ensure_revision_schema_rolls_back_atomically_on_failure(tmp_path, monke
     with pytest.raises(sqlite3.DatabaseError):
         conn.execute(f"DELETE FROM {LEGACY_TABLE}")
     conn.close()
+
+
+@pytest.mark.parametrize("outer_transaction", [False, True])
+def test_ensure_revision_schema_rolls_back_when_commit_or_release_fails(tmp_path, outer_transaction):
+    from hub._services import blueprint_revisions as revisions
+
+    conn = sqlite3.connect(tmp_path / f"commit_fail_{outer_transaction}.db")
+    conn.executescript(LEGACY)
+    conn.execute("CREATE TABLE outer_note (body TEXT NOT NULL)")
+    conn.commit()
+    if outer_transaction:
+        conn.execute("INSERT INTO outer_note VALUES ('keep-me')")
+        assert conn.in_transaction is True
+    else:
+        assert conn.in_transaction is False
+
+    class FailFirstFinish:
+        def __init__(self, inner):
+            self.inner = inner
+            self.failed_once = False
+
+        @property
+        def in_transaction(self):
+            return self.inner.in_transaction
+
+        def execute(self, sql, *args):
+            upper = sql.strip().upper()
+            if not self.failed_once and upper in ("COMMIT", "RELEASE SAVEPOINT ENSURE_BLUEPRINT_REVISION_SCHEMA"):
+                self.failed_once = True
+                raise sqlite3.OperationalError("simulated-commit-failure")
+            return self.inner.execute(sql, *args)
+
+    with pytest.raises(sqlite3.OperationalError, match="simulated-commit-failure"):
+        revisions.ensure_revision_schema(FailFirstFinish(conn))
+
+    assert conn.in_transaction is outer_transaction
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "agent_blueprint_revisions" in tables
+    assert LEGACY_TABLE not in tables
+    legacy_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_blueprint_revisions)")}
+    assert "definition_sha256" in legacy_cols and "snapshot_sha256" not in legacy_cols
+    owners = dict(conn.execute("SELECT name, tbl_name FROM sqlite_master WHERE type='trigger'"))
+    assert owners["blueprint_revisions_no_delete"] == "agent_blueprint_revisions"
+    if outer_transaction:
+        assert conn.execute("SELECT body FROM outer_note").fetchall() == [("keep-me",)]
+
+    revisions.ensure_revision_schema(conn)
+    assert conn.in_transaction is outer_transaction
+    with pytest.raises(sqlite3.DatabaseError):
+        conn.execute(f"DELETE FROM {LEGACY_TABLE}")
+    conn.close()
