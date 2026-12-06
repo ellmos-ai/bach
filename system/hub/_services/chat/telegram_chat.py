@@ -93,6 +93,7 @@ except Exception as e:
 from hub._services.llm.model_backend import (
     CLIBackend,
     OllamaBackend,
+    OllamaModelCatalogUnavailable,
     OpenRouterBackend,
     backend_identifier,
     create_backend,
@@ -2430,6 +2431,27 @@ def _worker_return_note(detail, reason_code, transient_failure=None, task_id=Non
             return "backend_error:transient:httpx_read_timeout"
         return "model_failure:httpx_read_timeout"
     return "model_failure:unclassified"
+
+
+_TIMELINE_PUBLIC_WORKER_ERROR_CODES = frozenset({
+    "local_reserve_invalid_policy", "local_reserve_unknown_model",
+    "local_reserve_unsupported_provider", "local_reserve_missing_model_budget",
+    "local_reserve_model_budget_conflict", "local_reserve_budget_exceeds_host",
+    "local_reserve_resource_policy_changed", "local_reserve_reserve_wait_expired",
+    "local_reserve_reserve_wait_lease_return_required", "task_operation_unconfirmed",
+})
+
+
+def _worker_error_activity_details(task_binding, reason_code):
+    """Return only a canonical task ID and a fixed-vocabulary failure code."""
+    details = {
+        "reason": (reason_code if isinstance(reason_code, str)
+                   and reason_code in _TIMELINE_PUBLIC_WORKER_ERROR_CODES else "backend_error"),
+    }
+    task_id = getattr(task_binding, "task_id", None)
+    if type(task_id) is int and task_id > 0:
+        details["task_id"] = task_id
+    return details
 
 
 _WORKER_BACKEND_RETRY_LIMIT = 3
@@ -6574,6 +6596,7 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                     "auto_paused": False,
                     "current_activity": "Starte Routine...",
                     "backend_error": None,
+                "provider_failure": None,
                     "resolved_model": "",
             }) is None:
                 return
@@ -6641,6 +6664,7 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
             run_count = 0
             task_failures = 0
             host_capacity_waits = 0
+            provider_failure = None
             buddha_warmup_complete = False
             initial_recovery = control.persistent_core_recovery_state
             backend_retries = (
@@ -7115,8 +7139,14 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                 # restored as plain text after persistence. Neither
                 # form may complete a once-worker or be logged as ok.
                 if FailedAnswer.looks_like(ans):
-                    from hub._services.llm.backend_errors import normalize_backend_error
+                    from hub._services.llm.backend_errors import (
+                        normalize_backend_error,
+                        normalize_provider_failure,
+                    )
                     detail = normalize_backend_error(getattr(ans, "backend_error", None))
+                    provider_failure = normalize_provider_failure(getattr(ans, "provider_failure", None))
+                    if provider_failure is not None:
+                        provider_failure["observed_at"] = datetime.now(timezone.utc).isoformat()
                     failure_reason = getattr(ans, "reason_code", None)
                     if (
                         isinstance(target_backend, OpenRouterBackend)
@@ -7166,8 +7196,14 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                         "status": "error",
                         "current_activity": error_activity,
                         "backend_error": detail,
+                        "provider_failure": provider_failure,
                     })
                     activity_details = {"backend_error": detail} if detail else {}
+                    activity_details.update(_worker_error_activity_details(
+                        control.task_binding, failure_reason,
+                    ))
+                    if provider_failure is not None:
+                        activity_details["provider_failure"] = provider_failure
                     if failure_reason in {
                             "local_reserve_invalid_policy", "local_reserve_unknown_model",
                             "local_reserve_unsupported_provider", "local_reserve_missing_model_budget",
@@ -7178,7 +7214,7 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                         activity_details["reason_code"] = failure_reason
                     _record_worker_activity(
                         control,
-                        error_activity if detail or failure_reason else f"Block {run_count}: {ans_str[:55]}",
+                        error_activity if detail or failure_reason or provider_failure else f"Block {run_count}: {ans_str[:55]}",
                         "error",
                         activity_details or None,
                     )
@@ -7453,6 +7489,9 @@ def _start_reserved_worker_execution(control, w, custom_prompt):
                     return
                 task_failures = 0
                 host_capacity_waits = 0
+                if provider_failure is not None:
+                    _update_worker_slot(control, {"provider_failure": None})
+                    provider_failure = None
                 _note_worker_model_success()
                 resolved = getattr(worker_session, "resolved_model", None)
                 if isinstance(resolved, str) and resolved.strip():
@@ -8435,8 +8474,11 @@ class ControlHandler(BaseHTTPRequestHandler):
                         selected_backend = runtime.backend
                     models = selected_backend.list_models()
                     self._json({"models": models, "provider": backend_identifier(selected_backend)})
-            except Exception as e:
-                self._json({"error": str(e)}, 500)
+            except OllamaModelCatalogUnavailable as exc:
+                self._json({"error_code": exc.reason_code, "error": str(exc)}, 503)
+            except Exception as exc:
+                logger.warning("Modellkatalog fehlgeschlagen (%s)", type(exc).__name__)
+                self._json({"error_code": "internal_error", "error": "Modellliste konnte nicht geladen werden"}, 500)
 
         elif path == "/api/history":
             if not self._allow_control_request():

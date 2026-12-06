@@ -27,7 +27,9 @@ from hub._services.llm.model_backend import (  # noqa: E402
     HermesBackend,
     ModelBackend,
     OpenRouterBackend,
+    OllamaEmptyResponseError,
     OllamaBackend,
+    OllamaModelCatalogUnavailable,
     OpenAIBackend,
     backend_identifier,
     create_backend,
@@ -209,6 +211,31 @@ def test_ollama_chat_returns_nonempty_content(monkeypatch):
     assert result["content"] == "Antwort"
 
 
+def test_ollama_model_catalog_maps_transport_failure_to_safe_closed_reason(monkeypatch):
+    def offline(*_args, **_kwargs):
+        raise httpx.ConnectError("private endpoint and credential detail")
+
+    monkeypatch.setattr(httpx, "get", offline)
+    with pytest.raises(OllamaModelCatalogUnavailable) as error:
+        OllamaBackend(default_model="test-model").list_models()
+
+    assert error.value.reason_code == "provider_unavailable"
+    assert str(error.value) == "Ollama ist derzeit nicht erreichbar."
+    assert "private" not in str(error.value)
+
+
+def test_ollama_model_catalog_keeps_a_real_empty_list_as_success(monkeypatch):
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"models": []}
+
+    monkeypatch.setattr(httpx, "get", lambda *_args, **_kwargs: Response())
+    assert OllamaBackend(default_model="test-model").list_models() == []
+
+
 def test_ollama_chat_hides_disabled_thinking(monkeypatch):
     response = _FakeResponse({"message": {"content": "interner Text\n</think>\n\nOK"}})
     monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: _FakeClient(response))
@@ -320,6 +347,27 @@ def test_ollama_load_reason_with_messages_stays_empty_answer(monkeypatch):
         _run_chat(monkeypatch, {"message": {"content": ""}, "done_reason": "load"})
 
 
+def test_ollama_completed_empty_reply_carries_typed_safe_diagnostic(monkeypatch, caplog):
+    payload = {"message": {"content": ""}, "done_reason": "stop",
+               "eval_count": 317, "prompt_eval_count": 82}
+
+    with (caplog.at_level("WARNING", logger="hub._services.llm.model_backend"),
+          pytest.raises(OllamaEmptyResponseError) as caught):
+        _run_chat(monkeypatch, payload)
+
+    assert str(caught.value) == "Ollama lieferte eine leere Antwort"
+    assert caught.value.provider_failure == {
+        "provider": "ollama", "kind": "empty_completed_reply",
+        "done_reason": "stop", "eval_count": 317, "prompt_eval_count": 82,
+        "thinking_present": False, "thinking_chars": 0, "chunk_count": 1,
+        "num_ctx": 4096, "think_flag": True,
+    }
+    assert not hasattr(caught.value, "backend_error")
+    assert not hasattr(caught.value, "reason_code")
+    assert not hasattr(caught.value, "transient_failure")
+    assert _empty_ollama_diagnostic(caplog)["done_reason"] == "stop"
+
+
 def _empty_ollama_diagnostic(caplog):
     records = [record.getMessage() for record in caplog.records
                if record.getMessage().startswith("ollama_empty_response ")]
@@ -366,14 +414,20 @@ def test_ollama_empty_diagnostic_never_echoes_untrusted_metadata(monkeypatch, ca
                "eval_count": "PRIVATE_COUNT_DO_NOT_LOG", "prompt_eval_count": True}
 
     with caplog.at_level("WARNING", logger="hub._services.llm.model_backend"):
-        with pytest.raises(RuntimeError, match="leere Antwort"):
+        with pytest.raises(OllamaEmptyResponseError, match="leere Antwort") as caught:
             _run_chat(monkeypatch, payload)
 
     diagnostic = _empty_ollama_diagnostic(caplog)
     assert diagnostic["done_reason"] == "unknown"
     assert diagnostic["eval_count"] is None
     assert diagnostic["prompt_eval_count"] is None
+    assert caught.value.provider_failure["done_reason"] == "unknown"
+    assert caught.value.provider_failure["eval_count"] is None
+    assert caught.value.provider_failure["prompt_eval_count"] is None
     assert all(secret not in caplog.text for secret in (
+        "PRIVATE_THOUGHT_DO_NOT_LOG", "PRIVATE_REASON_DO_NOT_LOG",
+        "PRIVATE_COUNT_DO_NOT_LOG"))
+    assert all(secret not in repr(caught.value.provider_failure) for secret in (
         "PRIVATE_THOUGHT_DO_NOT_LOG", "PRIVATE_REASON_DO_NOT_LOG",
         "PRIVATE_COUNT_DO_NOT_LOG"))
 

@@ -166,10 +166,16 @@ def _project_worker(raw: Any) -> dict[str, Any]:
         raise WorkerStatusUnavailable("Workerantwort enthält eine ungültige ID")
 
     item: dict[str, Any] = {"id": worker_id}
-    from hub._services.llm.backend_errors import normalize_backend_error
+    from hub._services.llm.backend_errors import (
+        normalize_backend_error,
+        project_provider_failure,
+    )
     error = normalize_backend_error(raw.get("backend_error"))
     if error is not None:
         item["backend_error"] = error
+    provider_failure = project_provider_failure(raw.get("provider_failure"))
+    if provider_failure is not None:
+        item["provider_failure"] = provider_failure
     from hub._services.chat.worker_queue_status import project_queue_status
     queue_status = project_queue_status(raw.get("queue_status"))
     if queue_status is not None:
@@ -430,6 +436,11 @@ def _project_configuration(result: dict[str, Any], worker_id: str) -> dict[str, 
     projected.setdefault("memory_hook_opt_in", False)
     result_projection = {"ok": True, "id": worker_id, "configuration_version": version, "configuration": projected,
                          "skill_bindings": skill_binding_status(projected.get("skill_refs", []))}
+    persistent_opt_in = result.get("persistent_opt_in")
+    if isinstance(persistent_opt_in, bool):
+        result_projection["persistent_opt_in"] = persistent_opt_in
+    elif "persistent_opt_in" in result:
+        raise WorkerStatusUnavailable("Worker-Freigabezustand ist ungültig")
     if "selection_policy" in result:
         from hub._services.chat.worker_queue_status import project_selection_policy
         policy = project_selection_policy(result["selection_policy"])
@@ -564,6 +575,18 @@ def _request_control_api(
     if response.status_code in (401, 403):
         raise WorkerActionRejected("Control-API hat die Anfrage abgelehnt", response.status_code)
     if not 200 <= response.status_code < 300:
+        if (response.status_code == 503 and method == "GET" and endpoint == "models"
+                and (params or {}).get("provider") in {"ollama", "ollama-cloud"}):
+            try:
+                error_code = response.json().get("error_code")
+            except (TypeError, ValueError, AttributeError):
+                error_code = None
+            safe_details = {
+                "provider_unavailable": "Ollama ist derzeit nicht erreichbar.",
+                "invalid_provider_response": "Ollama hat keine gültige Modellliste geliefert.",
+            }
+            if isinstance(error_code, str) and error_code in safe_details:
+                raise WorkerActionRejected(safe_details[error_code], 503)
         raise WorkerActionRejected("Control-API hat die Workeraktion nicht bestätigt", response.status_code)
     try:
         payload = response.json()

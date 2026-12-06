@@ -41,6 +41,21 @@ class _OllamaRequestStopped(Exception):
     """Only the exact event supplied for this provider request can raise this."""
 
 
+class OllamaModelCatalogUnavailable(RuntimeError):
+    """Safe, bounded failure for a local Ollama model-catalog read."""
+
+    _PUBLIC_MESSAGES = {
+        "provider_unavailable": "Ollama ist derzeit nicht erreichbar.",
+        "invalid_provider_response": "Ollama hat keine gültige Modellliste geliefert.",
+    }
+
+    def __init__(self, reason_code: str = "provider_unavailable"):
+        if reason_code not in self._PUBLIC_MESSAGES:
+            reason_code = "invalid_provider_response"
+        self.reason_code = reason_code
+        super().__init__(self._PUBLIC_MESSAGES[reason_code])
+
+
 def _observe_ollama_request(observer, phase, **details):
     if observer is not None:
         try:
@@ -215,6 +230,18 @@ class _StructuredRequestRejected(RuntimeError):
     def __init__(self, status_code):
         self.status_code = status_code
         super().__init__("structured_request_rejected")
+
+
+class OllamaEmptyResponseError(RuntimeError):
+    """A completed Ollama reply with no user-facing answer or tool call."""
+
+    def __init__(self, diagnostic: dict[str, Any]):
+        from hub._services.llm.backend_errors import normalize_provider_failure
+
+        self.provider_failure = normalize_provider_failure({
+            **diagnostic, "provider": "ollama", "kind": "empty_completed_reply",
+        })
+        super().__init__("Ollama lieferte eine leere Antwort")
 
 
 class OllamaBackend(ModelBackend):
@@ -640,7 +667,7 @@ class OllamaBackend(ModelBackend):
                 "think_flag": think if type(think) is bool else None,
             }
             log.warning("ollama_empty_response %s", json.dumps(diagnostic, sort_keys=True))
-            raise RuntimeError("Ollama lieferte eine leere Antwort")
+            raise OllamaEmptyResponseError(diagnostic)
         raw_message = dict(last_message or {"role": "assistant"})
         raw_message["content"] = content
         if thinking_parts:
@@ -664,8 +691,23 @@ class OllamaBackend(ModelBackend):
         if self._models_cache and (time.time() - self._models_cache_time) < 60:
             return self._models_cache
         import httpx
-        r = httpx.get(f"{self.base_url}/api/tags", timeout=5)
-        self._models_cache = [m["name"] for m in r.json().get("models", [])]
+        try:
+            response = httpx.get(f"{self.base_url}/api/tags", timeout=5)
+            response.raise_for_status()
+        except httpx.HTTPError:
+            raise OllamaModelCatalogUnavailable("provider_unavailable") from None
+        try:
+            payload = response.json()
+        except (TypeError, ValueError):
+            raise OllamaModelCatalogUnavailable("invalid_provider_response") from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+            raise OllamaModelCatalogUnavailable("invalid_provider_response")
+        models = []
+        for item in payload["models"]:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
+                raise OllamaModelCatalogUnavailable("invalid_provider_response")
+            models.append(item["name"].strip())
+        self._models_cache = models
         self._models_cache_time = time.time()
         return self._models_cache
 

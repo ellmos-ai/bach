@@ -271,6 +271,16 @@ def test_configuration_projection_rejects_nested_secrets():
                                         "configuration": {"model": {"api_key": "secret"}}}, "worker-1")
 
 
+def test_configuration_projection_exposes_only_confirmed_persistent_opt_in_boolean():
+    base = {"ok": True, "id": "worker-1", "configuration_version": "a" * 64,
+            "configuration": {"model": "synthetic-local"}}
+    assert adapter._project_configuration(base | {"persistent_opt_in": True}, "worker-1")["persistent_opt_in"] is True
+    assert adapter._project_configuration(base | {"persistent_opt_in": False}, "worker-1")["persistent_opt_in"] is False
+    assert "persistent_opt_in" not in adapter._project_configuration(base, "worker-1")
+    with pytest.raises(adapter.WorkerStatusUnavailable):
+        adapter._project_configuration(base | {"persistent_opt_in": "false"}, "worker-1")
+
+
 class FakeResponse:
     def __init__(self, payload, status_code=200):
         self.payload = payload
@@ -575,6 +585,46 @@ def test_worker_catalog_is_provider_scoped_and_does_not_forward_secrets(monkeypa
 def test_invalid_control_provider_is_rejected():
     with pytest.raises(adapter.WorkerActionRejected, match="Provider"):
         adapter.worker_model_catalog("arbitrary-provider")
+
+
+@pytest.mark.parametrize(("provider", "error_code", "expected"), [
+    ("ollama", "provider_unavailable", "Ollama ist derzeit nicht erreichbar."),
+    ("ollama-cloud", "provider_unavailable", "Ollama ist derzeit nicht erreichbar."),
+    ("ollama", "invalid_provider_response", "Ollama hat keine gültige Modellliste geliefert."),
+    ("ollama", ["unexpected"], "Control-API hat die Workeraktion nicht bestätigt"),
+])
+def test_ollama_catalog_error_projects_only_allowlisted_detail(monkeypatch, provider, error_code, expected):
+    _install_fake_control(monkeypatch, {
+        ("GET", "models"): FakeResponse({
+            "error_code": error_code,
+            "error": "PRIVATE upstream URL and credential detail",
+        }, status_code=503),
+    })
+
+    with pytest.raises(adapter.WorkerActionRejected) as error:
+        adapter.worker_model_catalog(provider, device_token="device-token-test")
+
+    assert error.value.status_code == 503
+    assert str(error.value) == expected
+    assert "PRIVATE" not in str(error.value)
+
+
+def test_gui_worker_model_route_preserves_safe_ollama_503_detail(monkeypatch):
+    from fastapi import HTTPException
+    from gui.api import unified_api
+
+    monkeypatch.setattr(unified_api, "_require_memory_device_token", lambda _request: "device-token-test")
+
+    def offline(*_args, **_kwargs):
+        raise adapter.WorkerActionRejected("Ollama ist derzeit nicht erreichbar.", 503)
+
+    monkeypatch.setattr(adapter, "worker_model_catalog", offline)
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(unified_api.get_worker_models(None, backend="ollama"))
+
+    assert error.value.status_code == 503
+    assert error.value.detail == "Ollama ist derzeit nicht erreichbar."
 
 
 def test_worker_creation_options_reflect_registered_bach_modes_and_roles():

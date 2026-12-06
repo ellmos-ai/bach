@@ -538,6 +538,66 @@ def test_control_http_successful_answer_with_historical_backend_prefix_is_200(
     assert process.call_args.kwargs["backend"] is backend
 
 
+def test_control_model_list_maps_ollama_transport_failure_to_safe_503(control_module, monkeypatch):
+    def offline(*_args, **_kwargs):
+        raise httpx.ConnectError("private endpoint and credential detail")
+
+    monkeypatch.setattr(httpx, "get", offline)
+    server = control_module.QuietHTTPServer(("127.0.0.1", 0), control_module.ControlHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with httpx.Client(timeout=3) as client:
+            response = client.get(f"http://127.0.0.1:{server.server_port}/api/models?provider=ollama")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error_code": "provider_unavailable",
+        "error": "Ollama ist derzeit nicht erreichbar.",
+    }
+    assert "private" not in response.text.lower()
+
+
+def test_control_model_list_keeps_empty_success_and_hides_internal_failure(control_module, monkeypatch):
+    class Backend:
+        def __init__(self, models=None, error=None):
+            self.models = models
+            self.error = error
+
+        def list_models(self):
+            if self.error:
+                raise self.error
+            return self.models
+
+    current = Backend(models=[])
+    monkeypatch.setattr(control_module, "create_backend", lambda _config: current)
+    server = control_module.QuietHTTPServer(("127.0.0.1", 0), control_module.ControlHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with httpx.Client(timeout=3) as client:
+            success = client.get(f"http://127.0.0.1:{server.server_port}/api/models?provider=ollama")
+            current.error = RuntimeError("PRIVATE internal exception")
+            failure = client.get(f"http://127.0.0.1:{server.server_port}/api/models?provider=ollama")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert success.status_code == 200
+    assert success.json()["models"] == []
+    assert failure.status_code == 500
+    assert failure.json() == {
+        "error_code": "internal_error",
+        "error": "Modellliste konnte nicht geladen werden",
+    }
+    assert "PRIVATE" not in failure.text
+
+
 @pytest.mark.parametrize("outcome", ["failure", "locked"])
 def test_control_http_preserves_failure_and_compute_lock_contract(control_module, monkeypatch, outcome):
     backend = OllamaBackend(default_model="test")

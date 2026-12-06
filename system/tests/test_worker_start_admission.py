@@ -200,6 +200,87 @@ def test_result_only_task_with_confirmed_no_repository_does_not_create_worktree(
         binding.return_lease()
 
 
+def test_a11_cas_pinned_task_reaches_native_claim_with_own_worker_without_inference(
+    admission, tmp_path, monkeypatch,
+):
+    """The explicit worker start claims only its CAS-pinned synthetic task."""
+    import sqlite3
+    import socket
+    from hub._services.chat import slots_config as slots
+    from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
+    from hub._services.task_lease_client import TaskLeaseClient
+    from system.tests.test_task_lease_client import _init_db
+    from hub._services.chat.worker_queue_preflight import QueuePreflight
+
+    control, worker = admission
+    db_path = tmp_path / "a11-task-lease.db"
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    _init_db(conn)
+    task_id = 2311
+    conn.execute("""INSERT INTO tasks
+        (id, title, status, assigned_to, assigned_slot, category, priority)
+        VALUES (?, ?, 'pending', 'user', ?, 'INBOX', 'P1')""",
+        (task_id, "A11 synthetic continuation", worker["id"]))
+    conn.commit()
+    client = TaskLeaseClient(conn=conn)
+
+    before = slots.worker_configuration_snapshot(worker["id"])
+    after = slots.change_worker_configuration(worker["id"], before["configuration_version"],
+                                               {"task_id": task_id})
+    assert after["configuration"]["task_id"] == task_id
+    assert after["configuration_version"] != before["configuration_version"]
+    monkeypatch.setattr(control, "_native_task_client", lambda: client)
+
+    def acquire(current, profile, physical_worker_id):
+        host = socket.gethostname()
+        def is_current():
+            return (control._WORKER_CONTROLS.get(current.worker_id) is current
+                    and not current.done_event.is_set())
+        return WorkerLeaseBinding.acquire_next(
+            client, profile, worker_id=f"{physical_worker_id}@{host}", host=host,
+            generation=current.generation, is_current=is_current, stop_event=current.stop_event,
+        )
+
+    monkeypatch.setattr(control, "_acquire_worker_task", acquire)
+    monkeypatch.setattr(control, "_preflight_worker_queue",
+                        lambda *_args, **_kwargs: QueuePreflight(eligible=True, state="eligible"))
+    monkeypatch.setattr(control, "_prepare_bound_task_scope", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(control, "begin_assignment", lambda **kwargs: kwargs)
+    monkeypatch.setattr(control, "finish_assignment", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(control.runtime, "session_store", object())
+    monkeypatch.setattr(control.runtime, "clear_session", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(control, "_snapshot_chat_backend", lambda *_args, **_kwargs: (object(), "synthetic-local"))
+    claimed = []
+
+    async def no_inference(*_args, **_kwargs):
+        current = control._WORKER_CONTROLS[worker["id"]]
+        binding = current.task_binding
+        assert binding is not None
+        binding.assert_active()
+        claimed.append((binding.task_id, binding._ack.fence))
+        current.stop_event.set()
+        return "No provider or model was invoked."
+
+    monkeypatch.setattr(control.runtime, "process", no_inference)
+    try:
+        for request_id in ("a" * 32, "b" * 32):
+            response, status = control.start_worker_execution(worker["id"], start_request_id=request_id)
+            assert status in {200, 202}
+            assert response["execution"]["worker_thread_started"] is True
+            execution = control._WORKER_EXECUTIONS[worker["id"]]
+            execution.thread.join(5)
+            assert not execution.thread.is_alive()
+            assert len(claimed) == (1 if request_id[0] == "a" else 2)
+            assert client.read(task_id).leased is False
+            assert client.task_result_snapshot(task_id)["result"] is None
+        assert claimed == [(task_id, 1), (task_id, 2)]
+        assert client.read(task_id).leased is False
+        assert client.task_result_snapshot(task_id)["result"] is None
+    finally:
+        conn.close()
+
+
 def test_scope_failure_logs_the_failed_check_without_leaking_details(
     leased_binding, monkeypatch, caplog,
 ):
