@@ -486,7 +486,7 @@ Todos os projetos ellmos seguem uma metáfora da água — da nascente até um f
 
 | Nível | Projeto | Descrição | Repositório |
 |------|---------|-------------|-------------|
-| 1 | **USMC** | United Shared Memory Client — a nascente (somente memória compartilhada) | [github.com/ellmos-ai/usmc](https://github.com/ellmos-ai/usmc) |
+| 1 | **USMC** | United Shared Memory Client — a nascente (somente memória compartilhada) | [github.com/open201miles/usmc](https://github.com/open201miles/usmc) |
 | 2 | **Rinnsal** | O riacho — USMC + llmauto (orquestração LLM), extremamente compacto | [github.com/ellmos-ai/rinnsal](https://github.com/ellmos-ai/rinnsal) |
 | 3 | **BACH** | O fluxo que une tudo — 113+ manipuladores, 1870+ habilidades, agentes, GUI, ponte | [github.com/ellmos-ai/bach](https://github.com/ellmos-ai/bach) |
 

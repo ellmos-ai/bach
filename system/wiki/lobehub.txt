@@ -110,7 +110,7 @@ STRATEGIE FUER BACH/ELLMOS
 ----------------------------
 Empfohlener Ansatz fuer die Veroeffentlichung von BACH-Skills:
 
-1. Separates Skill-Repository: ellmos-ai/skills
+1. Separates Skill-Repository: open201miles/skills
    - Enthaelt standalone Skills im Anthropic-Format
    - Wird automatisch von LobeHub gecrawlt
    - Unabhaengig vom BACH-Hauptrepo (keine internen Details)

@@ -13,8 +13,8 @@ from hub._services import decision_writer_adapter, repo_names
 
 PIN = "2c4896b70cb39e2e24748b384d5d0cc7fcd15a16"
 VERSION = "0.2.4"
-REPOSITORY = "https://github.com/ellmos-ai/policy-registry"
-_PATHS = frozenset("/" + name for name in repo_names.names("ellmos-ai/policy-registry"))
+REPOSITORY = "https://github.com/open201miles/policy-registry"
+_PATHS = frozenset("/" + name for name in repo_names.names("open201miles/policy-registry"))
 
 # Public responses expose stable codes, never a canonical import diagnostic.
 _PUBLIC_UNAVAILABLE_REASONS = {
@@ -59,7 +59,7 @@ def _provider():
             raise PolicyProviderUnavailable("policy_provider_import_mismatch")
         from hub.canonical_seam import CanonicalSeam, require_canonical
         cls = require_canonical(CanonicalSeam("policy_registry", "PolicyRegistry", "policy-registry",
-            "github.com/ellmos-ai/policy-registry", ("path",), ("load", "search", "resolve", "verify"),
+            "github.com/open201miles/policy-registry", ("path",), ("load", "search", "resolve", "verify"),
             "BACH_POLICY_REGISTRY_ENABLED", "1", "0", PolicyProviderUnavailable))
         return cls()
     except PolicyProviderUnavailable:

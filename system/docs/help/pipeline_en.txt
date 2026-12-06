@@ -17,7 +17,7 @@ resources / catalog / host / capacity / shadow
   Shared read-only Hybrid-C coordination from the optional Ocean module.
   Covers compute, services, media and software builds; translation is one consumer.
   Install the reviewed pin:
-    pip install "open-ocean[resources] @ git+https://github.com/ellmos-ai/open-ocean.git@217f2ff48910202e88d869886771af136f24eef1"
+    pip install "open-ocean[resources] @ git+https://github.com/open201miles/201miles-adaptive-installer.git@217f2ff48910202e88d869886771af136f24eef1"
   Then set BACH_PIPELINE_COORDINATION_ENABLED=1 in the host environment.
   Missing or mismatched providers produce HOLD without a legacy-path fallback.
   Usage:

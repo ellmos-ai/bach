@@ -1,7 +1,7 @@
 {
   "schema": "bach.ocean-resources-pin.v1",
   "version": "0.2.0",
-  "repository": "https://github.com/ellmos-ai/ocean-resources",
+  "repository": "https://github.com/open201miles/201miles-resources",
   "commit": "4dfeb9e3d48edb9776d33264ae073e9857a8b8de",
   "files": {
     "ocean_resources/__init__.py": "ce19d3465291af5ea54d84f2ebdddf4a84267f8f643203e461fff3a4d7b2cddf",

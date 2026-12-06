@@ -1000,7 +1000,7 @@ class UpdateHandler(BaseHandler):
                     "display_name": "ocean-resources",
                     "version": "0.2.0",
                     "runtime_source": str(Path(os.environ.get("LOCAL_DEV_REPOS", r"C:\_Local_DEV\repos")) / "ocean-resources"),
-                    "source_of_truth": {"repository": "https://github.com/ellmos-ai/ocean-resources.git"},
+                    "source_of_truth": {"repository": "https://github.com/open201miles/201miles-resources.git"},
                     "resolved_source": ".CONTROL/ocean-resources"
                 },
                 {
@@ -1008,7 +1008,7 @@ class UpdateHandler(BaseHandler):
                     "display_name": "agents-heart",
                     "version": "0.2.0",
                     "runtime_source": str(Path(os.environ.get("LOCAL_DEV_REPOS", r"C:\_Local_DEV\repos")) / "agents-heart"),
-                    "source_of_truth": {"repository": "https://github.com/ellmos-ai/agents-heart.git"},
+                    "source_of_truth": {"repository": "https://github.com/open201miles/agents-heart.git"},
                     "resolved_source": ".CONTROL/agents-heart"
                 }
             ]

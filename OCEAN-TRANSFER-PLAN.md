@@ -11,7 +11,7 @@ Stand: 02. November 2026. Dieser Plan beschreibt die laufende Integration und di
 | Bereich | SOLL (Zielbild) | IST (Verifizierter Stand 2026-11-02) |
 |---|---|---|
 | **Ocean-Stack-Bridge (`system/hub/_services/ocean_stack_bridge.py`)** | 11 kanonische Ocean-Module konfliktfrei geladen (`GET /api/ocean/stack-bindings`) | **11 / 11 Module aktiv gebunden** (`ocean-resources`, `task-master`, `ellmos-worker`, `review-policy`, `escalation-ladder`, `persona-routing`, `learning-loop`, `agent-library`, `capability-views`, `governance-bridge`, `doc-keeper`) |
-| **Eigenständige Ziel-Repos (`ocean-resources`, `agents-heart`)** | Private GitHub-Repos unter `ellmos-ai/*`, lokal geklont und in `.MODULES/modules.catalog.json` registriert | **`ellmos-ai/ocean-resources` (`06aa475`)** und **`ellmos-ai/agents-heart` (`a4ec348`)** gepusht, auf Windows & Mac Studio geklont und im Modulkatalog (`48` Module) registriert |
+| **Eigenständige Ziel-Repos (`ocean-resources`, `agents-heart`)** | Private GitHub-Repos unter `ellmos-ai/*`, lokal geklont und in `.MODULES/modules.catalog.json` registriert | **`open201miles/201miles-resources` (`06aa475`)** und **`open201miles/agents-heart` (`a4ec348`)** gepusht, auf Windows & Mac Studio geklont und im Modulkatalog (`48` Module) registriert |
 | **Gemeinsame GUI (`ellmos-system-gui`)** | Gepinntes Release-Archiv inkl. 4-Stufen-Onboarding (`SET-02`) | **`v0.2.30` (`1277f0afc6e5`, `42` Seiten)** veröffentlicht und in `kit_manifest.json` / `gui-consumer.v1.json` gepinnt |
 | **API-/CLI-Referenz (`#2556`)** | Automatisch aus Code generierte Referenz mit Drift-Test | **`system/tools/generate_api_cli_reference.py`** + `docs/api/*` + `test_api_cli_reference_drift.py` aktiv |
 | **Verbleibende `OCEAN-TRANSFER`-Tasks (`#1854`–`#1916`)** | Vollständige 3-Stufen-Abarbeitung aller 64 Schnitte | **11 Kernschnitte produktiv gebunden**, verbleibende Transfers werden einzeln mit Commit-/PR-Beleg abgearbeitet |
@@ -66,7 +66,7 @@ Der geplante annotierte Release `v3.15.0` **BACH meets Ocean – BACH fließt in
 
 ## Ersttransfer: policy-registry
 
-Provider: `ellmos-ai/policy-registry`, Version `0.2.4`, Commit `2c4896b70cb39e2e24748b384d5d0cc7fcd15a16`.
+Provider: `open201miles/policy-registry`, Version `0.2.4`, Commit `2c4896b70cb39e2e24748b384d5d0cc7fcd15a16`.
 
 BACH verwendet einen schmalen Adapter statt einer zweiten Registry. Die Aktivierung erfolgt explizit über `BACH_POLICY_REGISTRY_ENABLED=1`. Der native Provider bestimmt den Registryort über `POLICY_REGISTRY_PATH` oder seinen eigenen Standard. Paketversion, Git-Herkunft und Importpfad werden vor Verwendung geprüft.
 

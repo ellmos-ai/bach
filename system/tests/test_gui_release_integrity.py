@@ -95,7 +95,7 @@ def test_gui_consumer_and_kit_pin_bind_same_029_release():
     assert consumer["status"] == "pinned_release"
     assert consumer["version"] == "0.2.43"
     assert consumer["source"] == {
-        "repository": "ellmos-ai/ellmos-system-gui",
+        "repository": "open201miles/201miles-universal-gui",
         "commit": "13db0089b554f7bb031661b41cc2c54c3741e9ad",
         "archive_sha256": "ddb56ca70d55467cb0ac66850f6e7a90163b109c21dce7bbb38f1c386ce6637b",
         "dist_manifest_schema": "ellmos-system-gui.dist.v1",

@@ -486,7 +486,7 @@ LLM প্রম্পট হিসেবে চেইন ধাপ, গতি�
 
 | স্তর | প্রকল্প | বিবরণ | রিপোজিটরি |
 |------|---------|-------------|-------------|
-| 1 | **USMC** | United Shared Memory Client — ঝরনা (শুধু শেয়ার্ড মেমরি) | [github.com/ellmos-ai/usmc](https://github.com/ellmos-ai/usmc) |
+| 1 | **USMC** | United Shared Memory Client — ঝরনা (শুধু শেয়ার্ড মেমরি) | [github.com/open201miles/usmc](https://github.com/open201miles/usmc) |
 | 2 | **Rinnsal** | ক্ষুদ্র প্রবাহ — USMC + llmauto (LLM অর্কেস্ট্রেশন), অত্যন্ত কমপ্যাক্ট | [github.com/ellmos-ai/rinnsal](https://github.com/ellmos-ai/rinnsal) |
 | 3 | **BACH** | সবকিছু-সংযুক্ত প্রবাহ — 113+ হ্যান্ডলার, 1870+ স্কিল, এজেন্ট, GUI, ব্রিজ | [github.com/ellmos-ai/bach](https://github.com/ellmos-ai/bach) |
 

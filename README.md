@@ -53,13 +53,13 @@ The current release snapshot enables `de`, `en`, `es`, `ru`, `ja`, and `zh` in `
 
 ## 📦 Download, Guided Installation & Ocean Edition Branding
 
-Whether you discover **BACH** or **[open-ocean](https://github.com/ellmos-ai/open-ocean)** via search, both lead you to the same modular **Ocean** platform with the shared GUI (`ellmos-system-gui`):
+Whether you discover **BACH** or **[open-ocean](https://github.com/open201miles/201miles-adaptive-installer)** via search, both lead you to the same modular **Ocean** platform with the shared GUI (`ellmos-system-gui`):
 
 1. **OS-Native Installers (Primary Path) & App Stores (Additional Service):**
    - **Windows:** Native `.exe` / `.msi` installer (plus **Microsoft Store** as an additional convenience service)
    - **macOS:** Native `.dmg` / `.pkg` installer
    - **Linux:** Native `.AppImage` / `.deb` / `.rpm` installer
-   - Powered by [`ellmos-installer`](https://github.com/ellmos-ai/ellmos-installer) and the transactional [`open-ocean`](https://github.com/ellmos-ai/open-ocean) engine.
+   - Powered by [`ellmos-installer`](https://github.com/ellmos-ai/ellmos-installer) and the transactional [`open-ocean`](https://github.com/open201miles/201miles-adaptive-installer) engine.
 2. **Hermes-Inspired 4-Stage Out-of-the-Box Onboarding & Anytime Component Management (`Rinnsal ↔ BACH ↔ Meer`):**
    - Starting the installer (`ellmos-installer onboarding`) guides you through setup ordered strictly from most important to least important:
      1. **Stage 1 — Models, Subscriptions & API Keys:** Local models (**Ollama**) + subscriptions/API keys (**Claude**, **Codex/OpenAI**, **Gemini**, **OpenRouter**, **Ollama Cloud**, **Kimi**) stored safely in your local keyring.
@@ -68,7 +68,7 @@ Whether you discover **BACH** or **[open-ocean](https://github.com/ellmos-ai/ope
      4. **Stage 4 — Extent (`Rinnsal ↔ BACH ↔ Meer`), Plugins, Additional MCPs & Skills:** Public Ocean ships with a **Standard Extent** of modules. By deselecting or adding modules, plugins, MCPs, and skills during setup — or **installing / uninstalling components at any time later** via the installer or System GUI — you shape your own custom Ocean: minimal like a **Rinnsal** (streamlet), curated like **BACH**, or broadly expanded like a **Meer** (sea/ocean).
 3. **Entry-Point Branding (`bach` vs. `open-ocean`):**
    - **Entering via `bach` (this repository):** You receive the **BACH Branding**, where **Ocean still stands at the forefront of the GUI**, and BACH is presented as a curated version/form of Ocean (*"BACH — a curated edition of Ocean"*).
-   - **Entering via [`open-ocean`](https://github.com/ellmos-ai/open-ocean):** Installs the system with pure **Ocean branding** (without BACH branding).
+   - **Entering via [`open-ocean`](https://github.com/open201miles/201miles-adaptive-installer):** Installs the system with pure **Ocean branding** (without BACH branding).
 4. **Access & System Tiers (`full-ocean` · `ocean-dev` · `ocean-admin`):**
    - **`full-ocean`:** Bound to `ellmos-installer` — grants access to the full Ocean catalog to the extent the user is authorized (all public modules for standard users, plus additional non-public/licensed modules for authorized users).
    - **`ocean-dev`:** Developer, diagnostic, and build modules (`system-explorer`, `system-auditor`, `system-gap-master`, `ellmos-tests`, `module-gate`), which may be public but are optional for everyday users.
@@ -513,7 +513,7 @@ All ellmos projects follow a water metaphor -- from a spring to a full stream:
 
 | Tier | Project | Description | Repository |
 |------|---------|-------------|------------|
-| 1 | **USMC** | United Shared Memory Client -- the spring (shared memory only) | [github.com/ellmos-ai/usmc](https://github.com/ellmos-ai/usmc) |
+| 1 | **USMC** | United Shared Memory Client -- the spring (shared memory only) | [github.com/open201miles/usmc](https://github.com/open201miles/usmc) |
 | 2 | **Rinnsal** | The trickle -- USMC + llmauto (LLM orchestration), extremely compact | [github.com/ellmos-ai/rinnsal](https://github.com/ellmos-ai/rinnsal) |
 | 3 | **BACH** | The stream that unites everything -- 113+ handlers, 1870+ skills, agents, GUI, bridge | [github.com/ellmos-ai/bach](https://github.com/ellmos-ai/bach) |
 

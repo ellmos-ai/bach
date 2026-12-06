@@ -82,7 +82,7 @@ def canonical_env(tmp_path, monkeypatch):
     monkeypatch.delenv("BACH_DEFAULT_TASK_REPOSITORY", raising=False)
 
     bach_sha, bach_source = _create_public_clone(tmp_path, "ellmos-ai/bach", "v1", commit_ts=1760000100)
-    ocean_sha, ocean_source = _create_public_clone(tmp_path, "ellmos-ai/open-ocean", "v1", commit_ts=1760000200)
+    ocean_sha, ocean_source = _create_public_clone(tmp_path, "open201miles/201miles-adaptive-installer", "v1", commit_ts=1760000200)
 
     monkeypatch.setattr(worker_git, "get_live_repo_root", lambda: tmp_path / "no-live-repo")
     monkeypatch.setattr(worker_write_guard, "_scan_locks", lambda _p, **_kw: {"locks": [], "hook_guards": []})
@@ -98,8 +98,8 @@ def canonical_env(tmp_path, monkeypatch):
                         "default_branch": "main",
                         "visibility": "public",
                     },
-                    "ellmos-ai/open-ocean": {
-                        "origin": "https://github.com/ellmos-ai/open-ocean",
+                    "open201miles/201miles-adaptive-installer": {
+                        "origin": "https://github.com/open201miles/201miles-adaptive-installer",
                         "default_branch": "main",
                         "visibility": "public",
                     },
@@ -176,11 +176,11 @@ def test_gui_post_tasks_supports_explicit_repo_and_opt_out_and_rejects_unregiste
     with _gui_client(canonical_env, monkeypatch) as client:
         ocean_resp = client.post(
             "/api/tasks",
-            json={"title": "Ocean Task", "repository": "ellmos-ai/open-ocean"},
+            json={"title": "Ocean Task", "repository": "open201miles/201miles-adaptive-installer"},
         )
         assert ocean_resp.status_code == 200
         ocean_id = ocean_resp.json()["id"]
-        assert registry.resolve_task_repository(ocean_id).repository == "ellmos-ai/open-ocean"
+        assert registry.resolve_task_repository(ocean_id).repository == "open201miles/201miles-adaptive-installer"
 
         opt_out_resp = client.post(
             "/api/tasks",
@@ -265,9 +265,9 @@ def test_cli_task_handler_add_auto_binds_and_supports_flags(canonical_env):
     assert ok is True
     assert "(Repo: ellmos-ai/bach)" in msg
 
-    ok2, msg2 = handler._add(["CLI Task Ocean", "--repository", "ellmos-ai/open-ocean"])
+    ok2, msg2 = handler._add(["CLI Task Ocean", "--repository", "open201miles/201miles-adaptive-installer"])
     assert ok2 is True
-    assert "(Repo: ellmos-ai/open-ocean)" in msg2
+    assert "(Repo: open201miles/201miles-adaptive-installer)" in msg2
 
     ok3, _ = handler._add(["CLI Task Ohne Bindung", "--no-repo-bind"])
     assert ok3 is True
@@ -278,7 +278,7 @@ def test_cli_task_handler_add_auto_binds_and_supports_flags(canonical_env):
     with sqlite3.connect(canonical_env.db_path) as conn:
         rows = dict(conn.execute("SELECT title, id FROM tasks").fetchall())
     assert registry.resolve_task_repository(rows["CLI Task Standard"]).repository == "ellmos-ai/bach"
-    assert registry.resolve_task_repository(rows["CLI Task Ocean"]).repository == "ellmos-ai/open-ocean"
+    assert registry.resolve_task_repository(rows["CLI Task Ocean"]).repository == "open201miles/201miles-adaptive-installer"
     with pytest.raises(registry.RepositoryBindingError):
         registry.resolve_task_repository(rows["CLI Task Ohne Bindung"])
     assert "CLI Task Ungültig" not in rows
@@ -360,14 +360,14 @@ def _blocked_origin_with_resolver(canonical_env, repository):
 
 
 def test_resolver_task_inherits_origin_repository(canonical_env):
-    _origin, resolver = _blocked_origin_with_resolver(canonical_env, "ellmos-ai/open-ocean")
+    _origin, resolver = _blocked_origin_with_resolver(canonical_env, "open201miles/201miles-adaptive-installer")
     with pytest.raises(registry.RepositoryBindingError):
         registry.resolve_task_repository(resolver)
 
     receipt = registry.enroll_resolver_task_repository(resolver)
     assert receipt["state"] == "enrolled"
     bound = registry.resolve_task_repository(resolver)
-    assert bound.repository == "ellmos-ai/open-ocean"
+    assert bound.repository == "open201miles/201miles-adaptive-installer"
     assert bound.source_sha == canonical_env.ocean_sha
     assert WorkerLeaseBinding._repository_rejection_reason(
         canonical_env.fetch_task(resolver), {"allowed_repositories": []}) is None
@@ -387,7 +387,7 @@ def test_spoofed_resolver_without_native_receipt_is_not_bound(canonical_env):
         origin = conn.execute(
             "INSERT INTO tasks (title, status, priority) VALUES ('Ursprung', 'pending', 'P2')").lastrowid
         conn.commit()
-    registry.auto_enroll_created_task(origin, repository="ellmos-ai/open-ocean")
+    registry.auto_enroll_created_task(origin, repository="open201miles/201miles-adaptive-installer")
     with sqlite3.connect(canonical_env.db_path) as conn:
         spoof = conn.execute(
             "INSERT INTO tasks (title, status, priority, created_by, source) "
@@ -504,7 +504,7 @@ def _operator_enrollment_client(monkeypatch):
 def _mock_public_source_verifier(canonical_env, monkeypatch, *, overrides=None):
     from hub import worker_git
 
-    repository = "ellmos-ai/open-ocean"
+    repository = "open201miles/201miles-adaptive-installer"
     source_sha = canonical_env.ocean_sha
     source = registry.source_clone_path(repository, source_sha)
     proof = {
@@ -512,7 +512,7 @@ def _mock_public_source_verifier(canonical_env, monkeypatch, *, overrides=None):
         "source_ref": "refs/heads/main",
         "repository": repository,
         "source_sha": source_sha,
-        "origin": "https://github.com/ellmos-ai/open-ocean",
+        "origin": "https://github.com/open201miles/201miles-adaptive-installer",
         "visibility": "public",
         "private": False,
         "metadata_verified": True,
@@ -632,7 +632,7 @@ def test_lease_acquired_during_external_source_check_wins_before_first_bind(cano
             "source_ref": "refs/heads/main",
             "repository": repository,
             "source_sha": source_sha,
-            "origin": "https://github.com/ellmos-ai/open-ocean",
+            "origin": "https://github.com/open201miles/201miles-adaptive-installer",
             "visibility": "public",
             "private": False,
             "metadata_verified": True,

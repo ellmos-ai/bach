@@ -13,10 +13,10 @@ from __future__ import annotations
 
 MOVED = {
     "open201miles/mile200": "ellmos-ai/bach",
-    "open201miles/201miles-adaptive-installer": "ellmos-ai/open-ocean",
-    "open201miles/201miles-resources": "ellmos-ai/ocean-resources",
-    "open201miles/marblerun": "ellmos-ai/marblerun",
-    "open201miles/policy-registry": "ellmos-ai/policy-registry",
+    "open201miles/201miles-adaptive-installer": "open201miles/201miles-adaptive-installer",
+    "open201miles/201miles-resources": "open201miles/201miles-resources",
+    "open201miles/marblerun": "open201miles/marblerun",
+    "open201miles/policy-registry": "open201miles/policy-registry",
 }
 
 

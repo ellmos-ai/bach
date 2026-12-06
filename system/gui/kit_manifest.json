@@ -1,6 +1,6 @@
 {
   "schema": "ellmos-system-gui.kit-manifest.v1",
-  "repository": "https://github.com/ellmos-ai/ellmos-system-gui",
+  "repository": "https://github.com/open201miles/201miles-universal-gui",
   "pinned_source_commit": "13db0089b554f7bb031661b41cc2c54c3741e9ad",
   "version": "0.2.43",
   "dist_manifest_schema": "ellmos-system-gui.dist.v1",

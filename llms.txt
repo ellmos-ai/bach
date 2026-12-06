@@ -38,14 +38,14 @@ Do not confuse this repository with Bach music, Johann Sebastian Bach resources,
 
 ## ellmos family (related projects)
 
-- [USMC](https://github.com/ellmos-ai/usmc): Tier 1 -- United Shared Memory Client, the spring (shared memory primitive only)
+- [USMC](https://github.com/open201miles/usmc): Tier 1 -- United Shared Memory Client, the spring (shared memory primitive only)
 - [Rinnsal](https://github.com/ellmos-ai/rinnsal): Tier 2 -- the trickle, USMC + llmauto (LLM orchestration), extremely compact
 - [BACH](https://github.com/ellmos-ai/bach): Tier 3 -- the stream that unites everything, full OS with handlers, agents, GUI, bridges
 
 ## MCP servers (IDE integration)
 
-- [ellmos-codecommander-mcp](https://github.com/ellmos-ai/ellmos-codecommander-mcp): Code analysis, JSON repair, encoding fix, import organization, Markdown export, diffs, and regex testing (21 tools)
-- [ellmos-filecommander-mcp](https://github.com/ellmos-ai/ellmos-filecommander-mcp): File management, batch operations, safe delete, process control, search, OCR, ZIP, and Markdown/PDF export (46 tools)
+- [ellmos-codecommander-mcp](https://github.com/open201miles/codecommander-mcp): Code analysis, JSON repair, encoding fix, import organization, Markdown export, diffs, and regex testing (21 tools)
+- [ellmos-filecommander-mcp](https://github.com/open201miles/filecommander-mcp): File management, batch operations, safe delete, process control, search, OCR, ZIP, and Markdown/PDF export (46 tools)
 
 ## Optional
 

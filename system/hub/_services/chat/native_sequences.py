@@ -18,7 +18,7 @@ from hub._services import repo_names
 
 log = logging.getLogger("bach.native_sequences")
 MARBLERUN_COMMIT = "e136ab3a632bcd663a510ef1c2ed666f6300b6bf"
-MARBLERUN_URLS = frozenset(f"https://github.com/{name}.git" for name in repo_names.names("ellmos-ai/marblerun"))
+MARBLERUN_URLS = frozenset(f"https://github.com/{name}.git" for name in repo_names.names("open201miles/marblerun"))
 _RUN_ID = re.compile(r"[0-9a-f]{32}")
 _TERMINAL = {"complete", "failed", "stopped"}
 
