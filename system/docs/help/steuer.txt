@@ -460,7 +460,7 @@ Eigenständiges, offline-first Python-Modul für die private Erfassung von
 Arbeitnehmer-Werbungskosten außerhalb der vollen BACH-Steuer-Pipeline.
 Kein Zugriff auf bach.db, keine Netzwerkverbindung, keine steuerliche
 Abziehbarkeitsprüfung. Vendored (lokal, ohne Laufzeit-Kopplung) unter
-system/tools/steuer_assistent/. Quelle: github.com/ellmos-ai/steuer-assistent
+system/tools/steuer_assistent/. Quelle: github.com/open201miles/steuer-assistent
 
   python -m steuer_assistent.cli add --kategorie Arbeitsmittel --betrag 49.90 --datum 2026-03-15
                                             Beleg erfassen

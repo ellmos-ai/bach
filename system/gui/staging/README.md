@@ -1,7 +1,7 @@
 # Staging: Governance-API-Client für ellmos-system-gui
 
 Dieser Ordner ist die **Staging-Fassung** des Moduls `src/lib/governance-client.mjs` für das
-externe Repository [ellmos-ai/ellmos-system-gui](https://github.com/ellmos-ai/ellmos-system-gui).
+externe Repository [open201miles/201miles-universal-gui](https://github.com/open201miles/201miles-universal-gui).
 Bis zur Überführung per Pull Request liegt der Code hier vor; nach Merge und Release wird der
 GUI-Kit-Pin in `system/gui/kit_manifest.json` aktualisiert und dieses Staging obsolet.
 
@@ -66,7 +66,7 @@ Die Tests sind deshalb als **nicht ausgeführt** zu behandeln; der Lauf ist erst
 
 ## Überführung ins externe Repo (nicht Teil des Stagings)
 
-1. Clone `ellmos-ai/ellmos-system-gui` am Pin **0.2.24** (`ff13cccde77a997ab4d0a0173db43ff88ee3c2be`).
+1. Clone `open201miles/201miles-universal-gui` am Pin **0.2.24** (`ff13cccde77a997ab4d0a0173db43ff88ee3c2be`).
 2. `governance-client.mjs` nach `src/lib/governance-client.mjs` übernehmen.
 3. `governance-client.test.mjs` nach `tests/` übernehmen und den Import-Pfad auf das neue
    Modul anpassen.

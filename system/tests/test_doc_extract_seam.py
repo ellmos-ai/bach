@@ -200,7 +200,7 @@ def test_core_requirements_pin_doc_services_to_the_verified_public_commit():
     """The canonical mode must not depend on an undeclared local editable clone."""
     requirements = (SYSTEM_ROOT.parent / "requirements.txt").read_text(encoding="utf-8")
     expected = (
-        "doc-services @ git+https://github.com/ellmos-ai/doc-services.git@"
+        "doc-services @ git+https://github.com/open201miles/doc-services.git@"
         "cdd2f6a7fffdef75e6aeb1b7d7008d384b6ecdc0"
     )
 

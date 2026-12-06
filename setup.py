@@ -122,7 +122,7 @@ def _run_packaging_setup() -> None:
         extras_require={
             "console": [_CONSOLE_REQUIREMENT],
             "worker-policy": [
-                "taskplan @ git+https://github.com/ellmos-ai/task-master.git@"
+                "taskplan @ git+https://github.com/open201miles/task-master.git@"
                 "23ddcb3b66bdbff03342872adf5a096333a4a30c"
             ],
         },

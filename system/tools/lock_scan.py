@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Lock Scanner - Identifiziert Locks und Scan-Depth-Status für Verzeichnisbaumüberprüfungen.
-Kanonische Quelle: ellmos-ai/lock-master (pure-locking/lock_scan.py)
+Kanonische Quelle: open201miles/lock-master (pure-locking/lock_scan.py)
 Rootdatei ist nur ein Kompatibilitätsshim.
 """
 import json

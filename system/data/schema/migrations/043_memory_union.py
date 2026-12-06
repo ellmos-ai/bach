@@ -3,7 +3,7 @@
 
 Bringt die BACH-Gedaechtnistabellen auf den Vereinigungsvertrag, den USMC
 und BACH teilen (``memory_union.py`` + ``memory_union.contract.json``,
-byte-identisch aus ellmos-ai/usmc uebernommen).
+byte-identisch aus open201miles/usmc uebernommen).
 
 Additiv, wo SQLite es erlaubt (ALTER ADD COLUMN: memory_sessions,
 memory_lessons, memory_consolidation). Neu aufgebaut nur, wo ein Constraint

@@ -93,7 +93,7 @@ reset_line() { echo "git -C \"$SERVICES/$1\" reset -q --keep \"\$(cat $D/prev-$1
     echo "\"$PY\" -m pip uninstall -y open-ocean || true"
     echo "tar -xzf \"$D/prev-open-ocean-dist.tgz\" -C \"$("$PY" -c 'import os, sys; print(os.path.realpath(sys.prefix))')\""
   fi
-  [ -n "${SCHED_T:-}" ] && echo "\"$PY\" -m pip install -q --no-deps --force-reinstall \"ellmos-scheduler @ git+https://github.com/ellmos-ai/ellmos-scheduler.git@$(cat prev-sched-commit)\""
+  [ -n "${SCHED_T:-}" ] && echo "\"$PY\" -m pip install -q --no-deps --force-reinstall \"ellmos-scheduler @ git+https://github.com/open201miles/201miles-scheduler.git@$(cat prev-sched-commit)\""
   for l in $LABELS; do echo "launchctl kickstart -k gui/$UIDN/$l || true"; done
   echo 'sleep 20'
   echo "(cd \"$BACH_ROOT/system\" && \"$PY\" \"$CTL\" restore \"$D/prev-workers.json\") || true"
@@ -129,15 +129,15 @@ if [ -n "${HOOKS:-}" ]; then
   : "${WH_T:?WH_T fehlt}" "${MH_T:?MH_T fehlt}" "${HM_T:?HM_T fehlt}"
   ff workflowhooker "$WH_T" WH
   ff memoryhooker "$MH_T" MH
-  "$PY" -m pip install -q --no-deps "hook-master @ git+https://github.com/ellmos-ai/hook-master.git@$HM_T" 2>&1 | tail -2
+  "$PY" -m pip install -q --no-deps "hook-master @ git+https://github.com/open201miles/hook-master.git@$HM_T" 2>&1 | tail -2
   "$PY" -c 'import hook_master, workflowhooker.providers, memoryhooker; print("HOOK_IMPORT_OK")'
   (cd "$BACH_ROOT/system" && "$PY" -c 'import sys; sys.path.insert(0, "."); import hub.memory_hook_provider, hub.workflow_hook_provider; print("BACH_HOOK_PROVIDERS_OK")' 2>&1 | tail -1) || true
 fi
 if [ -n "${TASKPLAN_T:-}" ]; then
-  "$PY" -m pip install -q --no-deps --force-reinstall "taskplan @ git+https://github.com/ellmos-ai/task-master.git@$TASKPLAN_T" 2>&1 | tail -2
+  "$PY" -m pip install -q --no-deps --force-reinstall "taskplan @ git+https://github.com/open201miles/task-master.git@$TASKPLAN_T" 2>&1 | tail -2
 fi
 if [ -n "${SCHED_T:-}" ]; then
-  "$PY" -m pip install -q --no-deps --force-reinstall "ellmos-scheduler @ git+https://github.com/ellmos-ai/ellmos-scheduler.git@$SCHED_T" 2>&1 | tail -2
+  "$PY" -m pip install -q --no-deps --force-reinstall "ellmos-scheduler @ git+https://github.com/open201miles/201miles-scheduler.git@$SCHED_T" 2>&1 | tail -2
   echo "SCHED_OK $("$PY" -c 'import json,importlib.metadata as m; print(json.loads(m.distribution("ellmos-scheduler").read_text("direct_url.json"))["vcs_info"]["commit_id"])')"
 fi
 grep -o "task-master.git@[0-9a-f]*" "$BACH_ROOT/requirements.txt" | sed 's/^/PIN /' || true

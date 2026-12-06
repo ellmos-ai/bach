@@ -486,7 +486,7 @@ Tous les projets ellmos suivent une métaphore aquatique, de la source à un gra
 
 | Niveau | Projet | Description | Dépôt |
 |------|---------|-------------|-------------|
-| 1 | **USMC** | United Shared Memory Client — la source (mémoire partagée uniquement) | [github.com/ellmos-ai/usmc](https://github.com/ellmos-ai/usmc) |
+| 1 | **USMC** | United Shared Memory Client — la source (mémoire partagée uniquement) | [github.com/open201miles/usmc](https://github.com/open201miles/usmc) |
 | 2 | **Rinnsal** | Le ruisseau — USMC + llmauto (orchestration LLM), extrêmement compact | [github.com/ellmos-ai/rinnsal](https://github.com/ellmos-ai/rinnsal) |
 | 3 | **BACH** | Le flux qui relie tout — 113+ gestionnaires, 1870+ compétences, agents, GUI, pont | [github.com/ellmos-ai/bach](https://github.com/ellmos-ai/bach) |
 

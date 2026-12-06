@@ -486,7 +486,7 @@ LLM प्रॉम्प्ट के रूप में चेन चरण �
 
 | स्तर | परियोजना | विवरण | रिपॉज़िटरी |
 |------|---------|-------------|-------------|
-| 1 | **USMC** | United Shared Memory Client — स्रोत (केवल साझा मेमोरी) | [github.com/ellmos-ai/usmc](https://github.com/ellmos-ai/usmc) |
+| 1 | **USMC** | United Shared Memory Client — स्रोत (केवल साझा मेमोरी) | [github.com/open201miles/usmc](https://github.com/open201miles/usmc) |
 | 2 | **Rinnsal** | छोटी धारा — USMC + llmauto (LLM ऑर्केस्ट्रेशन), अत्यंत संक्षिप्त | [github.com/ellmos-ai/rinnsal](https://github.com/ellmos-ai/rinnsal) |
 | 3 | **BACH** | सब कुछ जोड़ने वाली धारा — 113+ हैंडलर, 1870+ स्किल, एजेंट, GUI, ब्रिज | [github.com/ellmos-ai/bach](https://github.com/ellmos-ai/bach) |
 

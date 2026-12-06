@@ -39,7 +39,7 @@ flowchart TD
 ## 2. GUX-001: Gemeinsames GUI-Kit & Branding-Vertrag
 
 1. **Eigenständiges Repository:**  
-   `ellmos-system-gui` ([https://github.com/ellmos-ai/ellmos-system-gui](https://github.com/ellmos-ai/ellmos-system-gui)) ist das alleinige Quell-Repository für das Frontend.
+   `ellmos-system-gui` ([https://github.com/open201miles/201miles-universal-gui](https://github.com/open201miles/201miles-universal-gui)) ist das alleinige Quell-Repository für das Frontend.
 2. **Gepinnte Version:**  
    - Commit: `25fbd5db153347dfbc8341fdf47a3f1d3632a3a6`
    - Release-Archiv: `ellmos-system-gui-0.1.0-25fbd5db1533.zip`

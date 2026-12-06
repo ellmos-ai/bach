@@ -77,7 +77,7 @@ def test_source_clone_readback(monkeypatch, selected, code):
 @pytest.mark.parametrize(("registered", "used"), [
     ({"ellmos-ai/bach"}, "ellmos-ai/bach"),
     ({"ellmos-ai/bach", "open201miles/mile200"}, "open201miles/mile200"),
-    ({"ellmos-ai/skills"}, None),
+    ({"open201miles/skills"}, None),
 ])
 def test_source_clone_uses_the_registered_bach_name(monkeypatch, registered, used):
     from hub import worker_git

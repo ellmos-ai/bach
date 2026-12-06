@@ -57,7 +57,7 @@ def test_content_and_provenance_fail_before_any_import(package, change):
     elif change == "extra":
         (source.parent / "unreviewed.py").write_text("# unexpected\n")
     elif change == "old-distribution":
-        direct["url"] = "https://github.com/ellmos-ai/open-ocean"
+        direct["url"] = "https://github.com/open201miles/201miles-adaptive-installer"
     elif change == "foreign-vcs":
         direct["url"] = "https://github.com/other/ocean-resources"
     else:

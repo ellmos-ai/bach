@@ -486,7 +486,7 @@ Todos los proyectos ellmos siguen una metáfora del agua, desde el manantial has
 
 | Nivel | Proyecto | Descripción | Repositorio |
 |------|---------|-------------|-------------|
-| 1 | **USMC** | United Shared Memory Client: el manantial (solo memoria compartida) | [github.com/ellmos-ai/usmc](https://github.com/ellmos-ai/usmc) |
+| 1 | **USMC** | United Shared Memory Client: el manantial (solo memoria compartida) | [github.com/open201miles/usmc](https://github.com/open201miles/usmc) |
 | 2 | **Rinnsal** | El riachuelo: USMC + llmauto (orquestación de LLM), extremadamente compacto | [github.com/ellmos-ai/rinnsal](https://github.com/ellmos-ai/rinnsal) |
 | 3 | **BACH** | La corriente que lo une todo: más de 113 controladores, más de 1870 habilidades, agentes, GUI y puente | [github.com/ellmos-ai/bach](https://github.com/ellmos-ai/bach) |
 
