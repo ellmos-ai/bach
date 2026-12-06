@@ -94,6 +94,57 @@ def test_skill_editor_reads_current_source_and_saves_with_revision(client, monke
     assert unauthenticated.put(route, json=payload).status_code in {401, 403}
 
 
+def test_module_role_origin_is_catalog_validated_authenticated_and_preserved_after_catalog_removal(client, monkeypatch):
+    from hub._services import ocean_stack_bridge
+
+    origin = {"schema":"bach.module-role-origin.v1", "source":"module_manifest_role",
+              "module_id":"synthetic-module", "role_id":"reviewer", "source_revision":None}
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates", lambda: {
+        "templates":[{"source":"module_manifest_role", "module_id":"synthetic-module", "role_id":"reviewer"}]
+    })
+    saved = client.post("/api/agent-studio/blueprints", json={
+        "name":"synthetic-role-origin", "title":"Synthetic reviewer", "kind":"role",
+        "persona_role":"task_worker", "persona_prompt":"Edited synthetic prompt.",
+        "expected_version":0, "is_template":0, "module_role_origin":origin,
+    })
+    assert saved.status_code == 200 and saved.json()["module_role_origin"] == origin
+
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates", lambda: {
+        "templates":[
+            {"source":"module_manifest_role", "module_id":"synthetic-module", "role_id":"reviewer"},
+            {"source":"module_manifest_role", "module_id":"other-module", "role_id":"writer"},
+        ]
+    })
+    relabelled = client.post("/api/agent-studio/blueprints", json={
+        "name":"synthetic-role-origin", "title":"Synthetic reviewer", "kind":"role",
+        "persona_role":"task_worker", "persona_prompt":"Edited synthetic prompt.",
+        "expected_version":1, "is_template":0,
+        "module_role_origin":{**origin, "module_id":"other-module", "role_id":"writer"},
+    })
+    assert relabelled.status_code == 400
+
+    # Ordinary editing does not resolve or overwrite origin, even after its source disappears.
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates", lambda: {"templates":[]})
+    edited = client.post("/api/agent-studio/blueprints", json={
+        "name":"synthetic-role-origin", "title":"Edited title", "kind":"role",
+        "persona_role":"task_worker", "persona_prompt":"Further edited synthetic prompt.",
+        "expected_version":1, "is_template":0,
+    })
+    assert edited.status_code == 200 and edited.json()["version"] == 2
+    readback = client.get("/api/agent-studio/blueprints").json()["blueprints"]
+    row = next(item for item in readback if item["name"] == "synthetic-role-origin")
+    assert row["module_role_origin"] == origin
+    assert row["derived_from"] is None
+
+    unauthorized = TestClient(app)
+    rejected = unauthorized.post("/api/agent-studio/blueprints", json={
+        "name":"unauthorized-module-role", "title":"Synthetic", "kind":"role",
+        "persona_role":"task_worker", "persona_prompt":"Synthetic prompt.",
+        "expected_version":0, "module_role_origin":origin,
+    })
+    assert rejected.status_code in {401, 403}
+
+
 def test_skill_library_and_reader_keep_locale_resolution_metadata(client, monkeypatch, tmp_path):
     from hub._services import skill_source_service as source
     root = tmp_path / "skills"
