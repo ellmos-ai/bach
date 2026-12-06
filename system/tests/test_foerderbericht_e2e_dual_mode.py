@@ -65,7 +65,7 @@ def _create_synthetic_case(base_path: Path) -> dict:
         "Geboren am 14.05.2017\n"
         "Adresse: Musterstraße 18, 12345 Musterstadt\n"
         "Eltern: Sabine Leonhardt, Markus Leonhardt\n"
-        "Telefon: 0761-5550100\n"
+        "Telefon: 030-23125110\n"
         "E-Mail: sabine.leonhardt@example.org\n"
         "Einzeltherapeutin: Frau Bergmann\n",
         encoding="utf-8",
@@ -94,7 +94,7 @@ def _create_synthetic_case(base_path: Path) -> dict:
             "Musterstrasse",
             "Musterstadt",
             "12345",
-            "0761-5550100",
+            "030-23125110",
             "sabine.leonhardt@example.org",
         ],
         # Fachbegriffe sind keine Personen und muessen fuer das Cloud-Modell lesbar bleiben
@@ -111,10 +111,11 @@ def _leaks(text: str, forbidden) -> list:
 
 
 def test_forbidden_list_still_catches_the_case_address(tmp_path):
-    """Negativkontrolle: Strasse, PLZ und Ort der Akte stehen auf der Verbotsliste und fielen im Prompt auf."""
+    """Negativkontrolle: Strasse, PLZ, Ort und Telefon der Akte stehen auf der Verbotsliste und fielen im
+    Prompt auf."""
     meta = _create_synthetic_case(tmp_path)
     akte = "\n".join(p.read_text(encoding="utf-8") for p in (tmp_path / "data_roh").rglob("*.txt"))
-    for token in ("Musterstraße", "12345", "Musterstadt"):
+    for token in ("Musterstraße", "12345", "Musterstadt", "030-23125110"):
         assert token in akte
         assert _leaks(f"Bericht ueber den Termin in {token}.", meta["forbidden_in_cloud_prompt"]) == [token]
 

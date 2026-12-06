@@ -181,9 +181,9 @@ def test_pipeline_reads_the_birth_date_from_the_cover_sheet_in_other_forms(servi
 # --- F2: Telefon-, Konto- und Kennnummern ---------------------------------------------------------
 
 CONTACT_LEAKS = {
-    "+49 (0)761 1234567": "1234567",
-    "(0761) 7654321": "7654321",
-    "0049 (0) 761 / 555 0199": "5550199",
+    "+49 (0)30 23125100": "23125100",
+    "(030) 23125200": "23125200",
+    "0049 (0) 30 / 2312 5300": "23125300",
     "DE89370400440532013000": "370400440532013000",
     "DE89 3704 0044 0532 0130 00": "370400440532013000",
     "COBADEFFXXX": "COBADEFF",
@@ -217,8 +217,8 @@ def test_gate_blocks_contact_bank_and_id_numbers_the_scan_did_not_map(service, l
 
 def test_gate_lets_generated_fake_phone_numbers_pass(service):
     session, profile = _profile(service)
-    profile.mappings["phones"]["0761 5550123"] = "07742/123456"
-    _prompt(service, session, _replace(profile, "Rueckruf unter 0761 5550123."))  # keine Sperre
+    profile.mappings["phones"]["030 23125123"] = "07742/123456"
+    _prompt(service, session, _replace(profile, "Rueckruf unter 030 23125123."))  # keine Sperre
 
 
 # --- F3: Namen in Ableitungen und Komposita -------------------------------------------------------
@@ -324,7 +324,7 @@ def test_import_after_the_profile_invalidates_scan_and_bundle(service, tmp_path)
     service.generate_prompt(session, include_wissensdatenbank=False)  # vorher ok
     later = tmp_path / "spaeter"
     later.mkdir()
-    (later / "Nachtrag_Protokoll.txt").write_text("Rueckruf unter 0761 5550123, Frau Ilse Kaltenbach.",
+    (later / "Nachtrag_Protokoll.txt").write_text("Rueckruf unter 030 23125123, Frau Ilse Kaltenbach.",
                                                   encoding="utf-8")
 
     service.import_from_folder(session, later)
@@ -344,7 +344,7 @@ def test_new_profile_after_the_later_import_scans_the_new_file(service, tmp_path
     service.create_cloud_profile(session, CLIENT, DOB)
     later = tmp_path / "spaeter"
     later.mkdir()
-    (later / "Nachtrag_Protokoll.txt").write_text("Rueckruf unter 0761 5550123.", encoding="utf-8")
+    (later / "Nachtrag_Protokoll.txt").write_text("Rueckruf unter 030 23125123.", encoding="utf-8")
     service.import_from_folder(session, later)
 
     service.create_cloud_profile(session, CLIENT, DOB)
@@ -372,7 +372,7 @@ def api(tmp_path, monkeypatch):
         f"Verlauf: {CLIENT}, geb. {DOB}, zeigte Fortschritte in der Feinmotorik.\n", encoding="utf-8")
     later = tmp_path / "spaeter"
     later.mkdir()
-    (later / "Nachtrag_Protokoll.txt").write_text("Rueckruf unter 0761 5550123.", encoding="utf-8")
+    (later / "Nachtrag_Protokoll.txt").write_text("Rueckruf unter 030 23125123.", encoding="utf-8")
     return TestClient(server.app, raise_server_exceptions=False, headers={"Authorization": "Bearer report-fixture"})
 
 
