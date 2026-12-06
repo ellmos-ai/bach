@@ -69,10 +69,11 @@ def test_content_and_provenance_fail_before_any_import(package, change):
 
 @pytest.mark.parametrize("editable", [False, True])
 @pytest.mark.parametrize("url, admitted", [
-    ("https://github.com/open201miles/ocean-resources", True),
-    ("https://github.com/open201miles/ocean-resources.git", True),
+    ("https://github.com/open201miles/201miles-resources", True),
+    ("https://github.com/open201miles/201miles-resources.git", True),
+    ("https://github.com/open201miles/ocean-resources", False),
     ("https://github.com/open201miles/mile200", False),
-    ("https://github.com/open201miles/ocean-resources-fork", False),
+    ("https://github.com/open201miles/201miles-resources-fork", False),
 ])
 def test_moved_address_is_admitted_for_both_install_kinds(package, monkeypatch, editable, url, admitted):
     # ocean-resources moves to open201miles: the new address counts as the same source, nothing else does.

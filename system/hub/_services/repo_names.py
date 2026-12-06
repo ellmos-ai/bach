@@ -4,7 +4,8 @@
 
 These repositories move from ``ellmos-ai`` to ``open201miles``. GitHub redirects the old
 address, but every check that compares a name with a live GitHub answer (API ``full_name``,
-pull request URL) or with a clone's ``origin`` would refuse the other name. ``names()`` gives
+pull request URL), with a clone's ``origin`` or with a pip install's ``direct_url.json``
+would refuse the other name. ``names()`` gives
 the new name first and the old one as the fallback; registry keys and stored task records keep
 whichever name they were written with until the registry code migrates them.
 """
@@ -13,7 +14,9 @@ from __future__ import annotations
 MOVED = {
     "open201miles/mile200": "ellmos-ai/bach",
     "open201miles/201miles-adaptive-installer": "ellmos-ai/open-ocean",
-    "open201miles/ocean-resources": "ellmos-ai/ocean-resources",
+    "open201miles/201miles-resources": "ellmos-ai/ocean-resources",
+    "open201miles/marblerun": "ellmos-ai/marblerun",
+    "open201miles/policy-registry": "ellmos-ai/policy-registry",
 }
 
 

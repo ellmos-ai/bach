@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""BACH, open-ocean and ocean-resources move to open201miles: both names work, no third one does."""
+"""BACH and the repositories it pins move to open201miles: both names work, no third one does."""
 import json
 import sys
 from pathlib import Path
@@ -187,3 +187,39 @@ def test_observer_talks_to_the_name_github_answers_with(monkeypatch, live, ok):
         with pytest.raises(ValueError):
             review._public_observer(17)
         assert len(calls) == 1
+
+
+@pytest.mark.parametrize("url, admitted", [
+    ("https://github.com/ellmos-ai/marblerun.git", True),
+    ("https://github.com/open201miles/marblerun.git", True),
+    ("https://github.com/open201miles/marblerun-fork.git", False),
+    ("https://github.com/someone/marblerun.git", False),
+])
+def test_marblerun_provenance_follows_the_move(monkeypatch, url, admitted):
+    from hub._services.chat import native_sequences as native
+    record = {"url": url, "vcs_info": {"commit_id": native.MARBLERUN_COMMIT}}
+    dist = SimpleNamespace(read_text=lambda _: json.dumps(record))
+    monkeypatch.setattr(native.importlib.metadata, "distribution", lambda _: dist)
+    monkeypatch.setattr(native.importlib, "import_module", lambda _: SimpleNamespace(EMBEDDED_SEQUENCE_API=1))
+    if admitted:
+        assert native.embedded_module().EMBEDDED_SEQUENCE_API == 1
+    else:
+        with pytest.raises(RuntimeError, match="gepinnten Modulrevision"):
+            native.embedded_module()
+
+
+@pytest.mark.parametrize("url, reason", [
+    ("https://github.com/open201miles/policy-registry", "import_mismatch"),   # provenance passed
+    ("https://github.com/open201miles/policy-registry.git", "import_mismatch"),
+    ("https://github.com/open201miles/policy-registry-fork", "provenance_mismatch"),
+    ("https://github.com/someone/policy-registry", "provenance_mismatch"),
+])
+def test_policy_registry_provenance_follows_the_move(monkeypatch, tmp_path, url, reason):
+    from hub._services import policy_registry_adapter as adapter
+    monkeypatch.setenv("BACH_POLICY_REGISTRY_ENABLED", "1")
+    record = {"url": url, "vcs_info": {"vcs": "git", "commit_id": adapter.PIN}}
+    dist = SimpleNamespace(version=adapter.VERSION, read_text=lambda _: json.dumps(record),
+                           locate_file=lambda part: tmp_path / part)
+    monkeypatch.setattr(adapter.metadata, "distribution", lambda _: dist)
+    with pytest.raises(adapter.PolicyProviderUnavailable, match=reason):
+        adapter._provider()

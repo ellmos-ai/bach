@@ -9,11 +9,12 @@ import json
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
-from hub._services import decision_writer_adapter
+from hub._services import decision_writer_adapter, repo_names
 
 PIN = "2c4896b70cb39e2e24748b384d5d0cc7fcd15a16"
 VERSION = "0.2.4"
 REPOSITORY = "https://github.com/ellmos-ai/policy-registry"
+_PATHS = frozenset("/" + name for name in repo_names.names("ellmos-ai/policy-registry"))
 
 # Public responses expose stable codes, never a canonical import diagnostic.
 _PUBLIC_UNAVAILABLE_REASONS = {
@@ -49,7 +50,7 @@ def _provider():
         url = urlsplit(direct.get("url", ""))
         vcs = direct.get("vcs_info", {})
         if (url.scheme != "https" or url.netloc != "github.com" or url.query or url.fragment
-                or url.path.removesuffix(".git") != "/ellmos-ai/policy-registry"
+                or url.path.removesuffix(".git") not in _PATHS
                 or vcs.get("vcs") != "git" or vcs.get("commit_id") != PIN or dist.version != VERSION):
             raise PolicyProviderUnavailable("policy_provider_provenance_mismatch")
         spec = importlib.util.find_spec("policy_registry")
