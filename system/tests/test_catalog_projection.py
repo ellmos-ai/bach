@@ -1,6 +1,8 @@
 """bach.catalog.v1 projection (#2016): small fixture sources, no real host data."""
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import uuid
@@ -169,6 +171,29 @@ def _append_public_module(config: cp.CatalogConfig, module_id: str, *, pin="c" *
     _write(catalog_path, catalog)
 
 
+def _write_gui_kit(root: Path, pin: str, monkeypatch, *, dist_exists=True, manifest_commit=None):
+    from hub._services import gui_contract_service as gui_contract
+
+    gui_dir = root / "gui-kit"
+    dist = root / "active-gui-dist"
+    page = b"<!doctype html><title>fixture</title>"
+    files = {"index.html": hashlib.sha256(page).hexdigest()}
+    _write(gui_dir / "kit_manifest.json", {
+        "schema": "ellmos-system-gui.kit-manifest.v1", "pinned_source_commit": pin,
+        "version": "0.2.42", "dist_manifest_schema": "ellmos-system-gui.dist.v1",
+        "expected_page_count": 1, "release_archive": "fixture.zip", "release_archive_sha256": "a" * 64,
+        "files": files,
+    })
+    if dist_exists:
+        _write(dist / "index.html", page.decode("utf-8"))
+        _write(dist / "dist-manifest.json", {
+            "schema": "ellmos-system-gui.dist.v1", "source_commit": manifest_commit or pin,
+            "files": files,
+        })
+    monkeypatch.setattr(gui_contract, "KIT_MANIFEST_PATH", gui_dir / "kit_manifest.json")
+    return dist
+
+
 @pytest.fixture()
 def projection(tmp_path):
     config = build_sources(tmp_path)
@@ -264,7 +289,74 @@ def test_ocean_gui_stays_unknown_without_archive_verification(tmp_path, monkeypa
                               ocean_install_workspace=workspace)
     gui = by_id(cp.observe(config=config), "ellmos-system-gui")
     assert gui["measured"]["installed"] is None
-    assert gui["measured"]["evidence"] == "ocean_install_receipt+gui_release_unverified"
+    assert gui["measured"]["evidence"] == "ocean_install_receipt+gui_kit_pin_unverified"
+
+
+def test_ocean_gui_true_requires_matching_catalog_kit_and_active_dist(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, _commit = _write_ocean_install_workspace(tmp_path, config)
+    gui_pin = "d" * 40
+    _append_public_module(config, "ellmos-system-gui", pin=gui_pin)
+    dist = _write_gui_kit(tmp_path, gui_pin, monkeypatch)
+    monkeypatch.setenv("ELLMOS_SYSTEM_GUI_DIST", str(dist))
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+
+    gui = by_id(cp.observe(config=config, host="TEST-HOST", now=NOW), "ellmos-system-gui")
+    assert gui["measured"]["installed"] is True
+    assert gui["measured"]["evidence"] == "ocean_install_receipt+host_generation+verified_gui_release"
+    assert gui["measured"]["host"] == "TEST-HOST"
+
+    default_dist = tmp_path / "gui-kit" / "web" / "dist"
+    shutil.copytree(dist, default_dist)
+    monkeypatch.delenv("ELLMOS_SYSTEM_GUI_DIST")
+    default_gui = by_id(cp.observe(config=config, host="TEST-HOST", now=NOW), "ellmos-system-gui")
+    assert default_gui["measured"]["installed"] is True
+    assert default_gui["measured"]["evidence"] == "ocean_install_receipt+host_generation+verified_gui_release"
+
+
+def test_ocean_gui_absent_and_stale_active_dist_are_distinguished(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, _commit = _write_ocean_install_workspace(tmp_path, config)
+    gui_pin = "e" * 40
+    _append_public_module(config, "ellmos-system-gui", pin=gui_pin)
+    absent_dist = _write_gui_kit(tmp_path / "absent", gui_pin, monkeypatch, dist_exists=False)
+    monkeypatch.setenv("ELLMOS_SYSTEM_GUI_DIST", str(absent_dist))
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+
+    absent = by_id(cp.observe(config=config, host="TEST-HOST", now=NOW), "ellmos-system-gui")
+    assert absent["measured"]["installed"] is False
+    assert absent["measured"]["evidence"] == "ocean_install_receipt+gui_release_directory_absent"
+
+    stale_dist = _write_gui_kit(tmp_path / "stale", gui_pin, monkeypatch, manifest_commit="f" * 40)
+    monkeypatch.setenv("ELLMOS_SYSTEM_GUI_DIST", str(stale_dist))
+    stale = by_id(cp.observe(config=config, host="TEST-HOST", now=NOW), "ellmos-system-gui")
+    assert stale["measured"]["installed"] is None
+    assert stale["measured"]["evidence"] == "ocean_install_receipt+gui_release_unverified"
+
+
+def test_ocean_gui_unsafe_active_dist_is_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.platform, "node", lambda: "TEST-HOST")
+    config = build_sources(tmp_path)
+    workspace, _commit = _write_ocean_install_workspace(tmp_path, config)
+    gui_pin = "1" * 40
+    _append_public_module(config, "ellmos-system-gui", pin=gui_pin)
+    _write_gui_kit(tmp_path, gui_pin, monkeypatch)
+    non_directory = tmp_path / "not-a-directory"
+    non_directory.write_text("file", encoding="utf-8")
+    monkeypatch.setenv("ELLMOS_SYSTEM_GUI_DIST", str(non_directory / "dist"))
+    config = cp.CatalogConfig(ai_root=config.ai_root, skills_registry=config.skills_registry,
+                              githubbot_config=config.githubbot_config, sync_root=config.sync_root,
+                              ocean_install_workspace=workspace)
+
+    gui = by_id(cp.observe(config=config, host="TEST-HOST", now=NOW), "ellmos-system-gui")
+    assert gui["measured"]["installed"] is None
+    assert gui["measured"]["evidence"] == "ocean_install_receipt+gui_dist_path_unsafe"
 
 
 def test_ocean_receipt_missing_module_is_false_but_pin_mismatch_is_unknown(tmp_path, monkeypatch):
@@ -321,7 +413,8 @@ def test_ocean_receipt_marks_absent_public_module_outside_composition_false(tmp_
     assert private["measured"]["installed"] is None
     assert "ocean_install_state" not in private["source_ids"]
     assert gui["measured"]["installed"] is None
-    assert "ocean_install_state" not in gui["source_ids"]
+    assert gui["measured"]["evidence"] == "ocean_install_receipt+gui_kit_pin_unverified"
+    assert "ocean_install_state" in gui["source_ids"]
 
 
 def test_ocean_receipt_rejects_an_unsafe_module_id_without_modules_directory(tmp_path):

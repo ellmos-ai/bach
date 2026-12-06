@@ -702,6 +702,53 @@ def _ocean_module_installation(workspace: Path, module_id: str, component: dict,
     return True, "ocean_install_receipt+host_generation+pinned_commit"
 
 
+def _ocean_gui_installation(catalog_pin: str | None) -> tuple[bool | None, str]:
+    """Measure the GUI actually served by this BACH process against its pinned kit."""
+    try:
+        from hub._services import gui_contract_service as gui_contract
+
+        kit = gui_contract.get_pinned_kit_manifest(gui_contract.KIT_MANIFEST_PATH)
+        kit_pin = kit.get("pinned_source_commit") if isinstance(kit, dict) else None
+        if (not isinstance(kit, dict) or kit.get("verified") is not True
+                or not isinstance(kit_pin, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", kit_pin)
+                or not catalog_pin or catalog_pin.casefold() != kit_pin.casefold()):
+            return None, "ocean_install_receipt+gui_kit_pin_unverified"
+
+        configured = os.environ.get("ELLMOS_SYSTEM_GUI_DIST")
+        dist = gui_contract.resolve_gui_distribution(gui_contract.KIT_MANIFEST_PATH.parent, configured)
+        if ".." in dist.parts:
+            return None, "ocean_install_receipt+gui_dist_path_unsafe"
+        if not dist.is_absolute():
+            dist = Path(os.path.abspath(dist))
+
+        # Check each existing path component without resolving through junctions or symlinks.
+        current = Path(dist.anchor)
+        for segment in dist.parts[1:]:
+            current = current / segment
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                return False, "ocean_install_receipt+gui_release_directory_absent"
+            except OSError:
+                return None, "ocean_install_receipt+gui_dist_path_unreadable"
+            if _is_link(current):
+                return None, "ocean_install_receipt+gui_dist_path_unsafe"
+            if current != dist and not stat.S_ISDIR(info.st_mode):
+                return None, "ocean_install_receipt+gui_dist_path_unsafe"
+        if not dist.is_dir():
+            return None, "ocean_install_receipt+gui_dist_path_unsafe"
+
+        verification = gui_contract.verify_pinned_dist(dist, kit)
+        if (verification.get("installed") is not True or verification.get("verified") is not True
+                or verification.get("source_commit", "").casefold() != kit_pin.casefold()
+                or verification.get("page_count") != kit.get("expected_page_count")):
+            return None, "ocean_install_receipt+gui_release_unverified"
+        return True, "ocean_install_receipt+host_generation+verified_gui_release"
+    except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+        return None, "ocean_install_receipt+gui_release_unverified"
+
+
 def _apply_ocean_install_receipt(config, items, sources):
     loaded = _ocean_receipt_workspace(config, sources)
     if loaded is None:
@@ -731,9 +778,15 @@ def _apply_ocean_install_receipt(config, items, sources):
         ref = f"module:{module_id}"
         candidates = components_by_ref.get(ref, [])
         fetch_candidates = fetched_by_ref.get(ref, [])
+        if module_id == "ellmos-system-gui":
+            pin = _text(_dict(item.get("pin")).get("commit"), 80)
+            installed, evidence = _ocean_gui_installation(pin)
+            item["measured"].update(installed=installed, observed_at=sources[-1].get("generated_at"),
+                                     host=measured_host, evidence=evidence)
+            if "ocean_install_state" not in item["source_ids"]:
+                item["source_ids"].append("ocean_install_state")
+            continue
         if not component_rows_by_ref.get(ref) and not fetch_candidates:
-            if module_id == "ellmos-system-gui":
-                continue
             pin = _text(_dict(item.get("pin")).get("commit"), 80)
             if (item.get("visibility") != "public" or not _text(item.get("repository"), 300)
                     or not pin or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", pin)):
