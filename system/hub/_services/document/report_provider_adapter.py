@@ -1495,6 +1495,9 @@ class BachModelRoutePort:
                 messages,
                 tools=None,
                 model=self._model,
+                # The agent's own setting decides; the backend default (thinking on) used to apply here, so a model that was
+                # set to answer without thinking still spent its output budget on reasoning (and could leak it into the text).
+                think=profile.get("think") is True,
             )
         except ReportHostPortError:
             raise
