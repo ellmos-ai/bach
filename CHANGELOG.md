@@ -6,7 +6,8 @@
 - `workers_ctl.py busy` zählt einen Worker als beschäftigt bei gebundener Task (`active_task_id`), aktiver Modellanfrage oder gehaltener Lease aus der Auswahlvorschau, auch wenn sie von einer toten Generation stammt. Eine unlesbare Antwort zählt ebenfalls als beschäftigt. Die frühere Fassung suchte `task_id` und übersah laufende Aufgaben.
 - `deploy.sh` führt eine eingefrorene Kopie seiner selbst aus, weil der Fast-Forward die Arbeitskopie umschreibt. Nach dem Fast-Forward stellt es den öffentlichen Quellklon des neuen Stands bereit und prüft, dass neue Task-Worktrees von ihm ausgehen (`SOURCE_CLONE_OK`).
 - Die Sicherung einer Phase gilt erst als fertig, wenn `snapshot.done` steht; die Marke wird als Letztes geschrieben. Bricht ein Lauf in der Sicherung ab, wiederholt der nächste Lauf sie ganz, statt ohne Datenbanksicherung und Worker-Liste weiterzumachen. Die alten Commit-Stände werden nur geschrieben, solange sie fehlen. Kurz vor dem Neustart fragt das Skript noch einmal, ob ein Worker arbeitet.
-- Tests in `system/tests/test_deploy_workers_ctl.py`.
+- `OO_WHEEL=1` (nur zusammen mit `OO_T`) baut das open-ocean-Wheel aus einem sauberen Export von `OO_T` und installiert es ins Dienst-venv. Enthält das Wheel noch `ocean_resources/`, bricht das Skript vor der Installation ab. Die Sicherung legt vorher die installierten open-ocean-Dateien als `prev-open-ocean-dist.tgz` ab, der Rückweg deinstalliert und entpackt sie wieder. Nach dem Neustart prüft das Skript, dass `ocean_resources` aus dem eigenen Paket lädt (`LOAD_VERIFIED_OK`).
+- Tests in `system/tests/test_deploy_workers_ctl.py`, darunter ein Lauf gegen Wegwerf-Repos mit Stubs für `launchctl` und `curl`: Abbruch in der Sicherung, Abbruch nach Sicherung und Fast-Forward, zweiter Lauf. Der alte Commit-Stand bleibt erhalten und der Rückweg setzt den Klon wieder darauf zurück.
 
 ## Unreleased — Ticket-Lease-Marker sind keine Worker-Arbeit (T-20261129-475993187)
 

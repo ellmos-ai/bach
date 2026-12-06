@@ -3,14 +3,18 @@
 # Deploy BACH (and optionally open-ocean, ocean-resources, the hook repos, taskplan, ellmos-scheduler) on the
 # macOS service host, restart the LaunchAgents and start again exactly the workers that were running.
 #
-#   PHASE=<name> BACH_T=<sha> [OO_T=<sha>] [OR_T=<sha>] [HOOKS=1 WH_T=<sha> MH_T=<sha> HM_T=<sha>]
+#   PHASE=<name> BACH_T=<sha> [OO_T=<sha> [OO_WHEEL=1]] [OR_T=<sha>] [HOOKS=1 WH_T=<sha> MH_T=<sha> HM_T=<sha>]
 #   [TASKPLAN_T=<sha>] [SCHED_T=<sha>] bash system/tools/deploy/deploy.sh
+#
+# OO_WHEEL=1 builds the open-ocean wheel from a clean export of OO_T and installs it into the service venv. The
+# installed distribution is saved file by file first, because the wheel it came from usually no longer exists.
 #
 # Every phase gets its own directory with a snapshot, a database backup and deploy_rollback.sh, written
 # before anything changes. Aborts while a worker is mid-task or a scheduler run is active.
 # Layout (override by environment): the service clones are siblings of this BACH checkout.
 set -euo pipefail
 : "${PHASE:?PHASE fehlt}" "${BACH_T:?BACH_T fehlt}"
+[ -z "${OO_WHEEL:-}" ] || : "${OO_T:?OO_WHEEL braucht OO_T}"
 HERE=$(cd "$(dirname "$0")" && pwd)
 export BACH_ROOT=${BACH_ROOT:-$(git -C "$HERE" rev-parse --show-toplevel)}
 SERVICES=${SERVICES:-$(dirname "$BACH_ROOT")}
@@ -50,6 +54,19 @@ dst = sqlite3.connect(os.path.join(os.getcwd(), "bach.db.pre-deploy.bak"))
 src.backup(dst); dst.close(); src.close(); print("DB_BACKUP_OK")
 PY
   ctl snapshot "$D/prev-workers.json"
+  if [ -n "${OO_WHEEL:-}" ]; then
+    "$PY" - "$D/prev-open-ocean-dist.tgz" <<'PY'
+import importlib.metadata as m, os, sys, tarfile
+root = os.path.realpath(sys.prefix)
+n = 0
+with tarfile.open(sys.argv[1], "w:gz") as tar:
+    for f in m.distribution("open-ocean").files:
+        path = os.path.realpath(f.locate())
+        if os.path.isfile(path):
+            tar.add(path, arcname=os.path.relpath(path, root)); n += 1
+print("OO_DIST_BACKUP_OK", m.version("open-ocean"), n, "files")
+PY
+  fi
   touch snapshot.done
 fi
 # --- Guard: no worker mid-task, no scheduler run (Control API and bach.py, no direct database read) -------------------
@@ -72,6 +89,10 @@ reset_line() { echo "git -C \"$SERVICES/$1\" reset -q --keep \"\$(cat $D/prev-$1
     echo "\"$PY\" -m pip uninstall -y hook-master || true"
   fi
   [ -n "${TASKPLAN_T:-}" ] && echo "\"$PY\" -m pip install -q --no-deps --force-reinstall -e \"$SERVICES/task-master\""
+  if [ -n "${OO_WHEEL:-}" ]; then
+    echo "\"$PY\" -m pip uninstall -y open-ocean || true"
+    echo "tar -xzf \"$D/prev-open-ocean-dist.tgz\" -C \"$("$PY" -c 'import os, sys; print(os.path.realpath(sys.prefix))')\""
+  fi
   [ -n "${SCHED_T:-}" ] && echo "\"$PY\" -m pip install -q --no-deps --force-reinstall \"ellmos-scheduler @ git+https://github.com/ellmos-ai/ellmos-scheduler.git@$(cat prev-sched-commit)\""
   for l in $LABELS; do echo "launchctl kickstart -k gui/$UIDN/$l || true"; done
   echo 'sleep 20'
@@ -91,6 +112,18 @@ ff bach "$BACH_T" BACH
 if ctl source-clone "$BACH_T"; then echo SOURCE_CLONE_OK
 else echo "SOURCE_CLONE_NOT_LIVE_HEAD rc=$? (main moved past BACH_T or provisioning failed) -- check before enrolling"; fi
 [ -n "${OO_T:-}" ] && ff open-ocean "$OO_T" OO
+if [ -n "${OO_WHEEL:-}" ]; then
+  rm -rf "$D/oo-src" "$D/oo-wheel"; mkdir -p "$D/oo-src" "$D/oo-wheel"
+  git -C "$SERVICES/open-ocean" archive "$OO_T" | tar -x -C "$D/oo-src"
+  "$PY" -m pip wheel -q --no-deps -w "$D/oo-wheel" "$D/oo-src" 2>&1 | tail -2
+  WHL=$(ls "$D"/oo-wheel/open_ocean-*.whl)
+  # ocean_resources is its own package now; a wheel that still vendors it would shadow the real one.
+  if "$PY" -m zipfile -l "$WHL" | grep -q "^ocean_resources/"; then echo "OO_WHEEL_STILL_VENDORS -- abort before install"; exit 1; fi
+  "$PY" -m pip install -q --no-deps --force-reinstall "$WHL" 2>&1 | tail -2
+  SP=$("$PY" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+  [ -e "$SP/ocean_resources" ] && echo "SITE_OCEAN_RESOURCES_STILL_THERE" || echo "SITE_OCEAN_RESOURCES_GONE"
+  echo "OO_WHEEL_OK $(basename "$WHL") ocean_resources=$("$PY" -c 'import importlib.util as u; print(u.find_spec("ocean_resources").origin)')"
+fi
 [ -n "${OR_T:-}" ] && ff ocean-resources "$OR_T" OR
 if [ -n "${HOOKS:-}" ]; then
   : "${WH_T:?WH_T fehlt}" "${MH_T:?MH_T fehlt}" "${HM_T:?HM_T fehlt}"
@@ -121,4 +154,8 @@ echo "HTTP_ROOT $(curl -s -o /dev/null -w '%{http_code}' -m 5 "$GUI_URL/")"
 echo "CONTROL_ANON $(curl -s -o /dev/null -w '%{http_code}' -m 5 "$BACH_CONTROL_URL/api/workers")"
 sleep 5
 ctl restore "$D/prev-workers.json"
+if [ -n "${OO_WHEEL:-}" ]; then
+  (cd "$BACH_ROOT/system" && "$PY" -c 'from hub._services import ocean_resources_provider as p
+p.load_verified(("ocean_resources.model_dispatch", "ocean_resources.model_loading")); print("LOAD_VERIFIED_OK")' 2>&1 | tail -1) || true
+fi
 echo DEPLOY_DONE

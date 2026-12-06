@@ -1,8 +1,11 @@
 """Deploy guard and source clone readback of system/tools/deploy (fake Control API, no network, no database)."""
 from __future__ import annotations
 
+import os
 import shutil
+import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -79,11 +82,87 @@ def test_snapshot_marker_is_written_last_and_heads_are_never_overwritten():
     assert block.rstrip().endswith("touch snapshot.done")
     assert block.index('ctl snapshot "$D/prev-workers.json"') < block.index("touch snapshot.done")
     assert "bach.db.pre-deploy.bak" in block
+    # The installed open-ocean files are the only way back for OO_WHEEL; they belong to the snapshot, too.
+    assert "prev-open-ocean-dist.tgz" in block
     # The heads stay outside the marker and are only written while missing.
     assert '[ ! -f "prev-$r-head" ] && git -C "$SERVICES/$r" rev-parse HEAD > "prev-$r-head"' in text
     assert "prev-$r-head" not in block
     # The busy guard runs again right before the restart.
     assert text.index("BUSY=$(ctl busy)", text.index("# --- Restart")) < text.index('launchctl kickstart -k "gui/')
+
+
+STUB_CTL = """import os, pathlib, sys
+state = pathlib.Path(os.environ["STUB_STATE"])
+if sys.argv[1] == "busy":
+    seq = (state / "busy").read_text().split()
+    print(seq[0])
+    (state / "busy").write_text(" ".join(seq[1:]))
+elif sys.argv[1] == "snapshot":
+    pathlib.Path(sys.argv[2]).write_text("{}")
+"""
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("bash") is None, reason="needs a POSIX bash")
+def test_an_aborted_phase_keeps_snapshot_and_rollback_for_the_rerun(tmp_path):
+    """Runs deploy.sh against throwaway repos: launchctl and curl are stubs, nothing reaches a service."""
+    tools, stubs, state, services = (tmp_path / n for n in ("tools", "bin", "state", "services"))
+    for d in (tools, stubs, state, services / "bach" / "system", tmp_path / "nohooks"):
+        d.mkdir(parents=True)
+    shutil.copy(DEPLOY_DIR / "deploy.sh", tools)
+    (tools / "workers_ctl.py").write_text(STUB_CTL)
+    for name in ("launchctl", "curl"):
+        (stubs / name).write_text("#!/bin/sh\nexit 0\n")
+        (stubs / name).chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "DEPLOY_FROZEN"}
+    env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0=str(tmp_path / "nohooks"),
+               GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+    def git(*args, cwd=services / "bach"):
+        return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+    bach = services / "bach"
+    (bach / "system" / "bach.py").write_text("print('{\"runs\": {\"active\": 0}}')\n")
+    git("init", "-q", "-b", "main")
+    git("add", ".")
+    git("commit", "-q", "--no-gpg-sign", "-m", "old")
+    old = git("rev-parse", "HEAD")
+    (bach / "new.txt").write_text("new\n")
+    git("add", ".")
+    git("commit", "-q", "--no-gpg-sign", "-m", "new")
+    new = git("rev-parse", "HEAD")
+    git("clone", "-q", "--bare", str(bach), str(tmp_path / "origin.git"), cwd=tmp_path)
+    git("reset", "-q", "--hard", old)
+    git("remote", "add", "origin", str(tmp_path / "origin.git"))
+
+    env.update(PHASE="t", BACH_T=new, BACH_ROOT=str(bach), SERVICES=str(services), DEPLOY_BASE=str(tmp_path / "deploy"),
+               BACH_PY=sys.executable, BACH_HOME=str(tmp_path / "home"), BACH_DB=str(tmp_path / "bach.db"),
+               LABELS="none", STUB_STATE=str(state), PATH=f"{stubs}{os.pathsep}{env['PATH']}")
+    d = tmp_path / "deploy" / "t"
+
+    def run(busy):
+        (state / "busy").write_text(busy)
+        return subprocess.run(["bash", str(tools / "deploy.sh")], env=env, capture_output=True, text=True, timeout=120, check=False)
+
+    # Abort inside the snapshot (database unreadable): no marker, no rollback, no code change.
+    first = run("0 0")
+    assert first.returncode != 0 and not (d / "snapshot.done").exists() and not (d / "deploy_rollback.sh").exists()
+    assert git("rev-parse", "HEAD") == old
+
+    # Abort after the snapshot and the fast-forward, right before the restart.
+    sqlite3.connect(tmp_path / "bach.db").close()
+    second = run("0 1")
+    assert second.returncode == 1 and "before restart" in second.stdout, second.stdout + second.stderr
+    assert git("rev-parse", "HEAD") == new
+    for name in ("snapshot.done", "bach.db.pre-deploy.bak", "prev-workers.json", "deploy_rollback.sh"):
+        assert (d / name).exists(), name
+
+    # The rerun must keep the pre-deploy head; recording the new one would make the rollback a no-op.
+    third = run("0 1")
+    assert third.returncode == 1 and "before restart" in third.stdout, third.stdout + third.stderr
+    assert (d / "prev-bach-head").read_text().strip() == old
+    reset = next(line for line in (d / "deploy_rollback.sh").read_text().splitlines() if "reset -q --keep" in line)
+    subprocess.run(["bash", "-c", reset], env=env, check=True)
+    assert git("rev-parse", "HEAD") == old
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
