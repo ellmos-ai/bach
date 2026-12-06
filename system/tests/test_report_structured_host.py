@@ -154,7 +154,10 @@ async def test_a_verified_newer_server_version_dispatches_and_is_bound_to_the_re
     pin, result = await invoke(f, "0.40.17")
     assert result["server_version"] == "0.40.17" and pin["structured_server_version"] == "0.40.17"
     assert len(f.owned) == 1
-    # the version the caller asks for must be the version the server reports: a request for the old pin is refused
+
+
+@pytest.mark.asyncio
+async def test_the_requested_version_must_be_the_version_the_server_reports(tmp_path, monkeypatch):
     f = fixture(tmp_path, monkeypatch, metadata={"version": "0.40.17"})
     with pytest.raises(ReportHostPortError):
         await invoke(f, "0.33.3")
