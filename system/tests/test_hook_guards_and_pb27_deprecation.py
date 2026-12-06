@@ -216,6 +216,39 @@ def test_skill_source_check_write_locks_accepts_strict_rc2_only_for_verified_glo
         skill_source_service.check_write_locks(repo)
 
 
+def test_ocean_write_locks_use_verified_workspace_scanner_and_respect_ancestor_lock(tmp_path, monkeypatch):
+    workspace = tmp_path.resolve() / "ocean"
+    target = workspace / "state" / "data"
+    target.mkdir(parents=True)
+    config = workspace / "state" / "lock-roots.json"
+    config.write_text(json.dumps({"roots": [{"path": str(workspace / "state")}]}), encoding="utf-8")
+    scanner = workspace / "modules" / "lock-master" / "lock_scan.py"
+    scanner.parent.mkdir(parents=True)
+    scanner.write_text("# installed scanner fixture\n", encoding="utf-8")
+    monkeypatch.setenv("BACH_MODE", "isolated")
+    monkeypatch.setenv("BACH_OCEAN_INSTALL_WORKSPACE", str(workspace))
+    monkeypatch.setenv("BACH_HARVEST_LOCK_SCAN", str(scanner))
+    monkeypatch.setenv("BACH_LOCK_ROOTS_FILE", str(config))
+    locks = []
+
+    def fake_run(argv, **kwargs):
+        assert argv[2:] == [str(scanner), "--roots-file", str(config), "--check-dir", str(target), "--strict", "--json"]
+        payload = {"checked": str(target), "locks": locks, "hook_guards": [],
+                   "descendants_complete": True, "twin_status": "not-applicable"}
+        return subprocess.CompletedProcess(argv, int(bool(locks)), stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(skill_source_service.subprocess, "run", fake_run)
+    skill_source_service.check_write_locks(target / "slots_config.json")
+    locks.append({"path": str(workspace / "LOCK.foreign.txt")})
+    with pytest.raises(PermissionError, match="gesperrt"):
+        skill_source_service.check_write_locks(target / "slots_config.json")
+    with pytest.raises(PermissionError, match="eigenen Laufzeitzustand"):
+        skill_source_service.check_write_locks(tmp_path / "other.json")
+    monkeypatch.setenv("BACH_MODE", "lead")
+    with pytest.raises(PermissionError, match="eigenen Laufzeitzustand"):
+        skill_source_service.check_write_locks(target / "slots_config.json")
+
+
 def test_pb27_foerderbericht_pipeline_deprecation_and_prompt_neutralization(tmp_path):
     assert fp.DEPRECATED is True
     assert fp.DEPRECATION_REPLACEMENT == "foerderplaner.provider_contract.v1"
