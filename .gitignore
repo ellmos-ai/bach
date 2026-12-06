@@ -435,12 +435,21 @@ desktop-installers/
 # Berichte, Vorlagen und Mails gehören nicht ins Repo. Gewollte Test-Fixtures
 # stehen mit Begründung in system/tests/office_mail_allowlist.txt und hier als !-Muster.
 # Prüfung: system/tests/test_tracked_office_files.py
-*.docx
-*.doc
-*.xlsx
-*.xls
-*.odt
-*.ods
-*.pdf
-*.msg
-*.eml
+# Zeichenklassen statt *.docx: Git vergleicht auf Linux (core.ignorecase=false)
+# groß/klein getrennt, *.DOCX wäre sonst nicht gesperrt.
+*.[dD][oO][cC][xX]
+*.[dD][oO][cC]
+*.[xX][lL][sS][xX]
+*.[xX][lL][sS]
+*.[oO][dD][tT]
+*.[oO][dD][sS]
+*.[pP][dD][fF]
+*.[mM][sS][gG]
+*.[eE][mM][lL]
+*.[dD][oO][cC][mM]
+*.[dD][oO][tT][xX]
+*.[xX][lL][sS][mM]
+*.[pP][pP][tT][xX]
+*.[pP][pP][tT]
+*.[oO][dD][pP]
+*.[rR][tT][fF]
