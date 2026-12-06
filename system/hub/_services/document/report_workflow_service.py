@@ -2843,7 +2843,7 @@ def main():
             session,
             "Max Mustermann",
             "15.03.2016",
-            additional_terms=["Musterstr. 5", "07761/123456"]
+            additional_terms=["Musterstr. 5", "030 23125005"]
         )
         print(f"  Tarnname: {profile.tarnname}")
         print(f"  Fake-Geb: {profile.fake_geburtsdatum}")

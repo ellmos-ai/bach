@@ -154,7 +154,7 @@ class AnonymProfile:
     #   "names": {"Max Mustermann": "Felix Bergmann", "Dr. Meyer": "Dr. Lindner"},
     #   "dates": {"15.03.2016": "22.07.2016"},
     #   "addresses": {"Musterstr. 5": "Waldweg 12"},
-    #   "phones": {"07761/123456": "030/23125987"}
+    #   "phones": {"030 23125005": "030/23125987"}
     # }
     created: str = ""
     version: int = 1
@@ -2813,7 +2813,7 @@ def main():
             real_name="Max Mustermann",
             geburtsdatum="15.03.2016",
             weitere_namen=["Dr. Meyer", "Frau Schmidt"],
-            weitere_daten={"adresse": "Musterstr. 5, 79713 Bad Säckingen", "telefon": "07761/123456"}
+            weitere_daten={"adresse": "Musterstr. 5, 12345 Musterstadt", "telefon": "030 23125005"}
         )
         print(f"  Client-ID: {profile.client_id}")
         print(f"  Tarnname: {profile.tarnname}")
