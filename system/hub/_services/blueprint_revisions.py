@@ -18,7 +18,25 @@ FIELDS = ("id", "name", "title", "description", "persona_role", "persona_prompt"
 SHA = re.compile(r"^[0-9a-f]{64}$")
 
 
+LEGACY_TABLE = "agent_blueprint_revisions_legacy_definitions"
+
+
+def _move_legacy_layout(conn: sqlite3.Connection) -> None:
+    """An installation that once ran an earlier branch has this table with definition_* columns; CREATE IF NOT
+    EXISTS then keeps it and every save fails. Keep its rows under another name (its own immutability triggers
+    stay with it) and free the trigger names the current layout uses."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(agent_blueprint_revisions)")}
+    if not columns or "snapshot_sha256" in columns:
+        return
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (LEGACY_TABLE,)).fetchone():
+        raise RuntimeError(f"{LEGACY_TABLE} already exists; resolve by hand")
+    conn.execute(f"ALTER TABLE agent_blueprint_revisions RENAME TO {LEGACY_TABLE}")
+    for name in ("blueprint_revisions_no_replace", "blueprint_revisions_no_update", "blueprint_revisions_no_delete"):
+        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+
+
 def ensure_revision_schema(conn: sqlite3.Connection) -> None:
+    _move_legacy_layout(conn)
     conn.execute("""CREATE TABLE IF NOT EXISTS agent_blueprint_revisions (
         blueprint_id INTEGER NOT NULL, version INTEGER NOT NULL,
         snapshot_json TEXT NOT NULL, snapshot_sha256 TEXT NOT NULL,
