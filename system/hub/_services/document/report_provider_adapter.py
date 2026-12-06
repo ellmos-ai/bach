@@ -50,6 +50,8 @@ _SOURCE_MEDIA_TYPES = frozenset({
     "application/pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "message/rfc822",
+    "application/vnd.ms-outlook",
 })
 _SAFE_STATES = frozenset({
     "disabled", "enabled", "queued", "prepared", "running", "draft", "blocked",
@@ -440,15 +442,39 @@ class BachDocumentReaderPort:
     are not exposed through this port.
     """
 
-    _EXTENSIONS = frozenset({".txt", ".md", ".doc", ".docx", ".pdf", ".xlsx"})
+    _EXTENSIONS = frozenset({".txt", ".md", ".doc", ".docx", ".pdf", ".xlsx", ".eml", ".msg"})
     _ERROR_PREFIXES = (
         "[FEHLER bei ", "[DOCX-Fehler:", "[python-docx nicht installiert]",
         "[openpyxl nicht installiert]", "[Nicht unterstuetztes Format:",
         "[.doc-Extraktion fehlgeschlagen", "[PDF-Extraktion fehlgeschlagen",
+        "[extract-msg nicht installiert]",
     )
+    # A mail attachment the pipeline could not read is reported inside the text, not as an error of the whole file.
+    _ATTACHMENT_ERROR = re.compile(r"\[Anhang [^\]\n]*: Fehler - ")
+    # A pdf or docx attachment is read by the same extractors as a file; their failure comes back
+    # as a marker line in the middle of the mail text, where the prefix check above cannot see it.
+    _EMBEDDED_ERROR = re.compile(
+        r"^\[(?:FEHLER bei |DOCX-Fehler:|python-docx nicht installiert\]|PDF-Extraktion fehlgeschlagen"
+        r"|OCR nicht verfuegbar|OCR Import-Fehler:|OCR-Fehler:)", re.MULTILINE)
+
+    # A .msg attachment is read into the mail text under a "[Anhang: name]" line (and to a temporary file); a report source is
+    # text only, so any such line makes the mail unusable instead of letting attachment content slip into the prompt unseen.
+    _ATTACHMENT_LINE = re.compile(r"^\[Anhang", re.MULTILINE)
 
     def __init__(self, service: Any = None) -> None:
         self._service = service
+
+    @staticmethod
+    def _eml_is_text_only(raw: bytes) -> bool:
+        """An .eml is accepted only with a text/plain body and no attachment: html-only or attached files would be cut silently."""
+        from email import policy
+        from email.parser import BytesParser
+
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+        parts = list(message.walk())
+        return any(part.get_content_type() == "text/plain" for part in parts) and not any(
+            part.get_content_disposition() == "attachment" for part in parts
+        )
 
     def extract(self, path: str | os.PathLike[str], *, expected_revision: str, run_id: str) -> dict[str, Any]:
         _opaque(run_id, "run_id")
@@ -479,6 +505,12 @@ class BachDocumentReaderPort:
                     or text.startswith(self._ERROR_PREFIXES)):
                 raise ReportHostPortError("source_extraction_incomplete")
             if pdf_text is not None and text.strip() != pdf_text:
+                raise ReportHostPortError("source_extraction_incomplete")
+            if source_path.suffix.lower() == ".msg" and (
+                    self._ATTACHMENT_LINE.search(text) or self._ATTACHMENT_ERROR.search(text)
+                    or self._EMBEDDED_ERROR.search(text)):
+                raise ReportHostPortError("source_extraction_incomplete")
+            if source_path.suffix.lower() == ".eml" and not self._eml_is_text_only(original):
                 raise ReportHostPortError("source_extraction_incomplete")
             after_sha = hashlib.sha256(source_path.read_bytes()).hexdigest()
             if after_sha != expected_revision:
