@@ -430,3 +430,17 @@ desktop-installers/
 *.dump
 *dump
 /system/C:*
+
+# === OFFICE- UND MAIL-DATEIEN (NIEMALS COMMITTEN!) ===
+# Berichte, Vorlagen und Mails gehören nicht ins Repo. Gewollte Test-Fixtures
+# stehen mit Begründung in system/tests/office_mail_allowlist.txt und hier als !-Muster.
+# Prüfung: system/tests/test_tracked_office_files.py
+*.docx
+*.doc
+*.xlsx
+*.xls
+*.odt
+*.ods
+*.pdf
+*.msg
+*.eml

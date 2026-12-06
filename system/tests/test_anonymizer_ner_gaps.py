@@ -299,7 +299,7 @@ def offline_real_ner(monkeypatch):
         assert model.meta["version"] == "3.8.0"
 
 
-@pytest.mark.parametrize("phone", ["07623 / 555123", "0761 / 2012345", "07623 555123", "0761/2012345"])
+@pytest.mark.parametrize("phone", ["07623 / 555123", "030 / 23125140", "07623 555123", "030/23125140"])
 def test_2620_phone_separator_variants_are_complete(phone, no_spacy):
     found = an.DocumentAnonymizer().scan_text_for_sensitive_data("Telefon: " + phone)
     assert phone in found["phones"]
