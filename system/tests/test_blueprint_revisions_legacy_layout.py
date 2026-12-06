@@ -42,3 +42,32 @@ def test_legacy_layout_is_kept_aside_and_save_works(tmp_path):
         conn.execute("DELETE FROM agent_blueprint_revisions")
     service.ensure_blueprint_schema(conn)  # idempotent on the current layout
     conn.close()
+
+
+def test_stop_between_the_two_steps_still_guards_the_new_table(tmp_path):
+    """The trigger names are freed before the rename, so a stop in between cannot leave them on the kept table."""
+    from hub._services import blueprint_revisions as revisions
+
+    conn = sqlite3.connect(tmp_path / "bach.db")
+    conn.executescript(LEGACY)
+
+    class StopAfterFirstChange:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def execute(self, sql, *args):
+            result = self.inner.execute(sql, *args)
+            if sql.startswith(("ALTER TABLE", "DROP TRIGGER")):
+                raise KeyboardInterrupt
+            return result
+
+    with pytest.raises(KeyboardInterrupt):
+        revisions._move_legacy_layout(StopAfterFirstChange(conn))
+
+    revisions.ensure_revision_schema(conn)
+
+    owners = dict(conn.execute("SELECT name, tbl_name FROM sqlite_master WHERE type='trigger'"))
+    for name in ("blueprint_revisions_no_replace", "blueprint_revisions_no_update", "blueprint_revisions_no_delete"):
+        assert owners[name] == "agent_blueprint_revisions"
+    assert conn.execute(f"SELECT COUNT(*) FROM {LEGACY_TABLE}").fetchone()[0] == 1
+    conn.close()

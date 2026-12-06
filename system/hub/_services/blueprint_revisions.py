@@ -23,16 +23,20 @@ LEGACY_TABLE = "agent_blueprint_revisions_legacy_definitions"
 
 def _move_legacy_layout(conn: sqlite3.Connection) -> None:
     """An installation that once ran an earlier branch has this table with definition_* columns; CREATE IF NOT
-    EXISTS then keeps it and every save fails. Keep its rows under another name (its own immutability triggers
-    stay with it) and free the trigger names the current layout uses."""
+    EXISTS then keeps it and every save fails. Keep its rows under another name and free the trigger names the
+    current layout uses. Triggers the earlier layout had under other names stay with the kept table; the three
+    freed names no longer guard it."""
     columns = {row[1] for row in conn.execute("PRAGMA table_info(agent_blueprint_revisions)")}
     if not columns or "snapshot_sha256" in columns:
         return
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (LEGACY_TABLE,)).fetchone():
         raise RuntimeError(f"{LEGACY_TABLE} already exists; resolve by hand")
-    conn.execute(f"ALTER TABLE agent_blueprint_revisions RENAME TO {LEGACY_TABLE}")
+    # Triggers first: a stop between the two steps then leaves the earlier layout in place and the next call
+    # repeats both. The other order would leave the names on the renamed table, and CREATE TRIGGER IF NOT EXISTS
+    # would skip them on the new one.
     for name in ("blueprint_revisions_no_replace", "blueprint_revisions_no_update", "blueprint_revisions_no_delete"):
         conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+    conn.execute(f"ALTER TABLE agent_blueprint_revisions RENAME TO {LEGACY_TABLE}")
 
 
 def ensure_revision_schema(conn: sqlite3.Connection) -> None:
