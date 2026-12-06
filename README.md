@@ -15,13 +15,7 @@
 
 **Version:** v3.15.0
 
-## 🎬 Demo video
-
-See BACH working live — dashboard, Codex backend, operator steering — in 2:22:
-
-[![BACH demo — local-first LLM operating system (2:22)](assets/bach-demo-preview.png)](https://youtu.be/Gv5nxF8HssU)
-
-### Screenshots
+## Screenshots
 
 Geplante Screenshots der BACH-GUI 0.2.29 (Namensschema und Belegzusammenhang siehe [assets/gui/README.md](assets/gui/README.md)):
 
