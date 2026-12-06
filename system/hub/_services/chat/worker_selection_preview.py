@@ -82,16 +82,16 @@ def _source_base_reader():
     behind = {}
 
     def read(task_id):
-        record = data["tasks"].get(str(task_id))
-        if record is None:
-            return None
-        try:
+        try:  # also a malformed or mocked registry is only "not comparable"
+            record = data["tasks"].get(str(task_id))
+            if record is None:
+                return None
             if (worker_git._canonical_public_origin(live_origin, record["repository"])
                     != data["repositories"][record["repository"]]["origin"]):
                 return None
+            sha = record["source_sha"]  # load_registry validated it as a 40-hex commit
         except Exception:  # noqa: BLE001
             return None
-        sha = record["source_sha"]  # load_registry validated it as a 40-hex commit
         if sha == live_sha:
             return False
         if sha not in behind:

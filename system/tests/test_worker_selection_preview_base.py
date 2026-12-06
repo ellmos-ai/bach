@@ -2,6 +2,8 @@
 import subprocess
 from types import SimpleNamespace
 
+import pytest
+
 from hub import worker_git
 from hub._services.chat import worker_repo_registry
 from hub._services.chat import worker_selection_preview as preview
@@ -73,4 +75,17 @@ def test_missing_registry_is_only_an_unanswered_observation(monkeypatch):
     def absent(*_a, **_k):
         raise worker_repo_registry.RepositoryBindingError("absent")
     monkeypatch.setattr(worker_repo_registry, "load_registry", absent)
+    assert observed(run([1])) == {1: []}
+
+
+@pytest.mark.parametrize("registry", [
+    None,
+    {"repositories": {}, "tasks": [{"repository": "ellmos-ai/bach"}]},
+    {"repositories": {"ellmos-ai/bach": {"origin": "https://github.com/ellmos-ai/bach"}},
+     "tasks": {"1": {"repository": "ellmos-ai/bach"}}},
+])
+def test_malformed_registry_never_breaks_the_preview(tmp_path, monkeypatch, registry):
+    """load_registry validates strictly; a changed or mocked one stays a mere observation."""
+    live_repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(worker_repo_registry, "load_registry", lambda *a, **k: registry)
     assert observed(run([1])) == {1: []}
