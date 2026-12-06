@@ -632,13 +632,14 @@ def _local_report_runtime(
     runtime.require_model_socket_config = True
     delegated = []
 
-    async def default_chat(messages, *, tools, model):
+    async def default_chat(messages, *, tools, model, think=True):
         from hub._services.chat.host_inference_gate import HostInferenceGate
 
         delegated.append({
             "messages": messages,
             "tools": tools,
             "model": model,
+            "think": think,
             "gate": HostInferenceGate().status(),
         })
         return {"content": "synthetic local response"}
@@ -703,6 +704,19 @@ def _local_report_runtime(
     local._test_profile_reader = reader
     local._test_profile = current_profile
     return local, runtime, backend, delegated, probe_count, states
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting, expected", [({"think": False}, False), ({"think": True}, True)])
+async def test_local_report_call_follows_the_agents_think_setting(tmp_path, monkeypatch, setting, expected):
+    local, _runtime, _backend, delegated, _probes, _states = _local_report_runtime(
+        tmp_path, monkeypatch, execution_profile=setting)
+    pin = await local.pin_route(
+        "run-route-think", expected_mode="local", request_mode="local", allow_fallback=False, local_only=True)
+    await local.generate(
+        "synthetic prompt", run_id="run-route-think", mode="local", request_mode="local",
+        route_id=pin["route_id"], route_ref=pin["route_ref"], allow_fallback=False, local_only=True)
+    assert [call["think"] for call in delegated] == [expected]
 
 
 @pytest.mark.asyncio
