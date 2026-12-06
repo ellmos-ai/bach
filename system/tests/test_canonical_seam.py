@@ -173,7 +173,7 @@ def test_url_case_does_not_decide_identity(monkeypatch):
     install(monkeypatch, "stub_canonical_module", good_module())
     monkeypatch.setattr(
         canonical_seam, "_declared_urls",
-        lambda _name: ("https://GitHub.com/open201miles/web-scraper",),
+        lambda _name: ("https://GitHub.com/Open201Miles/Web-Scraper",),
     )
 
     assert require_canonical(make_seam(repo_url="github.com/open201miles/web-scraper"))
@@ -283,3 +283,27 @@ def test_the_doc_services_seam_uses_the_same_guard(monkeypatch):
         require_canonical(DOC_CANONICAL_SEAM)
 
     assert "produces" in str(excinfo.value)
+
+
+def test_pre_move_metadata_of_a_pinned_commit_is_still_ours(monkeypatch):
+    """A SHA pin from before the move still declares the ellmos-ai address of the same repo."""
+    install(monkeypatch, "stub_canonical_module", good_module())
+    monkeypatch.setattr(
+        canonical_seam, "_declared_urls",
+        lambda _name: ("Repository, https://github.com/ellmos-ai/web-scraper",),
+    )
+
+    assert require_canonical(make_seam(repo_url="github.com/open201miles/web-scraper"))
+
+
+@pytest.mark.parametrize("url", [
+    "https://github.com/ellmos-ai/web-scraper-fork",
+    "https://github.com/ellmos-ai/other-module",
+    "https://github.com/someone/web-scraper",
+])
+def test_the_former_owner_does_not_admit_other_repositories(monkeypatch, url):
+    install(monkeypatch, "stub_canonical_module", good_module())
+    monkeypatch.setattr(canonical_seam, "_declared_urls", lambda _name: (url,))
+
+    with pytest.raises(Exception):
+        require_canonical(make_seam(repo_url="github.com/open201miles/web-scraper"))

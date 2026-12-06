@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {getPolicyRegistry, getEffectivePolicy, describePolicyRegistryModule} from '../src/lib/governance-client.mjs';
 
 const providerObj = {id:'policy-registry', version:'0.2.4', source_commit:'2c4896b70cb3',
-  repository:'open201miles/policy-registry', verified:true};
+  repository:'ellmos-ai/policy-registry', verified:true};
 const view = {entries:[{kind:'policy', name:'device-auth', version:'1'}], count:1,
   provider:providerObj, registry_version:'a1b2c3d4', extra_note:'unbekanntes Zusatzfeld'};
 const response = (data, status=200) => ({ok:status<400, status, json:async()=>data});
