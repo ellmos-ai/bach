@@ -3,9 +3,7 @@ import json
 import sqlite3
 
 import pytest
-
-from hub._services import blueprint_revisions, blueprint_service
-from hub._services import ocean_stack_bridge
+from hub._services import blueprint_revisions, blueprint_service, ocean_stack_bridge
 
 
 @pytest.fixture
@@ -150,3 +148,31 @@ def test_revisionless_pin_is_required_and_no_fake_revision_is_accepted(db, monke
     with pytest.raises(ValueError, match="module_role_origin_invalid"):
         blueprint_service.save_blueprint(db, payload(module_role_origin=invalid))
     assert db.execute("SELECT COUNT(*) FROM agent_blueprints").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("kind", sorted(blueprint_service.ALLOWED_KINDS - {"role"}))
+def test_module_role_origin_is_rejected_for_non_role_kinds(db, monkeypatch, kind):
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates",
+                        lambda: catalog([module_template()]))
+    with pytest.raises(ValueError, match="module_role_origin_requires_role_draft"):
+        blueprint_service.save_blueprint(db, payload(kind=kind, module_role_origin=origin()))
+    assert db.execute("SELECT COUNT(*) FROM agent_blueprints").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM agent_blueprint_revisions").fetchone()[0] == 0
+
+
+def test_module_role_origin_is_rejected_when_kind_omitted_or_on_existing_agent(db, monkeypatch):
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates",
+                        lambda: catalog([module_template()]))
+    omitted_kind = payload(module_role_origin=origin())
+    del omitted_kind["kind"]
+    with pytest.raises(ValueError, match="module_role_origin_requires_role_draft"):
+        blueprint_service.save_blueprint(db, omitted_kind)
+    assert db.execute("SELECT COUNT(*) FROM agent_blueprints").fetchone()[0] == 0
+
+    existing = blueprint_service.save_blueprint(db, payload(kind="agent"))
+    with pytest.raises(ValueError, match="module_role_origin_requires_role_draft"):
+        blueprint_service.save_blueprint(
+            db, payload(kind="agent", expected_version=1, module_role_origin=origin())
+        )
+    row = blueprint_revisions.read_blueprint(db, existing["id"])
+    assert row["version"] == 1 and json.loads(row["module_role_origin_json"]) is None
