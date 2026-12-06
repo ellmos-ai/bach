@@ -2,6 +2,7 @@
 """Immutable observed blueprint revisions. No runtime or TaskDB writes."""
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
 import json
@@ -21,11 +22,45 @@ SHA = re.compile(r"^[0-9a-f]{64}$")
 LEGACY_TABLE = "agent_blueprint_revisions_legacy_definitions"
 
 
+def _guard_table_mutations(conn: sqlite3.Connection, table: str, prefix: str) -> None:
+    """Attach BEFORE UPDATE and BEFORE DELETE immutability triggers if missing."""
+    for action in ("UPDATE", "DELETE"):
+        conn.execute(
+            f"""CREATE TRIGGER IF NOT EXISTS {prefix}_{action.lower()}
+            BEFORE {action} ON {table}
+            BEGIN SELECT RAISE(ABORT, 'blueprint_revision_immutable'); END"""
+        )
+
+
+@contextlib.contextmanager
+def _revision_schema_transaction(conn: sqlite3.Connection):
+    """Wrap revision schema migration atomically without breaking an outer transaction."""
+    if getattr(conn, "in_transaction", None) is False:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if getattr(conn, "in_transaction", False):
+                conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+        return
+
+    savepoint = "ensure_blueprint_revision_schema"
+    conn.execute(f"SAVEPOINT {savepoint}")
+    try:
+        yield
+    except BaseException:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        raise
+    conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+
+
 def _move_legacy_layout(conn: sqlite3.Connection) -> None:
     """An installation that once ran an earlier branch has this table with definition_* columns; CREATE IF NOT
     EXISTS then keeps it and every save fails. Keep its rows under another name and free the trigger names the
-    current layout uses. Triggers the earlier layout had under other names stay with the kept table; the three
-    freed names no longer guard it."""
+    current layout uses; `ensure_revision_schema` ensures both tables carry update/delete guards atomically."""
     columns = {row[1] for row in conn.execute("PRAGMA table_info(agent_blueprint_revisions)")}
     if not columns or "snapshot_sha256" in columns:
         return
@@ -40,22 +75,24 @@ def _move_legacy_layout(conn: sqlite3.Connection) -> None:
 
 
 def ensure_revision_schema(conn: sqlite3.Connection) -> None:
-    _move_legacy_layout(conn)
-    conn.execute("""CREATE TABLE IF NOT EXISTS agent_blueprint_revisions (
-        blueprint_id INTEGER NOT NULL, version INTEGER NOT NULL,
-        snapshot_json TEXT NOT NULL, snapshot_sha256 TEXT NOT NULL,
-        recorded_at TEXT NOT NULL, restored_from_version INTEGER,
-        PRIMARY KEY (blueprint_id, version))""")
-    # REPLACE can bypass DELETE triggers when recursive_triggers is off.
-    conn.execute("""CREATE TRIGGER IF NOT EXISTS blueprint_revisions_no_replace
-        BEFORE INSERT ON agent_blueprint_revisions
-        WHEN EXISTS (SELECT 1 FROM agent_blueprint_revisions
-                     WHERE blueprint_id=NEW.blueprint_id AND version=NEW.version)
-        BEGIN SELECT RAISE(ABORT, 'blueprint_revision_immutable'); END""")
-    for action in ("UPDATE", "DELETE"):
-        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS blueprint_revisions_no_{action.lower()}
-            BEFORE {action} ON agent_blueprint_revisions
+    with _revision_schema_transaction(conn):
+        _move_legacy_layout(conn)
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (LEGACY_TABLE,)
+        ).fetchone():
+            _guard_table_mutations(conn, LEGACY_TABLE, "blueprint_revisions_legacy_no")
+        conn.execute("""CREATE TABLE IF NOT EXISTS agent_blueprint_revisions (
+            blueprint_id INTEGER NOT NULL, version INTEGER NOT NULL,
+            snapshot_json TEXT NOT NULL, snapshot_sha256 TEXT NOT NULL,
+            recorded_at TEXT NOT NULL, restored_from_version INTEGER,
+            PRIMARY KEY (blueprint_id, version))""")
+        # REPLACE can bypass DELETE triggers when recursive_triggers is off.
+        conn.execute("""CREATE TRIGGER IF NOT EXISTS blueprint_revisions_no_replace
+            BEFORE INSERT ON agent_blueprint_revisions
+            WHEN EXISTS (SELECT 1 FROM agent_blueprint_revisions
+                         WHERE blueprint_id=NEW.blueprint_id AND version=NEW.version)
             BEGIN SELECT RAISE(ABORT, 'blueprint_revision_immutable'); END""")
+        _guard_table_mutations(conn, "agent_blueprint_revisions", "blueprint_revisions_no")
 
 
 def read_blueprint(conn, blueprint_id):
