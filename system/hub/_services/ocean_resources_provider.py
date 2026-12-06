@@ -14,7 +14,11 @@ from pathlib import Path
 from threading import RLock
 from urllib.parse import unquote, urlsplit
 
+from . import repo_names
+
 REPOSITORY = "https://github.com/ellmos-ai/ocean-resources"
+# ocean-resources moves to open201miles; a clone or an install may name either address, nothing else.
+_SOURCES = frozenset(f"https://github.com/{name}" for name in repo_names.names("ellmos-ai/ocean-resources"))
 VERSION = "0.2.0"
 PIN_PATH = Path(__file__).with_name("ocean_resources_pin.json")
 _VERIFIED_ROOT = None
@@ -87,14 +91,14 @@ def _load_verified(names):
             root = Path(unquote(url.path))
             if not root.is_absolute() or root.resolve() != root:
                 raise PipelineProviderUnavailable("resource_provider_provenance_mismatch")
-            if _git(root, "remote", "get-url", "origin").removesuffix(".git") != REPOSITORY:
+            if _git(root, "remote", "get-url", "origin").removesuffix(".git") not in _SOURCES:
                 raise PipelineProviderUnavailable("resource_provider_provenance_mismatch")
             _git(root, "merge-base", "--is-ancestor", expected["commit"], "HEAD")
             _git(root, "diff", "--quiet", "HEAD", "--", "ocean_resources")
         else:
             vcs = direct.get("vcs_info", {})
             if (url.scheme != "https" or url.netloc != "github.com" or url.query or url.fragment
-                    or url.path.removesuffix(".git") != "/ellmos-ai/ocean-resources"
+                    or "https://github.com" + url.path.removesuffix(".git") not in _SOURCES
                     or vcs.get("vcs") != "git" or vcs.get("commit_id") != expected["commit"]):
                 raise PipelineProviderUnavailable("resource_provider_provenance_mismatch")
             root = Path(dist.locate_file("ocean_resources/__init__.py")).resolve().parents[1]

@@ -22,7 +22,6 @@ import uuid
 from pathlib import Path
 
 BASE = os.environ.get("BACH_CONTROL_URL", "http://127.0.0.1:8081")
-REPOSITORY = "ellmos-ai/bach"
 
 
 def call(method, path, body=None):
@@ -93,9 +92,14 @@ def source_clone(target):
     from hub import worker_git
     from hub._services.chat import worker_repo_registry as registry
 
-    made = worker_git.provision_public_source_clone(REPOSITORY)
-    record = registry.load_registry()["repositories"][REPOSITORY]
-    selected = registry._select_verified_source_clone(0, REPOSITORY, record)[0]
+    data = registry.load_registry()
+    # BACH moves to open201miles/mile200: the new name if registered, else the old key.
+    repository = registry._registered(registry.DEFAULT_TASK_REPOSITORY, data["repositories"])
+    if repository is None:
+        sys.exit("SOURCE_CLONE_UNREGISTERED")
+    made = worker_git.provision_public_source_clone(repository)
+    record = data["repositories"][repository]
+    selected = registry._select_verified_source_clone(0, repository, record)[0]
     print("SOURCE_CLONE", made["source_sha"], "created" if made["created"] else "existing", "SELECTED", selected)
     if selected != target:
         sys.exit(3)

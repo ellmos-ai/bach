@@ -74,6 +74,29 @@ def test_source_clone_readback(monkeypatch, selected, code):
         assert stop.value.code == code
 
 
+@pytest.mark.parametrize(("registered", "used"), [
+    ({"ellmos-ai/bach"}, "ellmos-ai/bach"),
+    ({"ellmos-ai/bach", "open201miles/mile200"}, "open201miles/mile200"),
+    ({"ellmos-ai/skills"}, None),
+])
+def test_source_clone_uses_the_registered_bach_name(monkeypatch, registered, used):
+    from hub import worker_git
+    from hub._services.chat import worker_repo_registry as registry
+
+    seen = []
+    monkeypatch.setattr(worker_git, "provision_public_source_clone",
+                        lambda repo: seen.append(repo) or {"source_sha": "a" * 40, "created": False})
+    monkeypatch.setattr(registry, "load_registry", lambda: {"repositories": {name: {} for name in registered}})
+    monkeypatch.setattr(registry, "_select_verified_source_clone", lambda tid, repo, record: ("a" * 40, None, {}))
+    if used is None:
+        with pytest.raises(SystemExit) as stop:
+            workers_ctl.source_clone("a" * 40)
+        assert stop.value.code == "SOURCE_CLONE_UNREGISTERED" and seen == []
+    else:
+        workers_ctl.source_clone("a" * 40)
+        assert seen == [used]
+
+
 def test_snapshot_marker_is_written_last_and_heads_are_never_overwritten():
     text = (DEPLOY_DIR / "deploy.sh").read_text(encoding="utf-8")
     block = text[text.index("if [ ! -f snapshot.done ]; then"):]

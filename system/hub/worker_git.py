@@ -36,12 +36,15 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from filelock import FileLock, Timeout
+from hub._services import repo_names
 
 log = logging.getLogger(__name__)
 
 DEFAULT_WORKTREES_DIR = Path.home() / "services" / "bach-worktrees"
 DEFAULT_BASE_BRANCH = "origin/main"
 
+# Identity of the registry-less fallback binding; stored task records carry it. The address behind it is
+# resolved through repo_names, so the move to open201miles/mile200 does not break it.
 _PUBLIC_REPO = "ellmos-ai/bach"
 _PUBLIC_SOURCE_SCHEMA = "bach.task-public-source.v2"
 _LEGACY_PUBLIC_SOURCE_SCHEMA = "bach.task-public-source.v1"
@@ -77,7 +80,7 @@ def _canonical_public_origin(value: str, repository: str) -> str:
     path = path.rstrip("/")
     if path.endswith(".git"):
         path = path.removesuffix(".git")
-    if path.lower() != repository:
+    if path.lower() not in repo_names.names(repository):  # either name across the move, nothing else
         raise RuntimeError("Repositoryquelle stimmt nicht mit der vertrauenswürdigen Repo-Bindung überein")
     return canonical
 
@@ -161,25 +164,33 @@ def _github_json(url: str) -> dict:
 _DEFAULT_GITHUB_JSON = _github_json
 
 
+def _lookup_order(repository: str) -> tuple[str, ...]:
+    """The registered name first, then its other name across the move to open201miles."""
+    return (repository, *(name for name in repo_names.names(repository) if name != repository))
+
+
 def _public_ls_remote_metadata(repository: str, default_branch: str) -> dict[str, str | bool]:
     """Verify anonymous public visibility, default branch HEAD symref, and commit SHA via git ls-remote."""
     import tempfile
     expected_ref = f"refs/heads/{default_branch}"
-    remote_url = f"https://github.com/{repository}.git"
+    res = None
     with tempfile.TemporaryDirectory(prefix="bach-ls-remote-") as temp_dir:
         empty_cfg = Path(temp_dir) / "empty.gitconfig"
         empty_cfg.write_text("", encoding="utf-8")
         env = _isolated_git_environment(empty_cfg)
-        try:
-            res = subprocess.run(
-                ["git", "ls-remote", "--symref", remote_url, "HEAD", expected_ref],
-                cwd=temp_dir, shell=False, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
-                timeout=10, check=False, env=env,
-            )
-        except Exception:  # noqa: BLE001
-            raise RuntimeError("Öffentliche Quellbindung konnte nicht bestätigt werden") from None
-    if res.returncode != 0:
+        for name in _lookup_order(repository):
+            try:
+                res = subprocess.run(
+                    ["git", "ls-remote", "--symref", f"https://github.com/{name}.git", "HEAD", expected_ref],
+                    cwd=temp_dir, shell=False, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                    timeout=10, check=False, env=env,
+                )
+            except Exception:  # noqa: BLE001
+                raise RuntimeError("Öffentliche Quellbindung konnte nicht bestätigt werden") from None
+            if res.returncode == 0:
+                break
+    if res is None or res.returncode != 0:
         raise RuntimeError("Öffentliche Quellbindung konnte nicht bestätigt werden")
     symref_ok = False
     sha: str | None = None
@@ -222,12 +233,20 @@ def _public_default_branch_metadata(repository: str, default_branch: str) -> dic
         cached = _PUBLIC_METADATA_CACHE.get(cache_key)
         if cached is not None and (now_mono - cached[0]) < _PUBLIC_METADATA_TTL_SEC:
             return {**cached[1], "verified_at": _utc_now()}
-    base_url = f"https://api.github.com/repos/{repository}"
     try:
-        metadata = _github_json(base_url)
+        for name in _lookup_order(repository):
+            base_url = f"https://api.github.com/repos/{name}"
+            try:
+                metadata = _github_json(base_url)
+                break
+            except _GitHubRateLimitError:
+                raise
+            except RuntimeError:
+                if name == _lookup_order(repository)[-1]:
+                    raise
         full_name = metadata.get("full_name")
         if not (
-            isinstance(full_name, str) and full_name.lower() == repository
+            isinstance(full_name, str) and full_name.lower() in repo_names.names(repository)
             and metadata.get("private") is False
             and metadata.get("visibility") == "public"
             and metadata.get("default_branch") == default_branch
@@ -274,7 +293,7 @@ def _public_main_source(repo: Path, binding=None) -> dict[str, str | bool]:
     local_sha = _git_text(repo, "branch", branch=branch_name)
     if local_sha != proof["source_sha"]:
         message = ("Lokale BACH-Basis entspricht nicht dem verifizierten öffentlichen main"
-                   if repository == _PUBLIC_REPO and branch_name == "main"
+                   if repository in repo_names.names(_PUBLIC_REPO) and branch_name == "main"
                    else "Lokale öffentliche Basis entspricht nicht dem verifizierten Default-Branch")
         raise RuntimeError(message)
     _assert_source_clone_clean(repo)
@@ -714,7 +733,8 @@ def read_task_public_source_registration(repo: Path, target: Path, task_id: int 
         and record.get("repository") == binding.repository
         and record.get("origin") == origin == binding.origin
         and record.get("source_ref") == f"refs/heads/{binding.default_branch}"
-        and (record.get("schema") != _LEGACY_PUBLIC_SOURCE_SCHEMA or binding.repository == _PUBLIC_REPO)
+        and (record.get("schema") != _LEGACY_PUBLIC_SOURCE_SCHEMA
+             or binding.repository in repo_names.names(_PUBLIC_REPO))
         and isinstance(record.get("source_sha"), str)
         and _PUBLIC_SHA.fullmatch(record["source_sha"])
         and record.get("source_sha") == binding.source_sha

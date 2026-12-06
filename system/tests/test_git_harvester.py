@@ -318,6 +318,27 @@ def test_wrong_remote_fails_closed(fake_tools):
     assert "git push" not in calls
 
 
+@pytest.mark.parametrize("remote, slug", [
+    ("https://github.com/open201miles/mile200.git", "open201miles/mile200"),
+    ("git@github.com:ellmos-ai/bach.git", "ellmos-ai/bach"),
+])
+def test_remote_decides_between_new_and_old_name(fake_tools, remote, slug):
+    # BACH moves to open201miles/mile200: either remote works, and gh talks to the one the remote names.
+    result, calls = run_harvester(fake_tools, "--run", FAKE_REMOTE=remote)
+    assert result.returncode == 0, result.stderr
+    assert f"gh pr create --repo {slug} " in calls
+    other = {"open201miles/mile200", "ellmos-ai/bach"} - {slug}
+    assert f"--repo {other.pop()}" not in calls
+
+
+def test_pinned_repo_refuses_the_other_name(fake_tools):
+    result, calls = run_harvester(fake_tools, "--run", FAKE_REMOTE="https://github.com/ellmos-ai/bach.git",
+                                  BACH_HARVEST_REPO="open201miles/mile200")
+    assert result.returncode == 1
+    assert "zeigt nicht auf github.com/open201miles/mile200" in result.stderr
+    assert "git push" not in calls
+
+
 def test_no_ahead_commit_is_idempotent_noop(fake_tools):
     result, calls = run_harvester(fake_tools, "--run", FAKE_AHEAD="0")
     assert result.returncode == 0
