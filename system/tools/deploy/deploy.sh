@@ -31,11 +31,13 @@ fi
 CTL="$D/tools/workers_ctl.py"
 ctl() { (cd "$BACH_ROOT/system" && "$PY" "$CTL" "$@"); }
 cd "$D"
-# --- Snapshot (first run of the phase only) ---------------------------------------------------------------------------
-if [ ! -f prev-bach-head ]; then
-  for r in bach open-ocean ocean-resources workflowhooker memoryhooker; do
-    [ -d "$SERVICES/$r/.git" ] && git -C "$SERVICES/$r" rev-parse HEAD > "prev-$r-head"
-  done
+# --- Snapshot ------------------------------------------------------------------------------------------------------------
+# The heads only while missing: a rerun after the fast-forward must not record the new state as the old one.
+for r in bach open-ocean ocean-resources workflowhooker memoryhooker; do
+  [ -d "$SERVICES/$r/.git" ] && [ ! -f "prev-$r-head" ] && git -C "$SERVICES/$r" rev-parse HEAD > "prev-$r-head"
+done
+# The rest until snapshot.done, written last: a run that aborts in here changed nothing yet and the next one repeats it.
+if [ ! -f snapshot.done ]; then
   "$PY" -c 'import json,importlib.metadata as m; print(json.loads(m.distribution("ellmos-scheduler").read_text("direct_url.json"))["vcs_info"]["commit_id"])' > prev-sched-commit || true
   "$PY" -m pip freeze > prev-pip-freeze.txt 2>&1 || true
   launchctl list | grep -E "com\.(bach|ellmos)|org\.ellmos" > prev-launchctl.txt || true
@@ -48,6 +50,7 @@ dst = sqlite3.connect(os.path.join(os.getcwd(), "bach.db.pre-deploy.bak"))
 src.backup(dst); dst.close(); src.close(); print("DB_BACKUP_OK")
 PY
   ctl snapshot "$D/prev-workers.json"
+  touch snapshot.done
 fi
 # --- Guard: no worker mid-task, no scheduler run (Control API and bach.py, no direct database read) -------------------
 BUSY=$(ctl busy)
@@ -106,6 +109,9 @@ if [ -n "${SCHED_T:-}" ]; then
 fi
 grep -o "task-master.git@[0-9a-f]*" "$BACH_ROOT/requirements.txt" | sed 's/^/PIN /' || true
 # --- Restart (docs-maintenance runs BACH and scheduler code in-process and needs the restart too) -------------------------
+# Fetch and install took a while; ask again right before the restart. A rerun of the phase is safe from here.
+BUSY=$(ctl busy)
+[ "$BUSY" = "0" ] || { echo "BUSY_WORKERS $BUSY before restart -- code updated, not restarted; rerun the phase"; exit 1; }
 for l in $LABELS; do launchctl kickstart -k "gui/$UIDN/$l"; done
 for u in "$GUI_URL" "$BACH_CONTROL_URL"; do
   for _ in $(seq 1 45); do curl -s -o /dev/null -m 3 "$u/" && break; sleep 2; done

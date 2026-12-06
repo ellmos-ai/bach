@@ -5,6 +5,7 @@
 - Neu: `system/tools/deploy/` mit `deploy.sh`, `workers_ctl.py` und `gui_dist_switch.sh`. Bisher lagen diese Werkzeuge nur ungetrackt auf dem Dienst-Host. Pfade und Dienste lassen sich über Umgebungsvariablen einstellen; das Skript enthält keine Hostnamen.
 - `workers_ctl.py busy` zählt einen Worker als beschäftigt bei gebundener Task (`active_task_id`), aktiver Modellanfrage oder gehaltener Lease aus der Auswahlvorschau, auch wenn sie von einer toten Generation stammt. Eine unlesbare Antwort zählt ebenfalls als beschäftigt. Die frühere Fassung suchte `task_id` und übersah laufende Aufgaben.
 - `deploy.sh` führt eine eingefrorene Kopie seiner selbst aus, weil der Fast-Forward die Arbeitskopie umschreibt. Nach dem Fast-Forward stellt es den öffentlichen Quellklon des neuen Stands bereit und prüft, dass neue Task-Worktrees von ihm ausgehen (`SOURCE_CLONE_OK`).
+- Die Sicherung einer Phase gilt erst als fertig, wenn `snapshot.done` steht; die Marke wird als Letztes geschrieben. Bricht ein Lauf in der Sicherung ab, wiederholt der nächste Lauf sie ganz, statt ohne Datenbanksicherung und Worker-Liste weiterzumachen. Die alten Commit-Stände werden nur geschrieben, solange sie fehlen. Kurz vor dem Neustart fragt das Skript noch einmal, ob ein Worker arbeitet.
 - Tests in `system/tests/test_deploy_workers_ctl.py`.
 
 ## Unreleased — Ticket-Lease-Marker sind keine Worker-Arbeit (T-20261129-475993187)

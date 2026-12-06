@@ -71,6 +71,21 @@ def test_source_clone_readback(monkeypatch, selected, code):
         assert stop.value.code == code
 
 
+def test_snapshot_marker_is_written_last_and_heads_are_never_overwritten():
+    text = (DEPLOY_DIR / "deploy.sh").read_text(encoding="utf-8")
+    block = text[text.index("if [ ! -f snapshot.done ]; then"):]
+    block = block[:block.index("\nfi\n")]
+    # An abort anywhere in the block leaves no marker, so the next run repeats the whole snapshot.
+    assert block.rstrip().endswith("touch snapshot.done")
+    assert block.index('ctl snapshot "$D/prev-workers.json"') < block.index("touch snapshot.done")
+    assert "bach.db.pre-deploy.bak" in block
+    # The heads stay outside the marker and are only written while missing.
+    assert '[ ! -f "prev-$r-head" ] && git -C "$SERVICES/$r" rev-parse HEAD > "prev-$r-head"' in text
+    assert "prev-$r-head" not in block
+    # The busy guard runs again right before the restart.
+    assert text.index("BUSY=$(ctl busy)", text.index("# --- Restart")) < text.index('launchctl kickstart -k "gui/')
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 @pytest.mark.parametrize("script", ["deploy.sh", "gui_dist_switch.sh"])
 def test_shell_scripts_parse_and_carry_no_host_paths(script):
