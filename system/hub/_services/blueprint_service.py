@@ -914,8 +914,13 @@ def validate_blueprint_fields(title, desc, persona_role, persona_prompt, animus,
 
 def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
                    _restored_from_version: int | None = None,
-                   _expected_id: int | None = None) -> dict[str, Any]:
-    """Erstellt oder aktualisiert einen Blueprint mit Validierung (GUX-025, GUX-029)."""
+                   _expected_id: int | None = None,
+                   _inherited_module_role_origin: Any = None) -> dict[str, Any]:
+    """Erstellt oder aktualisiert einen Blueprint mit Validierung (GUX-025, GUX-029).
+
+    ``_inherited_module_role_origin`` is internal: a clone passes the origin already
+    persisted on its source row. It is never read from the request payload.
+    """
     ensure_blueprint_schema(conn)
 
     if not isinstance(payload.get("name"), str):
@@ -999,11 +1004,19 @@ def save_blueprint(conn: sqlite3.Connection, payload: dict[str, Any], *,
             conn.rollback()
             raise RuntimeError("blueprint_version_conflict")
         module_origin = json.loads(existing.get("module_role_origin_json") or "null") if existing else None
+        inherited_module_origin = False
         if selected_module_origin is not ...:
             module_origin = selected_module_origin
+        elif (existing is None and kind == "role"
+              and _is_module_role_origin(_inherited_module_role_origin)):
+            # A clone keeps the origin its source row already carries. The catalog is
+            # not asked again: the role may have left it since the source was created.
+            module_origin = dict(_inherited_module_role_origin)
+            inherited_module_origin = True
         module_origin_verified = (
             kind == "role" and _is_module_role_origin(module_origin)
-            and (selected_module_origin is not ... or (existing is not None and existing.get("is_template") == 0))
+            and (selected_module_origin is not ... or inherited_module_origin
+                 or (existing is not None and existing.get("is_template") == 0))
         )
         try:
             validate_blueprint_fields(title, desc, persona_role, persona_prompt, animus, modus,

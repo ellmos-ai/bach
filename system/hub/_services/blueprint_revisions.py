@@ -223,5 +223,9 @@ def clone_blueprint(conn, blueprint_id, *, name, expected_version, source_sha256
                                     "sha256":source_sha256}})
     for field in ("skills","contractus","governance"):
         payload[field] = json.loads(source[field+"_json"])
+    try:
+        inherited_origin = json.loads(source.get("module_role_origin_json") or "null")
+    except (ValueError, TypeError):
+        inherited_origin = None
     from .blueprint_service import save_blueprint
-    return save_blueprint(conn,payload)
+    return save_blueprint(conn,payload,_inherited_module_role_origin=inherited_origin)

@@ -150,3 +150,52 @@ def test_revisionless_pin_is_required_and_no_fake_revision_is_accepted(db, monke
     with pytest.raises(ValueError, match="module_role_origin_invalid"):
         blueprint_service.save_blueprint(db, payload(module_role_origin=invalid))
     assert db.execute("SELECT COUNT(*) FROM agent_blueprints").fetchone()[0] == 0
+
+
+def _clone(db, source_id, name="synthetic-role-copy"):
+    from hub._services.governance_binding import blueprint_sha256
+    source = blueprint_revisions.read_blueprint(db, source_id)
+    return blueprint_revisions.clone_blueprint(
+        db, source_id, name=name, expected_version=source["version"],
+        source_sha256=blueprint_sha256(source))
+
+
+def test_clone_of_long_module_role_draft_keeps_origin_without_catalog_lookup(db, monkeypatch):
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates",
+                        lambda: catalog([module_template()]))
+    long_prompt = "ä" * 65536
+    saved = blueprint_service.save_blueprint(db, payload(
+        persona_prompt=long_prompt, module_role_origin=origin()))
+
+    def catalog_must_not_be_read():
+        raise AssertionError("clone must not resolve the catalog again")
+    monkeypatch.setattr(ocean_stack_bridge, "discover_ocean_agent_library_templates",
+                        catalog_must_not_be_read)
+    copied = _clone(db, saved["id"])
+    row = blueprint_revisions.read_blueprint(db, copied["id"])
+    assert copied["id"] != saved["id"] and row["persona_prompt"] == long_prompt
+    assert copied["module_role_origin"] == origin()
+    assert json.loads(row["module_role_origin_json"]) == origin()
+    assert json.loads(row["derived_from_json"])["blueprint_id"] == saved["id"]
+
+    # The copy is an owned draft: it stays editable at the long limit.
+    edited = blueprint_service.save_blueprint(db, payload(
+        name="synthetic-role-copy", persona_prompt="ö" * 65536, expected_version=1))
+    assert edited["version"] == 2
+
+
+def test_clone_of_plain_role_gets_no_origin_and_keeps_the_short_limit(db):
+    saved = blueprint_service.save_blueprint(db, payload())
+    copied = _clone(db, saved["id"])
+    row = blueprint_revisions.read_blueprint(db, copied["id"])
+    assert json.loads(row["module_role_origin_json"]) is None
+    with pytest.raises(ValueError, match="Blueprint enthält ungültigen Text"):
+        blueprint_service.save_blueprint(db, payload(
+            name="synthetic-role-copy", persona_prompt="x" * 20001, expected_version=1))
+
+
+def test_inherited_origin_cannot_be_supplied_through_the_payload(db):
+    with pytest.raises(ValueError, match="Blueprint enthält ungültigen Text"):
+        blueprint_service.save_blueprint(db, payload(
+            persona_prompt="x" * 20001, _inherited_module_role_origin=origin()))
+    assert db.execute("SELECT COUNT(*) FROM agent_blueprints").fetchone()[0] == 0
