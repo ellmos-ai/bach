@@ -1152,7 +1152,8 @@ Interpersonelle Interaktionen:
             # Telefonnummern (kein Klartextwert im Log)
             for phone in scanned.get("phones", []):
                 if phone not in wl:
-                    fake_phone = _generate_fake_phone()
+                    fake_phone = _generate_fake_phone(
+                        [*scanned.get("phones", []), *mappings["phones"], *mappings["phones"].values()])
                     mappings["phones"][phone] = fake_phone
 
             # Konto- und Kennnummern: je Wert ein eigener Platzhalter (eindeutige Rueckuebersetzung)
@@ -1544,7 +1545,7 @@ Interpersonelle Interaktionen:
 
         for old, new in sorted_mappings:
             if old in new_filename:
-                # Ersatzwerte (z.B. Fake-Telefon "07742/123456") duerfen keine
+                # Ersatzwerte (z.B. Fake-Telefon "030/23125123") duerfen keine
                 # Pfadzeichen in den Dateinamen bringen
                 new_filename = new_filename.replace(old, re.sub(r'[\\/:*?"<>|]', "-", new))
                 changed = True
@@ -2842,7 +2843,7 @@ def main():
             session,
             "Max Mustermann",
             "15.03.2016",
-            additional_terms=["Musterstr. 5", "07761/123456"]
+            additional_terms=["Musterstr. 5", "030 23125005"]
         )
         print(f"  Tarnname: {profile.tarnname}")
         print(f"  Fake-Geb: {profile.fake_geburtsdatum}")

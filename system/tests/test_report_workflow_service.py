@@ -602,7 +602,7 @@ def test_anonymize_filename_replaces_path_separators_in_fake_values(tmp_path):
     profile = TempAnonymProfile(
         tarnname="Tarn Person",
         fake_geburtsdatum="01.01.2010",
-        mappings={"phones": {"025-03-04": "07742/629104"}},
+        mappings={"phones": {"025-03-04": "030/23125104"}},
         original_name="Muster Max",
     )
     src = tmp_path / "Protokoll_2025-03-04.txt"

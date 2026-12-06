@@ -154,7 +154,7 @@ class AnonymProfile:
     #   "names": {"Max Mustermann": "Felix Bergmann", "Dr. Meyer": "Dr. Lindner"},
     #   "dates": {"15.03.2016": "22.07.2016"},
     #   "addresses": {"Musterstr. 5": "Waldweg 12"},
-    #   "misc": {"07761/123456": "07741/987654"}
+    #   "phones": {"030 23125005": "030/23125987"}
     # }
     created: str = ""
     version: int = 1
@@ -541,11 +541,20 @@ def _generate_fake_date_same_age(real_date: str) -> Tuple[str, int]:
     return fake, offset
 
 
-def _generate_fake_phone() -> str:
-    """Generiert eine falsche Telefonnummer."""
-    prefix = secrets.choice(["07741", "07742", "07743", "07744"])
-    number = "".join([str(secrets.randbelow(10)) for _ in range(6)])
-    return f"{prefix}/{number}"
+# Ersatz-Telefonnummern aus dem Bereich, den die Bundesnetzagentur fuer Medienproduktionen
+# bereitstellt ("Drama Numbers", 030 23125 000-999): dauerhaft niemandem zugeteilt. Frueher echte
+# Vorwahlen des Landkreises Waldshut mit Zufallsziffern -> konnte die Nummer einer realen Person sein.
+TARN_TELEFON = [f"030/23125{i:03d}" for i in range(1000)]
+
+
+def _generate_fake_phone(taken=()) -> str:
+    """Erfundene, nie vergebene Telefonnummer. ``taken``: echte Nummern des Falls und schon vergebene
+    Ersatznummern; verglichen werden die letzten acht Ziffern, also ueber alle Schreibweisen hinweg."""
+    used = {re.sub(r"\D", "", number)[-8:] for number in taken}
+    free = [number for number in TARN_TELEFON if number[-8:] not in used]
+    if not free:
+        raise ValueError("keine freie Ersatz-Telefonnummer mehr")
+    return secrets.choice(free)
 
 
 def _generate_fake_email(original: str = None, excluded_name_parts: Optional[Iterable[str]] = None) -> str:
@@ -1836,7 +1845,8 @@ class DocumentAnonymizer:
             if "adresse" in weitere_daten:
                 mappings["addresses"][weitere_daten["adresse"]] = _generate_fake_address()
             if "telefon" in weitere_daten:
-                mappings["phones"][weitere_daten["telefon"]] = _generate_fake_phone()
+                mappings["phones"][weitere_daten["telefon"]] = _generate_fake_phone(
+                    [weitere_daten["telefon"], *mappings["phones"], *mappings["phones"].values()])
             if "email" in weitere_daten:
                 mappings["emails"][weitere_daten["email"]] = _generate_fake_email(excluded_name_parts=excluded_name_parts)
             # Restliche als misc
@@ -1849,7 +1859,8 @@ class DocumentAnonymizer:
             # Telefonnummern
             for phone in scanned_data.get("phones", []):
                 if phone not in mappings["phones"]:
-                    mappings["phones"][phone] = _generate_fake_phone()
+                    mappings["phones"][phone] = _generate_fake_phone(
+                        [*scanned_data.get("phones", []), *mappings["phones"], *mappings["phones"].values()])
 
             # Konto- und Kennnummern
             for value in scanned_data.get("ids", []):
@@ -2802,7 +2813,7 @@ def main():
             real_name="Max Mustermann",
             geburtsdatum="15.03.2016",
             weitere_namen=["Dr. Meyer", "Frau Schmidt"],
-            weitere_daten={"adresse": "Musterstr. 5, 79713 Bad Säckingen", "telefon": "07761/123456"}
+            weitere_daten={"adresse": "Musterstr. 5, 12345 Musterstadt", "telefon": "030 23125005"}
         )
         print(f"  Client-ID: {profile.client_id}")
         print(f"  Tarnname: {profile.tarnname}")
