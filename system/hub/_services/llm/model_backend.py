@@ -202,6 +202,13 @@ class ModelBackend(ABC):
         return False, "nicht prüfbar"
 
 
+# Ollama servers whose structured /api/generate contract (closed request, strict single-object reply, {"error": ...} for a
+# terminal rejection) was checked; anything else stays fail-closed, add a version only after measuring it. 0.40.17 was
+# measured on 2026-12-06 with a GGUF model; its MLX runner answers 501 "structured output is unavailable" for every model it
+# serves, which the strict reader reports as a failed request (no silent fallback to free text).
+STRUCTURED_VERIFIED_SERVER_VERSIONS = frozenset({"0.33.3", "0.40.17"})
+
+
 class _StructuredRequestRejected(RuntimeError):
     """A bounded, completely consumed direct Ollama 4xx error envelope."""
 
@@ -350,7 +357,7 @@ class OllamaBackend(ModelBackend):
         result = json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=nonfinite)
         if type(result) is not dict:
             raise ValueError("invalid_structured_response")
-        # Ollama v0.33.3 GenerateHandler returns a single {"error": string}
+        # Ollama (see STRUCTURED_VERIFIED_SERVER_VERSIONS) GenerateHandler returns a single {"error": string}
         # object for a terminal non-streaming rejection. Status alone, headers,
         # malformed JSON or a partially consumed body are no end attestation.
         if (400 <= response.status_code < 500 and set(result) == {"error"}
@@ -364,11 +371,15 @@ class OllamaBackend(ModelBackend):
         from hub._services.chat.local_resource_reserve import observe_ollama
         async with httpx.AsyncClient(timeout=2, follow_redirects=False, trust_env=False) as client:
             version = await self._structured_json(client, "GET", self.base_url + "/api/version")
-        if set(version) != {"version"} or version["version"] != "0.33.3":
+        if set(version) != {"version"} or version["version"] not in STRUCTURED_VERIFIED_SERVER_VERSIONS:
             raise ValueError("structured_server_version_unverified")
         observed = await observe_ollama(self, model)
         if observed.get("external") is not False:
             raise ValueError("structured_local_model_unverified")
+        if observed.get("format") != "gguf":
+            # The MLX runner (safetensors) of Ollama 0.40.17 has no structured output (HTTP 501, measured 2026-12-06): announce
+            # nothing for it instead of failing every report run at the first call.
+            raise ValueError("structured_model_format_unsupported")
         return {"server_version": version["version"], "digest": observed["digest"]}
 
     async def generate_structured(self, request, *, target):

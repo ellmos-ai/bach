@@ -50,7 +50,7 @@ def fixture(tmp_path, monkeypatch, *, reply=None, release=None, metadata=None):
         if req.url.path == "/api/version":
             return httpx.Response(200, json={"version": (metadata or {}).get("version", "0.33.3")})
         if req.url.path == "/api/show":
-            return httpx.Response(200, json={"details": {"format": "gguf"},
+            return httpx.Response(200, json={"details": {"format": (metadata or {}).get("format", "gguf")},
                                            "model_info": {"general.parameter_count": 123}})
         if req.url.path == "/api/tags":
             return httpx.Response(200, json={"models": [{"name": model, "size": 1000,
@@ -86,12 +86,12 @@ def fixture(tmp_path, monkeypatch, *, reply=None, release=None, metadata=None):
         probes=probes, calls=calls, owned=owned, started=started, policy=policy)
 
 
-async def invoke(f):
+async def invoke(f, version="0.33.3"):
     pin = await f.local.pin_route("run-structured", expected_mode="local", request_mode="local",
                                  allow_fallback=False, local_only=True)
     result = await f.local.generate_structured(request(f.backend.default_model, ctx=f.backend.num_ctx), run_id="run-structured",
         request_mode="local", route_id=pin["route_id"], route_ref=pin["route_ref"],
-        expected_model_digest=DIGEST, required_server_version="0.33.3")
+        expected_model_digest=DIGEST, required_server_version=version)
     return pin, result
 
 
@@ -131,10 +131,11 @@ def test_closed_structured_request(change):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("metadata, announced", [
-    ({}, True), ({"version": "0.40.17"}, False), ({"digest": "b" * 64}, False)])
+    ({}, True), ({"version": "0.40.17"}, True), ({"version": "0.41.0"}, False), ({"digest": "b" * 64}, False),
+    ({"version": "0.40.17", "format": "safetensors"}, False)])
 async def test_structured_contract_is_announced_only_when_the_server_confirms_it(
         tmp_path, monkeypatch, metadata, announced):
-    """A13 05.12.2026: the route announced the contract, the dispatch then refused Ollama 0.40.17."""
+    """Only a verified server version and a GGUF model announce the contract (the MLX runner of 0.40.17 has no structured output)."""
     f = fixture(tmp_path, monkeypatch, metadata=metadata)
     status = await f.local.route_status()
     pin = await f.local.pin_route("run-announce", expected_mode="local", request_mode="local",
@@ -148,7 +149,21 @@ async def test_structured_contract_is_announced_only_when_the_server_confirms_it
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("metadata", [{"version": "0.33.2"}, {"digest": "b" * 64}])
+async def test_a_verified_newer_server_version_dispatches_and_is_bound_to_the_request(tmp_path, monkeypatch):
+    f = fixture(tmp_path, monkeypatch, metadata={"version": "0.40.17"})
+    pin, result = await invoke(f, "0.40.17")
+    assert result["server_version"] == "0.40.17" and pin["structured_server_version"] == "0.40.17"
+    assert len(f.owned) == 1
+    # the version the caller asks for must be the version the server reports: a request for the old pin is refused
+    f = fixture(tmp_path, monkeypatch, metadata={"version": "0.40.17"})
+    with pytest.raises(ReportHostPortError):
+        await invoke(f, "0.33.3")
+    assert not f.owned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [{"version": "0.33.2"}, {"digest": "b" * 64}, {"version": "0.41.0"},
+                                      {"version": "0.40.17", "format": "safetensors"}])
 async def test_changed_version_or_digest_never_dispatches(tmp_path, monkeypatch, metadata):
     f = fixture(tmp_path, monkeypatch, metadata=metadata)
     with pytest.raises(ReportHostPortError):

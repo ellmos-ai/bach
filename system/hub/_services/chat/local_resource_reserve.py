@@ -340,7 +340,7 @@ async def observe_ollama(backend, name):
     if len(resident) > 1:
         raise ValueError("ambiguous residency")
     context = resident[0].get("context_length") if resident else None
-    return {"external": False, "digest": digest, "weight_floor_bytes": weight_floor,
+    return {"external": False, "digest": digest, "weight_floor_bytes": weight_floor, "format": details["format"],
             "resident_context": context if type(context) is int and context > 0 else None,
             "other_models_loaded": len(loaded) - len(resident), "server_responded": True}
 
