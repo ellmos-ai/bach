@@ -23,7 +23,15 @@ LEGACY_TABLE = "agent_blueprint_revisions_legacy_definitions"
 
 
 def _guard_table_mutations(conn: sqlite3.Connection, table: str, prefix: str) -> None:
-    """Attach BEFORE UPDATE and BEFORE DELETE immutability triggers if missing."""
+    """Attach BEFORE INSERT (replace), BEFORE UPDATE and BEFORE DELETE immutability triggers if missing."""
+    # REPLACE can bypass DELETE triggers when recursive_triggers is off.
+    conn.execute(
+        f"""CREATE TRIGGER IF NOT EXISTS {prefix}_replace
+        BEFORE INSERT ON {table}
+        WHEN EXISTS (SELECT 1 FROM {table}
+                     WHERE blueprint_id=NEW.blueprint_id AND version=NEW.version)
+        BEGIN SELECT RAISE(ABORT, 'blueprint_revision_immutable'); END"""
+    )
     for action in ("UPDATE", "DELETE"):
         conn.execute(
             f"""CREATE TRIGGER IF NOT EXISTS {prefix}_{action.lower()}
@@ -86,12 +94,6 @@ def ensure_revision_schema(conn: sqlite3.Connection) -> None:
             snapshot_json TEXT NOT NULL, snapshot_sha256 TEXT NOT NULL,
             recorded_at TEXT NOT NULL, restored_from_version INTEGER,
             PRIMARY KEY (blueprint_id, version))""")
-        # REPLACE can bypass DELETE triggers when recursive_triggers is off.
-        conn.execute("""CREATE TRIGGER IF NOT EXISTS blueprint_revisions_no_replace
-            BEFORE INSERT ON agent_blueprint_revisions
-            WHEN EXISTS (SELECT 1 FROM agent_blueprint_revisions
-                         WHERE blueprint_id=NEW.blueprint_id AND version=NEW.version)
-            BEGIN SELECT RAISE(ABORT, 'blueprint_revision_immutable'); END""")
         _guard_table_mutations(conn, "agent_blueprint_revisions", "blueprint_revisions_no")
 
 

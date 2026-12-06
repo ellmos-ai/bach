@@ -34,10 +34,15 @@ def test_legacy_layout_is_kept_aside_and_save_works(tmp_path):
                                        "persona_prompt": "Prüfe den synthetischen Auftrag."})
 
     assert [tuple(r) for r in conn.execute(f"SELECT blueprint_id, blueprint_name FROM {LEGACY_TABLE}")] == [(7, "old")]
-    with pytest.raises(sqlite3.DatabaseError):  # the kept rows stay immutable against updates and deletes
+    with pytest.raises(sqlite3.DatabaseError):  # the kept rows stay immutable against updates, deletes and replace
         conn.execute(f"UPDATE {LEGACY_TABLE} SET blueprint_name='x'")
     with pytest.raises(sqlite3.DatabaseError):
         conn.execute(f"DELETE FROM {LEGACY_TABLE}")
+    with pytest.raises(sqlite3.DatabaseError):
+        conn.execute(
+            f"INSERT OR REPLACE INTO {LEGACY_TABLE} VALUES (7, 'replaced', 1, ?, '{{}}', '2026-12-06T00:00:00Z')",
+            ("b" * 64,),
+        )
     assert [tuple(r) for r in conn.execute(f"SELECT blueprint_id, blueprint_name FROM {LEGACY_TABLE}")] == [(7, "old")]
     assert conn.execute("SELECT COUNT(*) FROM agent_blueprint_revisions WHERE blueprint_id=?",
                         (bp["id"],)).fetchone()[0] == 1
@@ -86,6 +91,11 @@ def test_legacy_table_without_custom_triggers_and_pre_renamed_archive_both_get_u
         upgraded.execute(f"UPDATE {LEGACY_TABLE} SET blueprint_name='x'")
     with pytest.raises(sqlite3.DatabaseError):
         upgraded.execute(f"DELETE FROM {LEGACY_TABLE}")
+    with pytest.raises(sqlite3.DatabaseError):
+        upgraded.execute(
+            f"INSERT OR REPLACE INTO {LEGACY_TABLE} VALUES (7, 'replaced', 1, ?, '{{}}', '2026-12-06T00:00:00Z')",
+            ("b" * 64,),
+        )
     upgraded.close()
 
 
@@ -114,7 +124,11 @@ def test_stop_between_the_two_steps_still_guards_the_new_table(tmp_path):
     owners = dict(conn.execute("SELECT name, tbl_name FROM sqlite_master WHERE type='trigger'"))
     for name in ("blueprint_revisions_no_replace", "blueprint_revisions_no_update", "blueprint_revisions_no_delete"):
         assert owners[name] == "agent_blueprint_revisions"
-    for name in ("blueprint_revisions_legacy_no_update", "blueprint_revisions_legacy_no_delete"):
+    for name in (
+        "blueprint_revisions_legacy_no_replace",
+        "blueprint_revisions_legacy_no_update",
+        "blueprint_revisions_legacy_no_delete",
+    ):
         assert owners[name] == LEGACY_TABLE
     with pytest.raises(sqlite3.DatabaseError):
         conn.execute(f"DELETE FROM {LEGACY_TABLE}")
