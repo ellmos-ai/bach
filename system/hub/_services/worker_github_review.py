@@ -6,8 +6,13 @@ import os
 import re
 import subprocess
 
+from . import repo_names
+
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
-_URL = re.compile(r"https://github\.com/ellmos-ai/bach/pull/([1-9][0-9]*)\Z")
+# BACH moves to open201miles/mile200: pull URLs and the API may name it either way, nothing else.
+_REPO = "ellmos-ai/bach"
+_URL = re.compile(r"https://github\.com/(?:" + "|".join(map(re.escape, repo_names.names(_REPO)))
+                  + r")/pull/([1-9][0-9]*)\Z")
 
 
 def _unavailable(reason):
@@ -33,20 +38,25 @@ def canonical_contract(value):
 def _public_observer(number):
     """Use the already configured native gh authority, without issuing tokens."""
     env = os.environ.copy()
-    env.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1", GH_REPO="ellmos-ai/bach")
+    env.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1")
     def get(args):
         completed = subprocess.run(["gh", *args], capture_output=True, text=True,
                                    timeout=12, check=False, env=env)
         if completed.returncode != 0 or len(completed.stdout) > 1024 * 1024:
             raise ValueError("GitHub observation unavailable")
         return json.loads(completed.stdout)
-    base = "repos/ellmos-ai/bach"
+    # The REST read follows GitHub's redirect; every further call uses the name GitHub answers with.
+    live = get(["api", f"repos/{_REPO}"]).get("full_name")
+    if not isinstance(live, str) or live.lower() not in repo_names.names(_REPO):
+        raise ValueError("GitHub observation unavailable")
+    env["GH_REPO"] = live
+    base = f"repos/{live}"
     pull = get(["api", f"{base}/pulls/{number}"])
     reviews = get(["api", f"{base}/pulls/{number}/reviews?per_page=100"])
     head = pull.get("head", {}).get("sha") if isinstance(pull, dict) else None
     checks = (get(["api", f"{base}/commits/{head}/check-runs?per_page=100"])
               if type(head) is str and _SHA.fullmatch(head) else None)
-    gate = get(["pr", "view", str(number), "--repo", "ellmos-ai/bach",
+    gate = get(["pr", "view", str(number), "--repo", live,
                 "--json", "reviewDecision,mergeStateStatus"])
     if (not isinstance(reviews, list) or len(reviews) >= 100
             or not isinstance(checks, dict) or not isinstance(checks.get("check_runs"), list)
@@ -79,9 +89,11 @@ def observe_github_review(contract, *, head_oid, task_id, result_revision, obser
             raise ValueError("observation incomplete")
         pull, reviews, runs, gate = (seen["pull"], seen["reviews"],
                                     seen["checks"], seen["gate"])
-        if (not isinstance(pull, dict) or pull.get("html_url") != contract["pull_url"]
+        seen_url = _URL.fullmatch(pull.get("html_url") or "") if isinstance(pull, dict) else None
+        base_name = pull.get("base", {}).get("repo", {}).get("full_name") if isinstance(pull, dict) else None
+        if (seen_url is None or seen_url[1] != match[1]
                 or pull.get("head", {}).get("sha") != head_oid
-                or pull.get("base", {}).get("repo", {}).get("full_name") != "ellmos-ai/bach"
+                or not isinstance(base_name, str) or base_name.lower() not in repo_names.names(_REPO)
                 or pull.get("state") != ("closed" if contract["require_merged"] else "open")
                 or pull.get("draft") is not False):
             return _unavailable("github_pr_not_current")

@@ -21,9 +21,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from hub._services import repo_names
+
 REGISTRY_SCHEMA = "bach.worker-repo-registry.v1"
 ENROLLED_SCHEMA = "bach.worker-repo-registry.v2"
-DEFAULT_TASK_REPOSITORY = "ellmos-ai/bach"
+# New name first; a registry that still carries the old key keeps working (repo_names).
+DEFAULT_TASK_REPOSITORY = "open201miles/mile200"
 _REPOSITORY_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?\Z")
 _TASK_ID = re.compile(r"[1-9][0-9]{0,18}\Z")
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -1056,25 +1059,32 @@ def enroll_maintenance_task_repository(client, task_id, *, expected_registry_sha
         conn.close()
 
 
+def _registered(repository: str, repositories) -> str | None:
+    """The registered name of a repository: the new name if registered, else its old one."""
+    return next((name for name in repo_names.names(repository) if name in repositories), None)
+
+
 def validate_creatable_repository(repository) -> str:
     """Validate an explicit repository selected during task creation (fail-closed)."""
     selected = canonical_repository_id(repository)
     path = registry_path()
     if path.exists():
         data = load_registry(path)
-        if selected not in data["repositories"]:
+        registered = _registered(selected, data["repositories"])
+        if registered is None:
             raise RepositoryBindingError(
                 "Projekt-Repository ist nicht kanonisch registriert",
                 reason_code="repository_not_registered",
             )
+        return registered
     return selected
 
 
 def _resolve_default_repository(data: dict, explicit_repository: str | None = None) -> str:
     repositories = data["repositories"]
     if explicit_repository is not None:
-        selected = canonical_repository_id(explicit_repository)
-        if selected not in repositories:
+        selected = _registered(canonical_repository_id(explicit_repository), repositories)
+        if selected is None:
             raise RepositoryBindingError(
                 "Projekt-Repository ist nicht kanonisch registriert",
                 reason_code="repository_not_registered",
@@ -1082,15 +1092,16 @@ def _resolve_default_repository(data: dict, explicit_repository: str | None = No
         return selected
     configured = os.environ.get("BACH_DEFAULT_TASK_REPOSITORY", "").strip()
     if configured:
-        selected = canonical_repository_id(configured)
-        if selected not in repositories:
+        selected = _registered(canonical_repository_id(configured), repositories)
+        if selected is None:
             raise RepositoryBindingError(
                 "Konfiguriertes Standard-Repository ist nicht registriert",
                 reason_code="repository_not_registered",
             )
         return selected
-    if DEFAULT_TASK_REPOSITORY in repositories:
-        return DEFAULT_TASK_REPOSITORY
+    default = _registered(DEFAULT_TASK_REPOSITORY, repositories)
+    if default is not None:
+        return default
     if len(repositories) == 1:
         return next(iter(repositories))
     raise RepositoryBindingError(

@@ -14,9 +14,11 @@ from .sequence_store import SequenceConflict, SequenceStore, definition, digest,
 from .slots_config import core_system_agents_snapshot, sequence_profile_snapshot, materialize_sequence_slot
 from hub._services.skill_source_service import read_skill, skill_library, load_skill_instructions
 from hub._services.task_lease_client import LeaseError
+from hub._services import repo_names
 
 log = logging.getLogger("bach.native_sequences")
 MARBLERUN_COMMIT = "e136ab3a632bcd663a510ef1c2ed666f6300b6bf"
+MARBLERUN_URLS = frozenset(f"https://github.com/{name}.git" for name in repo_names.names("ellmos-ai/marblerun"))
 _RUN_ID = re.compile(r"[0-9a-f]{32}")
 _TERMINAL = {"complete", "failed", "stopped"}
 
@@ -26,7 +28,7 @@ def embedded_module():
     try:
         distribution = importlib.metadata.distribution("llmauto")
         provenance = json.loads(distribution.read_text("direct_url.json") or "{}")
-        if (provenance.get("url") != "https://github.com/ellmos-ai/marblerun.git"
+        if (provenance.get("url") not in MARBLERUN_URLS
                 or provenance.get("vcs_info", {}).get("commit_id") != MARBLERUN_COMMIT):
             raise RuntimeError("MarbleRun muss aus der gepinnten Modulrevision installiert sein")
         module = importlib.import_module("llmauto.core.embedded")

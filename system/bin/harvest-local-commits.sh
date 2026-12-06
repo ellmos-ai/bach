@@ -6,7 +6,9 @@ set -euo pipefail
 MODE="${1:---status}"
 BACH_DIR="${BACH_HARVEST_ROOT:-${HOME}/services/bach}"
 REMOTE="${BACH_HARVEST_REMOTE:-origin}"
-REPO_SLUG="${BACH_HARVEST_REPO:-ellmos-ai/bach}"
+# BACH moves to open201miles/mile200: the new name first, the old one as fallback. The remote decides which
+# one is used below; BACH_HARVEST_REPO pins exactly one.
+REPO_SLUGS="${BACH_HARVEST_REPO:-open201miles/mile200 ellmos-ai/bach}"
 GIT_BIN="${BACH_HARVEST_GIT_BIN:-git}"
 GH_BIN="${BACH_HARVEST_GH_BIN:-gh}"
 PYTHON_BIN="${BACH_HARVEST_PYTHON:-python3}"
@@ -91,11 +93,14 @@ branch="$(${GIT_BIN} symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
 [[ ! -e "$(${GIT_BIN} rev-parse --git-path MERGE_HEAD)" ]] || fail "Merge ist noch nicht abgeschlossen"
 
 remote_url="$(${GIT_BIN} remote get-url "${REMOTE}" 2>/dev/null || true)"
-case "${remote_url}" in
-  "https://github.com/${REPO_SLUG}"|"https://github.com/${REPO_SLUG}.git"|\
-  "git@github.com:${REPO_SLUG}.git"|"ssh://git@github.com/${REPO_SLUG}.git") ;;
-  *) fail "Remote ${REMOTE} zeigt nicht auf github.com/${REPO_SLUG}" ;;
-esac
+REPO_SLUG=""
+for slug in ${REPO_SLUGS}; do
+  case "${remote_url}" in
+    "https://github.com/${slug}"|"https://github.com/${slug}.git"|\
+    "git@github.com:${slug}.git"|"ssh://git@github.com/${slug}.git") REPO_SLUG="${slug}"; break ;;
+  esac
+done
+[[ -n "${REPO_SLUG}" ]] || fail "Remote ${REMOTE} zeigt nicht auf github.com/${REPO_SLUGS// / oder github.com/}"
 
 ${GIT_BIN} fetch --prune "${REMOTE}" main
 remote_main="refs/remotes/${REMOTE}/main"

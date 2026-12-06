@@ -12,6 +12,7 @@ import json
 import re
 import sqlite3
 
+from . import repo_names
 from .chat.worker_write_guard import snapshot_task_scope
 from .task_lease import _fmt, _history, _local_naive, parse_ts
 from .worker_execution_evidence import _submitted, read_execution_evidence
@@ -98,7 +99,8 @@ def _snapshot_valid(snapshot, task_id):
     if pin is not None and (not isinstance(pin, dict)
             or set(pin) != {"schema", "source_ref", "source_sha", "verified_at"}
             or pin["schema"] not in {"bach.task-public-source.v1", "bach.task-public-source.v2"}
-            or (pin["schema"] == "bach.task-public-source.v1" and repository != "ellmos-ai/bach")
+            or (pin["schema"] == "bach.task-public-source.v1"
+                and repository not in repo_names.names("ellmos-ai/bach"))
             or not isinstance(pin["source_ref"], str)
             or not pin["source_ref"].startswith("refs/heads/")
             or len(pin["source_ref"]) > 120
