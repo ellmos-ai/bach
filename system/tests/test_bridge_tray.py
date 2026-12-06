@@ -251,3 +251,12 @@ class TestCreateIcon:
         bridge_tray, _ = _get_bridge_module()
         img = bridge_tray.create_icon("green")
         assert img is not None
+
+    def test_uses_mile201_brand_and_logo_path(self):
+        bridge_tray, _ = _get_bridge_module()
+        assert bridge_tray.MILE201_LOGO_PATH.is_file()
+        with patch.object(bridge_tray.BridgeTray, "_sync_budget_from_state"), \
+             patch.object(bridge_tray.BridgeTray, "_load_config", return_value={}):
+            tray = bridge_tray.BridgeTray()
+        assert tray.icon is not None
+        assert "mile201 Bridge" in str(bridge_tray.pystray.Icon.call_args.kwargs.get("title", ""))

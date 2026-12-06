@@ -24,8 +24,8 @@ SOFTWARE.
 """
 
 """
-BACH Claude Bridge - System Tray Manager
-==========================================
+mile201 Claude Bridge - System Tray Manager
+=============================================
 Startet und ueberwacht den Claude Bridge Daemon.
 Zeigt Status im System Tray (gruen=aktiv, gelb=pause, rot=gestoppt).
 
@@ -63,14 +63,12 @@ CONFIG_FILE = BRIDGE_DIR / "config.json"
 STATE_FILE = BRIDGE_DIR / "state.json"
 BACH_DIR = BRIDGE_DIR.parent.parent.parent
 LOG_FILE = BACH_DIR / "data" / "logs" / "claude_bridge.log"
+MILE201_LOGO_PATH = BRIDGE_DIR.parent / "chat" / "mile201_logo.png"
 
 # ============ ICON ERSTELLEN ============
 
 def create_icon(color: str, size: int = 64) -> Image.Image:
-    """Erstellt ein einfaches rundes Icon mit Farbe."""
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
+    """Erstellt das mile201-Tray-Icon mit farbigem Status-Indikator."""
     colors = {
         "green": (76, 175, 80),
         "yellow": (255, 193, 7),
@@ -78,6 +76,25 @@ def create_icon(color: str, size: int = 64) -> Image.Image:
         "gray": (158, 158, 158),
     }
     rgb = colors.get(color, colors["gray"])
+
+    if MILE201_LOGO_PATH.is_file():
+        try:
+            resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
+            img = Image.open(MILE201_LOGO_PATH).convert("RGBA").resize((size, size), resampling)
+            draw = ImageDraw.Draw(img)
+            dot_margin = max(2, size // 24)
+            dot_size = max(14, size // 3)
+            x1 = size - dot_margin
+            y1 = size - dot_margin
+            x0 = x1 - dot_size
+            y0 = y1 - dot_size
+            draw.ellipse([x0, y0, x1, y1], fill=(*rgb, 255), outline=(12, 18, 28, 255), width=2)
+            return img
+        except Exception:
+            pass
+
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
 
     # Aeusserer Kreis (Schatten)
     draw.ellipse([2, 2, size - 2, size - 2], fill=(*rgb, 255))
@@ -113,9 +130,9 @@ class BridgeTray:
         self.config = self._load_config()
 
         self.icon = pystray.Icon(
-            name="BACH Bridge",
+            name="mile201 Bridge",
             icon=create_icon("gray"),
-            title="BACH Bridge: Initialisiere...",
+            title="mile201 Bridge: Initialisiere...",
             menu=self._build_menu()
         )
 
@@ -282,19 +299,19 @@ class BridgeTray:
                 encoding='utf-8', errors='replace'
             )
             if result.returncode != 0:
-                icon.notify(f"Toggle fehlgeschlagen (Exit {result.returncode})", "BACH Bridge Fehler")
+                icon.notify(f"Toggle fehlgeschlagen (Exit {result.returncode})", "mile201 Bridge Fehler")
                 return
             # Modus wird beim naechsten Watchdog-Zyklus synchronisiert
             # Sofort toggeln fuer responsives UI
             if self.permission_mode == "restricted":
                 self.permission_mode = "full"
-                icon.notify("Vollzugriff aktiviert", "BACH Bridge")
+                icon.notify("Vollzugriff aktiviert", "mile201 Bridge")
             else:
                 self.permission_mode = "restricted"
-                icon.notify("Eingeschraenkter Modus", "BACH Bridge")
+                icon.notify("Eingeschraenkter Modus", "mile201 Bridge")
             self._update_icon()
         except Exception as e:
-            icon.notify(f"Toggle fehlgeschlagen: {e}", "BACH Bridge Fehler")
+            icon.notify(f"Toggle fehlgeschlagen: {e}", "mile201 Bridge Fehler")
 
     def _on_toggle_budget(self, icon, item):
         """Toggle Budget ein/aus."""
@@ -308,16 +325,16 @@ class BridgeTray:
                 encoding='utf-8', errors='replace'
             )
             if result.returncode != 0:
-                icon.notify(f"Budget-Toggle fehlgeschlagen (Exit {result.returncode})", "BACH Bridge Fehler")
+                icon.notify(f"Budget-Toggle fehlgeschlagen (Exit {result.returncode})", "mile201 Bridge Fehler")
                 return
             # State direkt aktualisieren fuer responsives UI
             self.budget_enabled = not self.budget_enabled
             self._update_state_file_budget(enabled=self.budget_enabled)
             status = "eingeschaltet" if self.budget_enabled else "ausgeschaltet"
-            icon.notify(f"Budget {status}", "BACH Bridge")
+            icon.notify(f"Budget {status}", "mile201 Bridge")
             self._update_icon()
         except Exception as e:
-            icon.notify(f"Budget-Toggle fehlgeschlagen: {e}", "BACH Bridge Fehler")
+            icon.notify(f"Budget-Toggle fehlgeschlagen: {e}", "mile201 Bridge Fehler")
 
     def _on_set_budget(self, amount: float):
         """Setzt Budget-Limit auf einen bestimmten Betrag."""
@@ -333,10 +350,10 @@ class BridgeTray:
                 encoding="utf-8"
             )
             self.budget_limit = amount
-            self.icon.notify(f"Budget-Limit: ${amount:.2f}/Tag", "BACH Bridge")
+            self.icon.notify(f"Budget-Limit: ${amount:.2f}/Tag", "mile201 Bridge")
             self._update_icon()
         except Exception as e:
-            self.icon.notify(f"Budget setzen fehlgeschlagen: {e}", "BACH Bridge Fehler")
+            self.icon.notify(f"Budget setzen fehlgeschlagen: {e}", "mile201 Bridge Fehler")
 
     def _on_set_budget_custom(self, icon, item):
         """Oeffnet Eingabedialog fuer eigenen Budget-Betrag."""
@@ -348,7 +365,7 @@ class BridgeTray:
                 root.withdraw()
                 root.attributes("-topmost", True)
                 result = simpledialog.askfloat(
-                    "BACH Budget-Limit",
+                    "mile201 Budget-Limit",
                     "Neues Tageslimit in USD:",
                     initialvalue=self.budget_limit,
                     minvalue=0.5,
@@ -359,7 +376,7 @@ class BridgeTray:
                 if result is not None:
                     self._on_set_budget(result)
             except Exception as e:
-                icon.notify(f"Eingabe fehlgeschlagen: {e}", "BACH Bridge Fehler")
+                icon.notify(f"Eingabe fehlgeschlagen: {e}", "mile201 Bridge Fehler")
         threading.Thread(target=_ask, daemon=True).start()
 
     def _on_reset_budget(self, icon, item):
@@ -367,10 +384,10 @@ class BridgeTray:
         try:
             self.budget_spent = 0.0
             self._update_state_file_budget(spent=0.0)
-            icon.notify("Budget zurueckgesetzt ($0.00)", "BACH Bridge")
+            icon.notify("Budget zurueckgesetzt ($0.00)", "mile201 Bridge")
             self._update_icon()
         except Exception as e:
-            icon.notify(f"Budget-Reset fehlgeschlagen: {e}", "BACH Bridge Fehler")
+            icon.notify(f"Budget-Reset fehlgeschlagen: {e}", "mile201 Bridge Fehler")
 
     def _on_toggle_voice(self, icon, item):
         """Toggle Voice-Modus ein/aus."""
@@ -384,14 +401,14 @@ class BridgeTray:
                 encoding='utf-8', errors='replace'
             )
             if result.returncode != 0:
-                icon.notify(f"Voice-Toggle fehlgeschlagen (Exit {result.returncode})", "BACH Bridge Fehler")
+                icon.notify(f"Voice-Toggle fehlgeschlagen (Exit {result.returncode})", "mile201 Bridge Fehler")
                 return
             self.voice_mode = not self.voice_mode
             self._update_state_file(voice_mode=self.voice_mode)
             status = "aktiviert" if self.voice_mode else "deaktiviert"
-            icon.notify(f"Voice-Modus {status}", "BACH Bridge")
+            icon.notify(f"Voice-Modus {status}", "mile201 Bridge")
         except Exception as e:
-            icon.notify(f"Voice-Toggle fehlgeschlagen: {e}", "BACH Bridge Fehler")
+            icon.notify(f"Voice-Toggle fehlgeschlagen: {e}", "mile201 Bridge Fehler")
 
     def _on_set_model(self, model_name: str):
         """Setzt das Claude-Modell und synchronisiert mit Daemon."""
@@ -399,10 +416,10 @@ class BridgeTray:
             old = self.current_model
             self.current_model = model_name
             self._update_state_file(current_model=model_name)
-            self.icon.notify(f"Modell: {old} -> {model_name.upper()}", "BACH Bridge")
+            self.icon.notify(f"Modell: {old} -> {model_name.upper()}", "mile201 Bridge")
             self._update_icon()
         except Exception as e:
-            self.icon.notify(f"Modell-Wechsel fehlgeschlagen: {e}", "BACH Bridge Fehler")
+            self.icon.notify(f"Modell-Wechsel fehlgeschlagen: {e}", "mile201 Bridge Fehler")
 
     def _on_set_max_turns(self, turns: int):
         """Setzt Max-Turns in state.json."""
@@ -410,9 +427,9 @@ class BridgeTray:
             self.max_turns = turns
             self._update_state_file(max_turns=turns)
             label = "kein Limit" if turns == 0 else f"{turns} Turns"
-            self.icon.notify(f"Max-Turns: {label}", "BACH Bridge")
+            self.icon.notify(f"Max-Turns: {label}", "mile201 Bridge")
         except Exception as e:
-            self.icon.notify(f"Max-Turns setzen fehlgeschlagen: {e}", "BACH Bridge Fehler")
+            self.icon.notify(f"Max-Turns setzen fehlgeschlagen: {e}", "mile201 Bridge Fehler")
 
     def _on_set_max_turns_custom(self, icon, item):
         """Oeffnet Eingabedialog fuer eigene Max-Turns."""
@@ -424,7 +441,7 @@ class BridgeTray:
                 root.withdraw()
                 root.attributes("-topmost", True)
                 result = simpledialog.askinteger(
-                    "BACH Max-Turns",
+                    "mile201 Max-Turns",
                     "Max Tool-Calls pro Antwort (0 = kein Limit):",
                     initialvalue=self.max_turns,
                     minvalue=0,
@@ -435,7 +452,7 @@ class BridgeTray:
                 if result is not None:
                     self._on_set_max_turns(result)
             except Exception as e:
-                icon.notify(f"Eingabe fehlgeschlagen: {e}", "BACH Bridge Fehler")
+                icon.notify(f"Eingabe fehlgeschlagen: {e}", "mile201 Bridge Fehler")
         threading.Thread(target=_ask, daemon=True).start()
 
     def _on_set_timeout(self, seconds: int):
@@ -444,9 +461,9 @@ class BridgeTray:
             self.chat_timeout = seconds
             self._update_state_file(chat_timeout=seconds)
             label = "AUS" if seconds == 0 else f"{seconds}s"
-            self.icon.notify(f"Chat-Timeout: {label}", "BACH Bridge")
+            self.icon.notify(f"Chat-Timeout: {label}", "mile201 Bridge")
         except Exception as e:
-            self.icon.notify(f"Timeout setzen fehlgeschlagen: {e}", "BACH Bridge Fehler")
+            self.icon.notify(f"Timeout setzen fehlgeschlagen: {e}", "mile201 Bridge Fehler")
 
     def _on_set_timeout_custom(self, icon, item):
         """Oeffnet Eingabedialog fuer eigenen Timeout-Wert."""
@@ -458,7 +475,7 @@ class BridgeTray:
                 root.withdraw()
                 root.attributes("-topmost", True)
                 result = simpledialog.askinteger(
-                    "BACH Chat-Timeout",
+                    "mile201 Chat-Timeout",
                     "Inaktivitaets-Timeout in Sekunden (0 = kein Timeout):",
                     initialvalue=self.chat_timeout,
                     minvalue=0,
@@ -469,7 +486,7 @@ class BridgeTray:
                 if result is not None:
                     self._on_set_timeout(result)
             except Exception as e:
-                icon.notify(f"Eingabe fehlgeschlagen: {e}", "BACH Bridge Fehler")
+                icon.notify(f"Eingabe fehlgeschlagen: {e}", "mile201 Bridge Fehler")
         threading.Thread(target=_ask, daemon=True).start()
 
     def _update_state_file(self, enabled=None, spent=None, voice_mode=None, max_turns=None, current_model=None, chat_timeout=None):
@@ -594,7 +611,7 @@ class BridgeTray:
             msg = "Bridge pausiert"
         else:
             msg = "Bridge gestoppt"
-        icon.notify(msg, "BACH Bridge Status")
+        icon.notify(msg, "mile201 Bridge Status")
 
     def _on_logs(self, icon, item):
         """Oeffnet Log-Datei im Standard-Editor."""
@@ -606,7 +623,7 @@ class BridgeTray:
             else:
                 subprocess.Popen(["xdg-open", str(LOG_FILE)])
         else:
-            icon.notify("Keine Logs vorhanden", "BACH Bridge")
+            icon.notify("Keine Logs vorhanden", "mile201 Bridge")
 
     def _on_quit(self, icon, item):
         """Beendet alles: Daemon + Tray."""
@@ -694,7 +711,7 @@ class BridgeTray:
             except Exception as e:
                 self.state = "stopped"
                 self._update_icon()
-                self.icon.notify(f"Start fehlgeschlagen: {e}", "BACH Bridge Fehler")
+                self.icon.notify(f"Start fehlgeschlagen: {e}", "mile201 Bridge Fehler")
                 self.log(f"Start fehlgeschlagen: {e}", "ERROR")
 
     def _stop_daemon(self):
@@ -733,17 +750,17 @@ class BridgeTray:
             "stopped": "red",
         }
         titles = {
-            "running": "BACH Bridge: Aktiv",
-            "paused": "BACH Bridge: Pausiert",
-            "stopped": "BACH Bridge: Gestoppt",
+            "running": "mile201 Bridge: Aktiv",
+            "paused": "mile201 Bridge: Pausiert",
+            "stopped": "mile201 Bridge: Gestoppt",
         }
         if self.daemon_proc and self.state == "running":
             mode_label = "VOLL" if self.permission_mode == "full" else "EINGESCHR."
             budget_label = f"${self.budget_spent:.2f}/${self.budget_limit:.2f}" if self.budget_enabled else "Budget AUS"
-            titles["running"] = f"BACH Bridge: Aktiv [{mode_label}] {budget_label}"
+            titles["running"] = f"mile201 Bridge: Aktiv [{mode_label}] {budget_label}"
 
         self.icon.icon = create_icon(colors.get(self.state, "gray"))
-        self.icon.title = titles.get(self.state, "BACH Bridge")
+        self.icon.title = titles.get(self.state, "mile201 Bridge")
 
     # ---------- WATCHDOG ----------
 
@@ -805,7 +822,7 @@ class BridgeTray:
                             self.watchdog_active = False
                             self.icon.notify(
                                 "Fackel an anderen PC abgegeben. Tray wird beendet.",
-                                "BACH Bridge Fackel"
+                                "mile201 Bridge Fackel"
                             )
                             self.log("Fackel verloren (Exit 2) - Tray beendet sich", "WARN")
                             time.sleep(2)
@@ -813,7 +830,7 @@ class BridgeTray:
                         else:
                             self.icon.notify(
                                 f"Bridge gestoppt (Exit {exit_code}). Neustart in 5s...",
-                                "BACH Bridge Watchdog"
+                                "mile201 Bridge Watchdog"
                             )
                             time.sleep(5)
 
