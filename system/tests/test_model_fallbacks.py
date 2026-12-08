@@ -330,6 +330,36 @@ def test_real_fallback_resolver_requires_loaded_factory_without_import_or_start(
     assert _RESOLVER_MODULE not in sys.modules
 
 
+def test_real_fallback_resolver_accepts_main_module_when_run_as_module(monkeypatch):
+    monkeypatch.delitem(sys.modules, _RESOLVER_MODULE, raising=False)
+    real_import = builtins.__import__
+
+    def deny_connector_import(name, *args, **kwargs):
+        if name == _RESOLVER_MODULE:
+            raise AssertionError("Resolver darf den Connector nicht importieren")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", deny_connector_import)
+    unrelated_main = types.SimpleNamespace(
+        __spec__=types.SimpleNamespace(name="unrelated.entry"),
+        _get_or_create_backend=lambda *_a: None,
+    )
+    monkeypatch.setitem(sys.modules, "__main__", unrelated_main)
+    with pytest.raises(RuntimeError, match="fallback_backend_resolver_unavailable"):
+        model_sockets.resolve_fallback_backend({"backend": "ollama", "model": "gemma4:26b-mlx"})
+
+    expected = OllamaBackend(base_url="http://127.0.0.1:11434", default_model="gemma4:26b-mlx")
+    module_main = types.SimpleNamespace(
+        __spec__=types.SimpleNamespace(name=_RESOLVER_MODULE),
+        _get_or_create_backend=lambda _backend, _model: expected,
+    )
+    monkeypatch.setitem(sys.modules, "__main__", module_main)
+    assert model_sockets.resolve_fallback_backend(
+        {"backend": "ollama", "model": "gemma4:26b-mlx"}
+    ) is expected
+    assert _RESOLVER_MODULE not in sys.modules
+
+
 def test_real_fallback_resolver_accepts_loaded_cloud_and_external_targets(monkeypatch):
     cloud = OllamaBackend(base_url="http://127.0.0.1:11434", default_model="kimi-k3:cloud")
     external = OpenRouterBackend(base_url="https://openrouter.ai/api/v1",
