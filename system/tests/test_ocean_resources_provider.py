@@ -127,3 +127,36 @@ def test_changed_pin_cannot_replace_already_loaded_code(package):
     with pytest.raises(provider.PipelineProviderUnavailable, match="changed_in_process"):
         provider.load_verified(("ocean_resources",))
     assert loaded == ["ocean_resources"]
+
+
+def test_checked_in_pin_manifest_is_valid_and_matches_35_files():
+    import re
+    import subprocess
+
+    pinned = provider.pin()
+    assert pinned["schema"] == "bach.ocean-resources-pin.v1"
+    assert pinned["version"] == "0.2.0"
+    assert pinned["commit"] == "f1ae3b1f26d302ea4c242f74b66fa2bc8d188ee7"
+    files = pinned["files"]
+    assert len(files) == 35
+    assert list(files) == sorted(files)
+    for rel, digest in files.items():
+        assert rel.startswith("ocean_resources/") and rel.endswith((".py", ".json"))
+        assert re.fullmatch(r"[0-9a-f]{64}", digest)
+
+    sibling = Path(__file__).resolve().parents[3] / "ocean-resources"
+    if sibling.is_dir() and (sibling / ".git").exists():
+        head = subprocess.run(
+            ["git", "-C", str(sibling), "cat-file", "-e", f"{pinned['commit']}^{{commit}}"],
+            capture_output=True, text=True, check=False,
+        )
+        if head.returncode == 0:
+            ls = subprocess.check_output(
+                ["git", "-C", str(sibling), "ls-tree", "-r", "--name-only", pinned["commit"], "--", "ocean_resources/"],
+                text=True,
+            )
+            tree_files = [p for p in sorted(ls.splitlines()) if p.endswith((".py", ".json"))]
+            assert tree_files == sorted(files)
+            for rel in tree_files:
+                blob = subprocess.check_output(["git", "-C", str(sibling), "show", f"{pinned['commit']}:{rel}"])
+                assert hashlib.sha256(blob).hexdigest() == files[rel]

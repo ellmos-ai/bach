@@ -2,7 +2,7 @@
   "schema": "bach.ocean-resources-pin.v1",
   "version": "0.2.0",
   "repository": "https://github.com/ellmos-ai/ocean-resources",
-  "commit": "4dfeb9e3d48edb9776d33264ae073e9857a8b8de",
+  "commit": "f1ae3b1f26d302ea4c242f74b66fa2bc8d188ee7",
   "files": {
     "ocean_resources/__init__.py": "ce19d3465291af5ea54d84f2ebdddf4a84267f8f643203e461fff3a4d7b2cddf",
     "ocean_resources/__main__.py": "a4dc85bdb892307f791ea24d322ad3cbb089685b91bb69ff5ae7e0df19b4b591",
@@ -31,13 +31,13 @@
     "ocean_resources/model_loading.py": "df7d3b899e5713b4f13ad79875f48036f8e39f8009a0db461a584ae1bb069f49",
     "ocean_resources/model_profiles.py": "e4760c9df2ce1a9b4d2ad85abf23f65e24f4b29bfa7289f2bed5adfd7867d648",
     "ocean_resources/model_tuning_catalog.py": "b853ef723415b2dc2da8f0f432a92d2772133c18546b29bf50631515fa9d340b",
-    "ocean_resources/native_process.py": "8fe1d741a71b328845d58ed4d87b675521cd2c6b492ac3f7f0f523f140f98cf5",
+    "ocean_resources/native_process.py": "4a0bf21da5a8ab938a16549536c6c49527ebfc934d93034f34bf3b0453f1938d",
     "ocean_resources/pipeline-catalog.json": "fd1fb22f606a6d5c52198857ac5dffdb1bdf03de7b8c738af83f2a07a06f8ef8",
     "ocean_resources/pipelines.py": "4e4f454be0479e6f0a347cc251c881edcbfe0a50e2e8e163bc978953c9a1273e",
     "ocean_resources/process.py": "506cfb97fb2640d08166d6a76488daf1b0bedd5646fc884cbd788fa8460526f2",
     "ocean_resources/profiles.py": "261dc9709e3adc4a26cf207b60fedbe1b7dda9eec95aabf68bdf72a7630e3045",
     "ocean_resources/ram_distributor.py": "bcda8ab71aea82c8b2eee99da6344bf61de3d35342c1344bd13a0be68a07b2f4",
     "ocean_resources/service.py": "7711a2fdaaf50625544280fd5c28c59e5c378387311c81697106f61e69431576",
-    "ocean_resources/windows_job.py": "999bb2f3c1bb8e4ed82e48525edc68ec86a0b0da71a3591e22b8ab62cb016c7a"
+    "ocean_resources/windows_job.py": "a83a78d17ca15e57b655c9a2cba47318fa72d63866d095ef393fa78702d7cda4"
   }
 }
