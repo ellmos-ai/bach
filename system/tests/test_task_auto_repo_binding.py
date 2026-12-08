@@ -849,3 +849,73 @@ def test_explicit_enrollment_marker_disappearing_after_replace_does_not_mask_rea
     with pytest.raises(OSError):
         os.fstat(marker_descriptor["value"])
     assert registry.resolve_task_repository(task_id).repository == repository
+
+
+def test_blocked_origin_parent_binding_missing_is_permanently_deferred_and_silent(
+        canonical_env, monkeypatch, caplog):
+    import logging
+
+    from hub import task_audit
+
+    monkeypatch.setattr(registry, "_resolver_sweep_failures", {})
+    with sqlite3.connect(canonical_env.db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        origin = conn.execute(
+            "INSERT INTO tasks (title, status, priority) VALUES ('Blockierter Ursprung', 'blocked', 'P2')"
+        ).lastrowid
+        row = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (origin,)).fetchone())
+        resolver = task_audit._ensure_block_resolver(
+            conn, origin, row, reason="blocked", changed_by="test", now="2026-12-08T06:00:00+00:00"
+        )
+        conn.commit()
+    assert resolver is not None
+
+    attempted = []
+    real = registry.enroll_resolver_task_repository
+    monkeypatch.setattr(registry, "enroll_resolver_task_repository",
+                        lambda tid, **kw: attempted.append(tid) or real(tid, **kw))
+
+    with caplog.at_level(logging.INFO, logger=registry._log.name):
+        first = registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: 1000.0)
+    assert first["skipped"] == {resolver: "parent_binding_missing"}
+    assert attempted == [resolver]
+    assert "parent_binding_missing" not in caplog.text
+
+    # Even well past the 30-min cooldown, a blocked unbound origin stays deferred.
+    attempted.clear()
+    caplog.clear()
+    later = 1000.0 + 10.0 * registry._RESOLVER_RETRY_COOLDOWN_SECONDS
+    with caplog.at_level(logging.INFO, logger=registry._log.name):
+        second = registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: later)
+    assert second == {"enrolled": [], "skipped": {}}
+    assert attempted == []
+    assert caplog.text == ""
+
+    # Binding the origin in the registry invalidates the deferral immediately.
+    data = json.loads(canonical_env.reg_path.read_text(encoding="utf-8"))
+    data["tasks"][str(origin)] = {"repository": "ellmos-ai/bach", "source_sha": canonical_env.bach_sha}
+    canonical_env.reg_path.write_text(json.dumps(data), encoding="utf-8")
+
+    third = registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: later + 1.0)
+    assert third["enrolled"] == [resolver]
+    assert registry.resolve_task_repository(resolver).repository == "ellmos-ai/bach"
+
+
+def test_repeated_active_parent_binding_missing_throttles_info_logging(
+        canonical_env, monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setattr(registry, "_resolver_sweep_failures", {})
+    resolver = _unbound_origin_resolver(canonical_env)
+
+    with caplog.at_level(logging.INFO, logger=registry._log.name):
+        first = registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: 1000.0)
+    assert first["skipped"] == {resolver: "parent_binding_missing"}
+    assert caplog.text.count("resolver_enrollment_sweep") == 1
+
+    caplog.clear()
+    later = 1000.0 + registry._RESOLVER_RETRY_COOLDOWN_SECONDS
+    with caplog.at_level(logging.INFO, logger=registry._log.name):
+        second = registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: later)
+    assert second["skipped"] == {resolver: "parent_binding_missing"}
+    assert "resolver_enrollment_sweep" not in caplog.text
