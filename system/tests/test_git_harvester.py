@@ -421,3 +421,15 @@ def test_created_pr_must_be_open_and_draft(fake_tools, state, draft):
         fake_tools, "--run", FAKE_PR_STATE=state, FAKE_PR_DRAFT=draft
     )
     assert result.returncode == 1
+
+
+def test_lock_checks_omit_strict_and_use_shallow_for_parents(fake_tools):
+    result, calls = run_harvester(fake_tools, "--status")
+    assert result.returncode == 0, result.stderr
+    lock_lines = [line for line in calls.splitlines() if line.startswith("lock ")]
+    assert len(lock_lines) == 2
+    assert "--strict" not in lock_lines[0]
+    assert "--walk-timeout 30" in lock_lines[0]
+    assert "--shallow" not in lock_lines[0]
+    assert "--strict" not in lock_lines[1]
+    assert "--shallow" in lock_lines[1]

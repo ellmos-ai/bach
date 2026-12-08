@@ -74,9 +74,19 @@ esac
 # Der kanonische Scanner prueft Worktree/Main-Clone/Zwilling. Zusaetzlich werden
 # alle Eltern bis HOME geprueft, damit projektuebergreifende User-/Condition-
 # Locks nicht durch den unbeaufsichtigten Fetch oder Push umgangen werden.
+# Elternordner erhalten --shallow, damit keine fremden Geschwister-Repos unter
+# ~/services oder $HOME rekursiv gescannt werden (walk-timeout/UNDETERMINED).
+# Ohne --strict melden globale core.hooksPath-Guard-Hooks weiterhin Hinweise,
+# blockieren aber freie Checkouts nicht fälschlich mit Exit 2.
 check_dir="${BACH_DIR}"
 while :; do
-  if ! lock_output="$("${PYTHON_BIN}" "${LOCK_SCAN}" --check-dir "${check_dir}" --strict 2>&1)"; then
+  lock_args=(--check-dir "${check_dir}")
+  if [[ "${check_dir}" == "${BACH_DIR}" ]]; then
+    lock_args+=(--walk-timeout 30)
+  else
+    lock_args+=(--shallow)
+  fi
+  if ! lock_output="$("${PYTHON_BIN}" "${LOCK_SCAN}" "${lock_args[@]}" 2>&1)"; then
     fail "Lock-Prüfung blockiert ${check_dir}: ${lock_output//$'\n'/ }"
   fi
   [[ "${check_dir}" == "${home_dir}" ]] && break
