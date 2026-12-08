@@ -117,3 +117,57 @@ def test_isolated_open_ocean_source_missing_fails_without_import_fallback(monkey
     monkeypatch.setattr(ocean_stack_bridge.importlib, "import_module", forbidden_import)
     with pytest.raises(ImportError, match="managed_ocean_module_unavailable"):
         ocean_stack_bridge.load_agent_library_module()
+
+
+def test_unmanaged_runtime_preloads_catalog_projection_when_bach_owns_tools(monkeypatch, tmp_path):
+    """GUI server runs with PYTHONPATH=bach/system (`tools` shadowed) and no BACH_OCEAN_CODE_ROOT."""
+    ocean_root = tmp_path / "open-ocean"
+    tools = ocean_root / "tools"
+    tools.mkdir(parents=True)
+    (tools / "catalog_projection.py").write_text(
+        "def _is_link(): return 'catalog-link-ok'\n",
+        encoding="utf-8",
+    )
+    (tools / "persona_routing.py").write_text("PIN = 'unmanaged-persona'\n", encoding="utf-8")
+    (tools / "agent_library.py").write_text(
+        "from tools.persona_routing import PIN\n"
+        "from tools.catalog_projection import _is_link\n"
+        "def build_full_agent_library_catalog(*, repos_root=None):\n"
+        "    return {'code_pin': PIN, 'projection_pin': _is_link(), 'repos_root': str(repos_root)}\n",
+        encoding="utf-8",
+    )
+    bach_tools = tmp_path / "bach" / "tools"
+    bach_tools.mkdir(parents=True)
+    shadow = ModuleType("tools")
+    shadow.__path__ = [str(bach_tools)]
+
+    monkeypatch.delenv("BACH_OCEAN_CODE_ROOT", raising=False)
+    monkeypatch.delenv("BACH_OCEAN_INSTALL_WORKSPACE", raising=False)
+    monkeypatch.setattr(ocean_stack_bridge, "_MODULE_CACHE", {})
+    monkeypatch.setattr(ocean_stack_bridge, "_candidate_repo_roots", lambda: [tmp_path])
+
+    previous_path = list(sys.path)
+    module_names = (
+        "tools", "tools.persona_routing", "tools.install_binding",
+        "tools.catalog_projection", "tools.agent_library",
+        "ocean_persona_routing", "ocean_catalog_projection", "ocean_agent_library",
+    )
+    missing = object()
+    previous_modules = {name: sys.modules.get(name, missing) for name in module_names}
+    for name in module_names:
+        sys.modules.pop(name, None)
+    sys.modules["tools"] = shadow
+    try:
+        catalog = ocean_stack_bridge.discover_ocean_agent_library_templates(tmp_path / "modules")
+        assert catalog == {
+            "code_pin": "unmanaged-persona",
+            "projection_pin": "catalog-link-ok",
+            "repos_root": str(tmp_path / "modules"),
+        }
+    finally:
+        sys.path[:] = previous_path
+        for name, old_module in previous_modules.items():
+            if old_module is missing:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old_module
