@@ -1000,3 +1000,100 @@ def test_expired_warmup_never_accepts_prompt_after_loading(control_module, monke
     assert code == 503 and body["warmup_state"] == "warmup_timeout"
     assert body["phase"] == "warmup"
     process.assert_not_called()
+
+
+def test_api_status_prefers_buddha_or_connector_session_over_reanimated_workers(control_module):
+    control_module.runtime.sessions.clear()
+    control_module.runtime.sessions["worker-78ec4715"] = SimpleNamespace(
+        model="glm-5.3-flash:cloud",
+        mode="full",
+        think=True,
+        current_tool="",
+        tool_round=0,
+        last_tools=[],
+        last_active=0.0,
+        worker_slot_reader=lambda: {"id": "worker-78ec4715"},
+    )
+    control_module.runtime.sessions["595767047"] = SimpleNamespace(
+        model="gemma4:26b-mlx",
+        mode="safe",
+        think=False,
+        system_slot_id="buddha_connector",
+        current_tool="",
+        tool_round=0,
+        last_tools=[],
+        last_active=0.0,
+    )
+
+    handler = control_module.ControlHandler.__new__(control_module.ControlHandler)
+    handler.path = "/api/status"
+    replies = []
+    handler._json = lambda body, code=200: replies.append((body, code))
+    handler.do_GET()
+
+    body, code = replies[0]
+    assert code == 200
+    assert body["model"] == "gemma4:26b-mlx"
+    assert body["mode"] == "safe"
+    assert body["think"] is False
+
+    # Adding a primary buddha_chat session ranks ahead of connector too
+    control_module.runtime.sessions["gui-web"] = SimpleNamespace(
+        model="qwen3.8:27b-mlx",
+        mode="safe",
+        think=True,
+        system_slot_id="buddha_chat",
+        current_tool="",
+        tool_round=0,
+        last_tools=[],
+        last_active=0.0,
+    )
+    assert control_module._get_active_session_state() == ("qwen3.8:27b-mlx", "safe", True)
+
+
+def test_api_status_never_reports_worker_model_when_only_workers_are_in_sessions(
+        control_module, monkeypatch, tmp_path):
+    from hub._services.chat import slots_config as slots
+
+    slots_file = tmp_path / "slots_config.json"
+    cfg = slots.initialize_slots_config(str(slots_file))
+    cfg["slots"]["buddha_chat"]["model"] = "gemma4:26b-mlx"
+    cfg["slots"]["buddha_chat"]["think"] = False
+    cfg["slots"]["buddha_chat"]["mode"] = "safe"
+    slots.save_slots_config(cfg, str(slots_file))
+    monkeypatch.setattr(slots, "DEFAULT_SLOTS_FILE", str(slots_file))
+    monkeypatch.setattr(control_module, "_global_defaults", {"mode": "safe", "think": True, "model": ""})
+
+    control_module.runtime.sessions.clear()
+    control_module.runtime.sessions["worker-78ec4715"] = SimpleNamespace(
+        model="glm-5.3-flash:cloud",
+        mode="full",
+        think=True,
+        current_tool="",
+        tool_round=0,
+        last_tools=[],
+        last_active=0.0,
+        worker_slot_reader=lambda: {"id": "worker-78ec4715"},
+    )
+    control_module.runtime.sessions["worker-df73650b"] = SimpleNamespace(
+        model="glm-5.3-flash:cloud",
+        mode="full",
+        think=True,
+        current_tool="",
+        tool_round=0,
+        last_tools=[],
+        last_active=0.0,
+        worker_task_binding=object(),
+    )
+
+    handler = control_module.ControlHandler.__new__(control_module.ControlHandler)
+    handler.path = "/api/status"
+    replies = []
+    handler._json = lambda body, code=200: replies.append((body, code))
+    handler.do_GET()
+
+    body, code = replies[0]
+    assert code == 200
+    assert body["model"] == "gemma4:26b-mlx"
+    assert body["think"] is False
+    assert body["sessions"] == 2

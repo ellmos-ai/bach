@@ -2024,8 +2024,9 @@ class ChatRuntime(_ModuleChatRuntime):
         if not callable(slot_reader) or str(chat_id).startswith(("worker-", "agent:", "idle")):
             raise RuntimeError("slot_unverified")
         slot = slot_reader()
-        if (not isinstance(slot, dict) or slot.get("id") != "buddha_chat"
-                or slot.get("enabled") is not True or slot.get("model") != model
+        if (not isinstance(slot, dict)
+                or slot.get("id") not in {"buddha_chat", "buddha_connector"}
+                or slot.get("enabled", True) is not True or slot.get("model") != model
                 or not profile_backend_matches(slot.get("backend"), backend, model)
                 or not self._uses_local_compute(backend) or str(model).endswith(":cloud")):
             raise RuntimeError("slot_changed")
@@ -2080,8 +2081,12 @@ class ChatRuntime(_ModuleChatRuntime):
             if problem:
                 return {"state": problem, "admitted": False}
             receipt = await probe(backend, model, cold_start=True)
+            slot = slot_reader()
+            agent_id = slot.get("id") if isinstance(slot, dict) else None
+            if agent_id not in {"buddha_chat", "buddha_connector"}:
+                return {"state": "slot_changed", "admitted": False}
             binding = model_binding_for_call(
-                chat_id, "ollama", model, agent_id="buddha_chat",
+                chat_id, "ollama", model, agent_id=agent_id,
                 require_config=getattr(self, "require_model_socket_config", False))
             receipt = compose_admission_receipt(
                 receipt, binding=binding,
