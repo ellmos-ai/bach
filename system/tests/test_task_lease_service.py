@@ -916,6 +916,23 @@ class TestLeaseAPI:
         event_path = f"/api/agent-history/tasks/{tid}/lease-events"
         assert client.get(event_path).json()["events"] == []
 
+        lease_path = f"/api/tasks/{tid}/lease"
+        legacy = client.post(lease_path, json=self._body()).json()
+        with _connect(db_path) as c:
+            c.execute("ALTER TABLE tasks DROP COLUMN claim_history_incarnation")
+            c.execute("UPDATE task_history SET new_value=json_remove(new_value, '$.history_incarnation', '$.acquired_at')")
+            c.commit()
+        from hub._services.task_lease_client import TaskLeaseClient
+
+        observed = TaskLeaseClient(db_path=db_path).observe_owned_task(
+            tid, lease_id=legacy["lease_id"], fence=legacy["fence"], task_version=legacy["task_version"],
+        )
+        assert observed.lease.own is True
+        assert client.get(event_path).json()["events"] == []
+        assert client.post(lease_path + "/release", json={
+            "lease_id": legacy["lease_id"], "fence": legacy["fence"], "outcome": "return",
+        }).status_code == 200
+
         def acquire_and_return():
             path = f"/api/tasks/{tid}/lease"
             ack = client.post(path, json=self._body()).json()
@@ -934,7 +951,8 @@ class TestLeaseAPI:
         assert [row["occurred_at"] for row in events] == [second["issued_at"], first["issued_at"]]
         assert all(set(row) == {"id", "task_id", "action", "occurred_at", "source"} for row in events)
         assert client.get(event_path + "?task_id=99").status_code == 422
-        assert "claim_history_incarnation" not in client.get(f"/api/tasks/{tid}").json()
+        for snapshot_path in (f"/api/tasks/{tid}", "/api/tasks?status=all", f"/api/tasks/{tid}/lease"):
+            assert "claim_history_incarnation" not in client.get(snapshot_path).text
 
         assert client.delete(f"/api/tasks/{tid}").status_code == 200
         assert client.get(event_path).status_code == 404

@@ -121,9 +121,10 @@ LEASE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("claim_request_id", "TEXT"),
     ("claim_task_version", "TEXT"),
     ("claim_result_generation", "TEXT"),
-    ("claim_history_incarnation", "TEXT"),
     ("needs_split", "INTEGER NOT NULL DEFAULT 0"),
 )
+# History projection is optional for existing leases and their read-only observers.
+_LEASE_HISTORY_COLUMN = ("claim_history_incarnation", "TEXT")
 #: Spalten, die Release/Invalidierung leert; claim_fence bleibt als Hochwassermarke.
 _CLEARED_ON_RELEASE = (
     "claim_id", "claim_host", "claim_issued_at", "claim_expires_at", "claim_heartbeat_at",
@@ -304,7 +305,7 @@ def ensure_task_lease_schema(conn: sqlite3.Connection) -> None:
         existing = _columns(conn)
         if not {"id", "status"} <= existing:
             raise RuntimeError("tasks-Tabelle mit id/status fehlt")
-        for name, decl in LEASE_COLUMNS:
+        for name, decl in (*LEASE_COLUMNS, _LEASE_HISTORY_COLUMN):
             if name not in existing:
                 conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {decl}")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_claim_expires_at ON tasks(claim_expires_at)")
