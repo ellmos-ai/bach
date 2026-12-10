@@ -201,6 +201,7 @@ class ReportRequest:
     template_id: str
     mode_consent: Mapping[str, Any]
     schema: str = SCHEMA
+    goal_source: Mapping[str, str] | None = None
 
     @classmethod
     def from_wire(cls, raw: Any) -> "ReportRequest":
@@ -209,7 +210,7 @@ class ReportRequest:
             "schema", "request_id", "subject_ref", "source_refs", "period_start",
             "period_end", "mode", "template_id", "mode_consent",
         }
-        if set(data) != allowed or data.get("schema") != SCHEMA:
+        if set(data) - {"goal_source"} != allowed or data.get("schema") != SCHEMA:
             raise ReportContractError("invalid_request_shape")
         mode = data.get("mode")
         if not isinstance(mode, str) or mode not in _MODES:
@@ -254,6 +255,7 @@ class ReportRequest:
             mode=mode,
             template_id=_opaque(data.get("template_id"), "template_id"),
             mode_consent=dict(consent),
+            goal_source=_goal_source(data["goal_source"], source_refs) if "goal_source" in data else None,
         )
         if _SUBJECT_REF.fullmatch(request.subject_ref) is None:
             raise ReportContractError("invalid_subject_ref")
@@ -264,7 +266,7 @@ class ReportRequest:
         return request
 
     def stable_fields(self) -> dict[str, Any]:
-        return {
+        fields = {
             "schema": self.schema,
             "request_id": self.request_id,
             "subject_ref": self.subject_ref,
@@ -274,6 +276,9 @@ class ReportRequest:
             "mode": self.mode,
             "template_id": self.template_id,
         }
+        if self.goal_source is not None:
+            fields["goal_source"] = _goal_source(self.goal_source, self.source_refs)
+        return fields
 
     @property
     def digest(self) -> str:
@@ -284,6 +289,17 @@ class ReportRequest:
 
     def to_wire(self) -> dict[str, Any]:
         return {**self.stable_fields(), "mode_consent": dict(self.mode_consent)}
+
+
+def _goal_source(value: Any, source_refs: tuple[str, ...] | None = None) -> dict[str, str]:
+    data = _mapping(value, "goal_source")
+    _exact_keys(data, {"source_ref", "source_revision"}, "goal_source")
+    ref = _opaque(data.get("source_ref"), "source_ref")
+    revision = data.get("source_revision")
+    if (_SOURCE_REF.fullmatch(ref) is None or (source_refs is not None and ref not in source_refs)
+            or not isinstance(revision, str) or _SHA256.fullmatch(revision) is None):
+        raise ReportContractError("invalid_goal_source")
+    return {"source_ref": ref, "source_revision": revision}
 
 
 @dataclass(frozen=True)
@@ -298,12 +314,13 @@ class PreparedRun:
     source_count: int
     reason_code: str | None = None
     schema: str = SCHEMA
+    goal_source: Mapping[str, str] | None = None
 
     @classmethod
     def from_wire(cls, raw: Any, *, expected_digest: str | None = None) -> "PreparedRun":
         data = _wire(raw)
         _exact_keys(
-            data,
+            {key: value for key, value in data.items() if key != "goal_source"},
             {
                 "schema", "run_id", "status", "preview_ref", "expires_at", "request_digest",
                 "source_revision", "template_revision", "source_count", "reason_code",
@@ -328,6 +345,7 @@ class PreparedRun:
         template_revision = data.get("template_revision")
         source_count = data.get("source_count")
         reason = data.get("reason_code")
+        goal_source = _goal_source(data["goal_source"]) if "goal_source" in data else None
         if type(source_count) is not int or not 0 <= source_count <= 200:
             raise ReportContractError("invalid_source_count")
         if status == "prepared":
@@ -344,17 +362,18 @@ class PreparedRun:
         else:
             expiry = None
             if (run_id is not None or preview is not None or raw_expiry is not None
-                    or source_revision is not None or template_revision is not None or source_count != 0):
+                    or source_revision is not None or template_revision is not None or source_count != 0
+                    or goal_source is not None):
                 raise ReportContractError("unbound_prepared_run")
             if not is_neutral_reason_code(reason):
                 raise ReportContractError("invalid_reason_code")
         return cls(
             run_id, status, preview, expiry, digest, source_revision, template_revision,
-            source_count, reason,
+            source_count, reason, goal_source=goal_source,
         )
 
     def to_wire(self) -> dict[str, Any]:
-        return {
+        fields = {
             "schema": self.schema,
             "run_id": self.run_id,
             "status": self.status,
@@ -366,6 +385,9 @@ class PreparedRun:
             "source_count": self.source_count,
             "reason_code": self.reason_code,
         }
+        if self.goal_source is not None:
+            fields["goal_source"] = _goal_source(self.goal_source)
+        return fields
 
 
 @dataclass(frozen=True)
