@@ -1,6 +1,9 @@
 """Core Always-On uses the owned native controller, without live inference."""
+from functools import partial
+from hashlib import sha256
 import importlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -11,9 +14,12 @@ from hub._services import task_lease_client as lease_module
 from system.tests.test_task_lease_client import mem_db
 from system.tests.test_chat_session_store import snapshot_db
 from hub._services.chat.session_store import SQLiteChatSessionStore
+from system.tests.test_worker_scope_snapshot import _git, _install_lock_scanner
 
 
 CORE = "buddha_always_on"
+TEST_REPOSITORY = "example/core-worker-fixture"
+TEST_ORIGIN = f"https://github.com/{TEST_REPOSITORY}"
 
 
 @pytest.fixture
@@ -27,6 +33,62 @@ def core_file(tmp_path, monkeypatch):
         "mode": "safe", "think": False, "max_tool_rounds": 7,
         "pause_basis": "tasks", "task_id": 42}, path)
     return path
+
+
+@pytest.fixture
+def core_repository(tmp_path, monkeypatch):
+    from hub._services.chat.worker_repo_registry import ENROLLED_SCHEMA, registry_path, source_clone_path
+
+    root = tmp_path.resolve()
+    home = root / "home"
+    local_bach = home / ".bach"
+    local_bach.mkdir(mode=0o700, parents=True)
+    worktrees = root / "worktrees"
+    worktrees.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("BACH_WORKTREES_DIR", str(worktrees))
+    scanner = _install_lock_scanner(root, monkeypatch)
+    monkeypatch.setenv("BACH_HARVEST_LOCK_SCAN", str(scanner))
+
+    source = root / "source"
+    source.mkdir()
+    _git(["-c", "init.templateDir=", "init", "-b", "main"], source)
+    _git(["config", "user.name", "Core Fixture"], source)
+    _git(["config", "user.email", "core-fixture@example.invalid"], source)
+    _git(["remote", "add", "origin", TEST_ORIGIN], source)
+    (source / "README.md").write_text("Synthetic Core task source\n", encoding="utf-8")
+    _git(["add", "README.md"], source)
+    _git(["-c", "commit.gpgsign=false", "commit", "-m", "Synthetic Core task source"], source)
+    source_sha = _git(["rev-parse", "HEAD"], source).stdout.strip()
+    destination = source_clone_path(TEST_REPOSITORY, source_sha)
+    destination.parent.mkdir(mode=0o700, parents=True)
+    (local_bach / "task-repo-sources").chmod(0o700)
+    source.rename(destination)
+    monkeypatch.setenv("BACH_ROOT", str(destination))
+
+    def register_tasks(client, task_ids):
+        source_proof = {"repository": TEST_REPOSITORY, "origin": TEST_ORIGIN,
+                        "source_ref": "refs/heads/main", "source_sha": source_sha}
+        source_proof_digest = sha256(json.dumps(source_proof, sort_keys=True).encode()).hexdigest()
+        registry = registry_path()
+        registry.write_text(json.dumps({
+            "schema": ENROLLED_SCHEMA,
+            "repositories": {TEST_REPOSITORY: {
+                "origin": TEST_ORIGIN, "default_branch": "main", "visibility": "public",
+            }},
+            "tasks": {str(task_id): {
+                "repository": TEST_REPOSITORY, "source_sha": source_sha,
+                "task_version": client.task_snapshot(task_id)["task_version"],
+                "operator": "operator:core-fixture",
+                "registered_at": "2026-01-01T00:00:00+00:00",
+                "source_proof_sha256": source_proof_digest,
+            } for task_id in task_ids},
+        }), encoding="utf-8")
+        registry.chmod(0o600)
+        return destination, worktrees, source_sha
+
+    return register_tasks
 
 
 def test_core_execution_reader_keeps_exact_identity_and_configuration(core_file):
@@ -62,8 +124,10 @@ def test_core_execution_reader_fails_closed(core_file, bad):
 
 @pytest.mark.parametrize("outcome", ["done", "review"])
 @pytest.mark.parametrize("idle_polls", [0, 3])
-def test_core_worker_acquires_exact_bound_tasks_and_advances(core_file, monkeypatch, mem_db, snapshot_db, outcome, idle_polls):
+def test_core_worker_acquires_exact_bound_tasks_and_advances(
+        core_file, core_repository, monkeypatch, mem_db, snapshot_db, outcome, idle_polls):
     control = importlib.import_module("hub._services.chat.telegram_chat")
+    from hub._services.chat import worker_queue_preflight
     session = ChatSession()
     session.chat_id = CORE
     # Task switches use the real persistent store contract on an isolated DB.
@@ -84,6 +148,9 @@ def test_core_worker_acquires_exact_bound_tasks_and_advances(core_file, monkeypa
     mem_db.commit()
     monkeypatch.setenv("BACH_TASK_LEASE_CREATOR_WINDOW", "0")
     monkeypatch.setattr(lease_module, "get_lead_config", lambda: {"mode": "isolated"})
+    client = TaskLeaseClient(conn=mem_db)
+    repo, worktrees, source_sha = core_repository(client, (42, 43))
+    slots_config.update_slot(CORE, {"allowed_repositories": [TEST_REPOSITORY]}, core_file)
     completion_requests = []
 
     def completion_authority(client, task_id):
@@ -117,6 +184,8 @@ def test_core_worker_acquires_exact_bound_tasks_and_advances(core_file, monkeypa
         return object(), "selected-model"
     monkeypatch.setattr(control, "_snapshot_chat_backend", snapshot)
 
+    generations = []
+
     async def process(prompt, ident, **kw):
         calls.append(prompt)
         assert len(calls) <= 2 and ident == CORE and kw["model"] == "selected-model"
@@ -124,9 +193,15 @@ def test_core_worker_acquires_exact_bound_tasks_and_advances(core_file, monkeypa
         assert binding.task_id == (42 if len(calls) == 1 else 43)
         assert binding.task_snapshot()["assigned_slot"] == CORE
         binding.assert_active()
+        generations.append(binding.generation)
+        task_tree = worktrees / f"task-{binding.task_id}"
+        assert _git(["rev-parse", "HEAD"], task_tree).stdout.strip() == source_sha
+        assert _git(["symbolic-ref", "HEAD"], task_tree).stdout.strip() == f"refs/heads/bach-task/{binding.task_id}"
+        common_dir = _git(["rev-parse", "--path-format=absolute", "--git-common-dir"], task_tree)
+        assert Path(common_dir.stdout.strip()).resolve() == (repo / ".git")
         if outcome == "review" and len(calls) == 1:
             binding.record_worktree_result(42, "PR ready", review=True,
-                result_ref="https://github.com/ellmos-ai/bach/pull/123")
+                result_ref=f"{TEST_ORIGIN}/pull/123")
         else:
             binding.execute_task_manage({"action": "done", "task_id": binding.task_id, "result": "Konkretes Ergebnis der gebundenen Core-Aufgabe"})
         return "block finished"
@@ -136,6 +211,11 @@ def test_core_worker_acquires_exact_bound_tasks_and_advances(core_file, monkeypa
         pauses.append(event_type)
         return len(pauses) < 2
     monkeypatch.setattr(control, "_wait_worker_cooldown", pause)
+
+    # Exercise the actual queue observer using one virtual tick per idle poll.
+    clock = [0.0]
+    monkeypatch.setattr(worker_queue_preflight, "QueueChangeObserver", partial(
+        worker_queue_preflight.QueueChangeObserver, clock=lambda: clock[0], probe_seconds=10.0))
 
     class SynchronousThread:
         def __init__(self, target, **kw): self.target = target
@@ -148,6 +228,7 @@ def test_core_worker_acquires_exact_bound_tasks_and_advances(core_file, monkeypa
                     waits.append(timeout)
                     if len(waits) > idle_polls + 4:
                         pytest.fail("Synchronous queue fixture exceeded its bounded idle/completion waits")
+                    clock[0] += timeout
                     return False
 
                 control._WORKER_CONTROLS[CORE].stop_event.wait = wait
@@ -158,8 +239,27 @@ def test_core_worker_acquires_exact_bound_tasks_and_advances(core_file, monkeypa
         def is_alive(self):
             return getattr(self, "active", False)
     monkeypatch.setattr(control.threading, "Thread", SynchronousThread)
-    response, status = control.start_worker_execution(CORE)
+    version = slots_config.always_on_startup_snapshot(core_file)["configuration_version"]
+    rejected, status = control.start_worker_execution(
+        CORE, start_request_id="1" * 32, expected_configuration_version="0" * 64)
+    assert status == 409 and rejected["error_code"] == "configuration_version_conflict"
+    assert calls == [] and list(worktrees.glob("task-*")) == []
+
+    request_id = "2" * 32
+    response, status = control.start_worker_execution(
+        CORE, start_request_id=request_id, expected_configuration_version=version)
     assert status == 200 and response["ok"] is True
+    receipt = control.worker_execution_receipt(CORE, request_id)
+    assert response["execution"] == receipt
+    assert receipt["start_request_id"] == request_id
+    assert receipt["generation"] and generations == [receipt["generation"]] * 2
+    assert receipt["state"] == "terminal" and receipt["terminal"] is True
+    assert receipt["worker_thread_started"] is True and receipt["results_verified"] is True
+    assert receipt["completed_task_ids"] == [] and receipt["reviewed_task_ids"] == [42, 43]
+    assert receipt["submitted_task_ids"] == ([43] if outcome == "review" else [42, 43])
+    assert all(not client.read(task_id).leased for task_id in (42, 43))
+    with pytest.raises(ValueError, match="Start-Request"):
+        control.worker_execution_receipt(CORE, "3" * 32)
     assert len(calls) == 2
     assert clear_calls == [(CORE, "Worker Taskwechsel"), (CORE, "Worker Taskwechsel")]
     assert len(acquire_calls) == idle_polls + 2
