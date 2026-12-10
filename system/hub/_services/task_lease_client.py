@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import os
 import re
 import sqlite3
@@ -826,8 +827,10 @@ class TaskLeaseClient:
         if isinstance(evidence, dict) and evidence.get("availability") == "recorded":
             try:
                 self._reconcile_task_completion(evidence["task_id"])
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Task-Completion-Reconcile nach aufgenommener Ergebnisreview "
+                    "für Task %s fehlgeschlagen: %r", evidence["task_id"], exc)
         return evidence
 
     def _recover_invalid_review_child(self, task_id, *, result_id, status_revision):
