@@ -436,13 +436,14 @@ def test_heal_hook_skips_borrowed_connections_and_throttles(canonical_env, monke
     assert len(calls) == 2
 
 
-def _unbound_origin_resolver(canonical_env):
+def _unbound_origin_resolver(canonical_env, origin_status="pending"):
     from hub import task_audit
 
     with sqlite3.connect(canonical_env.db_path) as conn:
         conn.row_factory = sqlite3.Row
         origin = conn.execute(
-            "INSERT INTO tasks (title, status, priority) VALUES ('Ohne Repo', 'pending', 'P2')").lastrowid
+            "INSERT INTO tasks (title, status, priority) VALUES ('Ohne Repo', ?, 'P2')",
+            (origin_status,)).lastrowid
         row = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (origin,)).fetchone())
         resolver = task_audit._ensure_block_resolver(
             conn, origin, row, reason="x", changed_by="test", now="2026-11-28T10:00:00+00:00")
@@ -492,6 +493,69 @@ def test_resolver_sweep_binds_good_resolver_behind_unbindable_ones(canonical_env
     second = registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: 1120.0)
     assert second["enrolled"] == [good]
     assert registry.resolve_task_repository(good).repository == "ellmos-ai/bach"
+
+
+def test_resolver_cooldown_unrelated_change_preserves_limit_one_fairness(canonical_env, monkeypatch):
+    monkeypatch.setattr(registry, "_resolver_sweep_failures", {})
+    monkeypatch.setattr(registry, "_resolver_sweep_log_sigs", {})
+    first, second = [_unbound_origin_resolver(canonical_env) for _ in range(2)]
+
+    def sweep(now):
+        return registry.enroll_pending_resolver_tasks(limit=1, monotonic=lambda: now)
+
+    start = 1000.0
+    assert sweep(start)["skipped"] == {first: "parent_binding_missing"}
+    valid = json.loads(canonical_env.reg_path.read_text(encoding="utf-8"))
+    valid["tasks"]["999"] = {"repository": "ellmos-ai/open-ocean", "source_sha": canonical_env.ocean_sha}
+    canonical_env.reg_path.write_text("{", encoding="utf-8")
+    assert sweep(start + 0.5) == {"enrolled": [], "skipped": {}}
+    canonical_env.reg_path.write_text(json.dumps(valid), encoding="utf-8")
+    assert sweep(start + 1)["skipped"] == {second: "parent_binding_missing"}
+    assert sweep(start + 2) == {"enrolled": [], "skipped": {}}
+    assert sweep(start + registry._RESOLVER_RETRY_COOLDOWN_SECONDS)["skipped"] == {
+        first: "parent_binding_missing"}
+
+
+def test_resolver_cooldown_wakes_on_parent_status_and_binding(canonical_env, monkeypatch):
+    monkeypatch.setattr(registry, "_resolver_sweep_failures", {})
+    resolver = _unbound_origin_resolver(canonical_env, origin_status="blocked")
+
+    def sweep(now):
+        return registry.enroll_pending_resolver_tasks(limit=1, monotonic=lambda: now)
+
+    assert sweep(1000)["skipped"] == {resolver: "parent_binding_missing"}
+    assert sweep(1001) == {"enrolled": [], "skipped": {}}
+    with sqlite3.connect(canonical_env.db_path) as conn:
+        origin = registry._resolver_origin(conn, resolver)
+        conn.execute("UPDATE tasks SET status='pending' WHERE id=?", (origin,))
+    assert sweep(1002)["skipped"] == {resolver: "parent_binding_missing"}
+
+    valid = json.loads(canonical_env.reg_path.read_text(encoding="utf-8"))
+    valid["tasks"][str(origin)] = {"repository": "ellmos-ai/bach", "source_sha": canonical_env.bach_sha}
+    canonical_env.reg_path.write_text(json.dumps(valid), encoding="utf-8")
+    assert sweep(1003)["enrolled"] == [resolver]
+
+
+def test_resolver_cooldown_cleanup_only_current_database(canonical_env, monkeypatch):
+    failures = {}
+    monkeypatch.setattr(registry, "_resolver_sweep_failures", failures)
+    closed, bound = [_unbound_origin_resolver(canonical_env) for _ in range(2)]
+    assert registry.enroll_pending_resolver_tasks(limit=2, monotonic=lambda: 1000)["skipped"] == {
+        closed: "parent_binding_missing", bound: "parent_binding_missing"}
+    current = str(canonical_env.db_path)
+    other = (str(canonical_env.db_path.with_name("other.db")), closed)
+    prior = failures[(current, closed)]
+    failures[other] = prior
+
+    with sqlite3.connect(canonical_env.db_path) as conn:
+        conn.execute("UPDATE tasks SET status='done' WHERE id=?", (closed,))
+    valid = json.loads(canonical_env.reg_path.read_text(encoding="utf-8"))
+    valid["tasks"][str(bound)] = {"repository": "ellmos-ai/bach", "source_sha": canonical_env.bach_sha}
+    canonical_env.reg_path.write_text(json.dumps(valid), encoding="utf-8")
+
+    assert registry.enroll_pending_resolver_tasks(limit=2, monotonic=lambda: 1001) == {
+        "enrolled": [], "skipped": {}}
+    assert failures == {other: prior}
 
 
 def _operator_enrollment_client(monkeypatch):
@@ -914,6 +978,9 @@ def test_repeated_active_parent_binding_missing_throttles_info_logging(
     assert caplog.text.count("resolver_enrollment_sweep") == 1
 
     caplog.clear()
+    valid = json.loads(canonical_env.reg_path.read_text(encoding="utf-8"))
+    valid["tasks"]["999"] = {"repository": "ellmos-ai/open-ocean", "source_sha": canonical_env.ocean_sha}
+    canonical_env.reg_path.write_text(json.dumps(valid), encoding="utf-8")
     later = 1000.0 + registry._RESOLVER_RETRY_COOLDOWN_SECONDS
     with caplog.at_level(logging.INFO, logger=registry._log.name):
         second = registry.enroll_pending_resolver_tasks(limit=3, monotonic=lambda: later)

@@ -1504,27 +1504,55 @@ def enroll_resolver_task_repository(task_id, *, operator: str = _RESOLVER_OPERAT
 # retried on every sweep: they rest for a cooldown so that ``limit`` bounds the
 # actual work per sweep and later resolvers are not starved by earlier ones.
 # Resolvers whose origin is already blocked/terminal and lacks a registry
-# binding stay deferred until the registry or origin status changes.
+# binding stay deferred until that origin or its binding changes.
 _RESOLVER_RETRY_COOLDOWN_SECONDS = 1800.0
 _TERMINAL_OR_BLOCKED_ORIGIN_STATUSES = frozenset({"blocked", "done", "completed", "cancelled"})
-_resolver_sweep_failures: dict = {}
-_resolver_sweep_log_sigs: dict = {}
+
+
+@dataclass(frozen=True)
+class _ResolverOriginState:
+    origin_id: int | None
+    status: str | None
+    binding: RepositoryBinding | None
+
+    def defers_missing_binding(self) -> bool:
+        return self.binding is None and self.status in _TERMINAL_OR_BLOCKED_ORIGIN_STATUSES
+
+
+@dataclass(frozen=True)
+class _ResolverSweepFailure:
+    failed_at: float
+    reason: str
+    origin_state: _ResolverOriginState
+
+
+_resolver_sweep_failures: dict[tuple[str, int], _ResolverSweepFailure] = {}
+_resolver_sweep_log_sigs: dict[str, tuple] = {}
 _resolver_sweep_failures_lock = threading.Lock()
+
+
+def _resolver_origin_state(origin_id: int | None, statuses: dict[int, str], registry: dict) -> _ResolverOriginState:
+    """Capture retry inputs. Enrollment still verifies the receipt and live registry."""
+    parent = registry["tasks"].get(str(origin_id)) if origin_id is not None else None
+    binding = None
+    if parent is not None:
+        repository_id = parent["repository"]
+        repository = registry["repositories"][repository_id]
+        binding = RepositoryBinding(origin_id, repository_id, repository["origin"],
+                                    repository["default_branch"], parent["source_sha"])
+    return _ResolverOriginState(origin_id, statuses.get(origin_id) if origin_id is not None else None, binding)
 
 
 def enroll_pending_resolver_tasks(*, limit: int = 3, monotonic=None) -> dict:
     """Self-healing sweep: attempt at most ``limit`` unbound pending native resolvers.
 
     ``limit`` bounds attempts, not successes. A resolver that could not be bound
-    is skipped by later sweeps until ``_RESOLVER_RETRY_COOLDOWN_SECONDS`` passed,
-    or until the registry / origin status changes when the origin is already
-    blocked or terminal with ``parent_binding_missing``.
+    is skipped until its cooldown passes or its origin or binding changes.
+    A blocked or terminal origin without a binding waits for such a change.
     Never raises; skipped/failed tasks are reported by reason code only.
     """
     result = {"enrolled": [], "skipped": {}}
     now = (monotonic or time.monotonic)()
-    database = None
-    registry_sha256 = ""
     origin_statuses: dict[int, str] = {}
     task_origins: dict[int, int] = {}
     try:
@@ -1532,10 +1560,11 @@ def enroll_pending_resolver_tasks(*, limit: int = 3, monotonic=None) -> dict:
         database = Path.home() / ".bach" / "bach.db"
         if not path.exists() or not database.is_file():
             return result
-        registry_sha256 = hashlib.sha256(_read_registry_bytes(path)).hexdigest()
-        bound = load_registry(path)["tasks"]
+        registry = load_registry(path)
+        bound = registry["tasks"]
         conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5.0)
         try:
+            conn.execute("BEGIN")
             columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
             claim_filter = " AND (claim_id IS NULL OR claim_id='')" if "claim_id" in columns else ""
             rows = conn.execute(
@@ -1556,34 +1585,35 @@ def enroll_pending_resolver_tasks(*, limit: int = 3, monotonic=None) -> dict:
                     origin_statuses[int(oid)] = str(status or "")
         finally:
             conn.close()
+        origin_states = {
+            tid: _resolver_origin_state(task_origins.get(tid), origin_statuses, registry)
+            for tid, _src in rows if str(tid) not in bound
+        }
     except Exception:  # noqa: BLE001 -- a sweep must never disturb the caller.
         return result
     db_key = str(database)
+    resting = set()
     with _resolver_sweep_failures_lock:
-        if not _resolver_sweep_failures:
+        local_keys = [key for key in _resolver_sweep_failures if key[0] == db_key]
+        if not local_keys:
             _resolver_sweep_log_sigs.pop(db_key, None)
-        for key, entry in list(_resolver_sweep_failures.items()):
-            if isinstance(entry, (int, float)):
-                if now - entry >= _RESOLVER_RETRY_COOLDOWN_SECONDS:
-                    del _resolver_sweep_failures[key]
-                continue
-            if entry.get("registry_sha256") != registry_sha256:
+        for key in local_keys:
+            tid = key[1]
+            failure = _resolver_sweep_failures[key]
+            state = origin_states.get(tid)
+            if state is None or state != failure.origin_state:
                 del _resolver_sweep_failures[key]
                 continue
-            origin_id = task_origins.get(key[1])
-            current_origin_status = origin_statuses.get(origin_id, "") if origin_id is not None else ""
-            if (entry.get("reason_code") == "parent_binding_missing"
-                    and entry.get("origin_status") in _TERMINAL_OR_BLOCKED_ORIGIN_STATUSES
-                    and current_origin_status == entry.get("origin_status")):
-                continue
-            if now - entry["failed_at"] >= _RESOLVER_RETRY_COOLDOWN_SECONDS:
+            if ((failure.reason == "parent_binding_missing" and state.defers_missing_binding())
+                    or now - failure.failed_at < _RESOLVER_RETRY_COOLDOWN_SECONDS):
+                resting.add(tid)
+            else:
                 del _resolver_sweep_failures[key]
-        resting = {k[1] for k in _resolver_sweep_failures if k[0] == db_key}
     attempts = 0
-    for tid, _src in rows:
+    for tid in origin_states:
         if attempts >= limit:
             break
-        if str(tid) in bound or tid in resting:
+        if tid in resting:
             continue
         attempts += 1
         try:
@@ -1599,18 +1629,12 @@ def enroll_pending_resolver_tasks(*, limit: int = 3, monotonic=None) -> dict:
     if result["skipped"]:
         with _resolver_sweep_failures_lock:
             for tid, reason_code in result["skipped"].items():
-                origin_id = task_origins.get(tid)
-                origin_status = origin_statuses.get(origin_id, "") if origin_id is not None else ""
-                _resolver_sweep_failures[(db_key, tid)] = {
-                    "failed_at": now,
-                    "reason_code": reason_code,
-                    "origin_status": origin_status,
-                    "registry_sha256": registry_sha256,
-                }
+                _resolver_sweep_failures[(db_key, tid)] = _ResolverSweepFailure(
+                    now, reason_code, origin_states[tid])
     if result["enrolled"] or result["skipped"]:
         all_blocked_parent_missing = bool(result["skipped"]) and not result["enrolled"] and all(
             reason_code == "parent_binding_missing"
-            and origin_statuses.get(task_origins.get(tid, -1), "") in _TERMINAL_OR_BLOCKED_ORIGIN_STATUSES
+            and origin_states[tid].defers_missing_binding()
             for tid, reason_code in result["skipped"].items()
         )
         if all_blocked_parent_missing:
@@ -1620,7 +1644,8 @@ def enroll_pending_resolver_tasks(*, limit: int = 3, monotonic=None) -> dict:
                 sorted(set(result["skipped"].values())),
             )
         else:
-            log_sig = (registry_sha256, tuple(result["enrolled"]), tuple(sorted(result["skipped"].items())))
+            log_sig = (tuple(result["enrolled"]), tuple(
+                (tid, reason, origin_states[tid]) for tid, reason in result["skipped"].items()))
             with _resolver_sweep_failures_lock:
                 seen_before = not result["enrolled"] and _resolver_sweep_log_sigs.get(db_key) == log_sig
                 _resolver_sweep_log_sigs[db_key] = log_sig
