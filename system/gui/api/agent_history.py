@@ -7,7 +7,7 @@ import json
 import re
 import sqlite3
 
-from fastapi import APIRouter, Body, HTTPException, Query, Request, Path as PathParam
+from fastapi import APIRouter, Body, HTTPException, Query, Request, Response, Path as PathParam
 from hub.bach_paths import BACH_DB
 from hub._services.chat.session_store import SQLiteChatSessionStore, ChatSessionStoreError, chat_source
 from hub._services.chat.agent_profile_context import (
@@ -169,6 +169,56 @@ def task_history(request: Request, limit: int = Query(25, ge=1, le=100),
                     "actors_included":False,"content_changes_included":False}
     except (sqlite3.Error,OSError,ValueError,TypeError):
         raise HTTPException(503, "Dauerhafter Taskverlauf nicht verfügbar")
+
+
+@router.get("/tasks/{task_id}/lease-events")
+def task_lease_events(
+    request: Request,
+    response: Response,
+    task_id: int = PathParam(..., ge=1, le=2_147_483_647),
+):
+    """Project durable acquire records for one current task in the paired workspace."""
+    authorize(request)
+    if request.query_params:
+        raise HTTPException(422, "Keine Abfrageparameter unterstützt")
+    response.headers["Cache-Control"] = "no-store"
+    events = []
+    try:
+        with closing(sqlite3.connect(BACH_DB.resolve(strict=True).as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+            if "claim_history_incarnation" not in columns:
+                exists = conn.execute("SELECT id FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if exists is None:
+                    raise HTTPException(404, {"code": "task_not_found"})
+            else:
+                task = conn.execute("SELECT claim_history_incarnation FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if task is None:
+                    raise HTTPException(404, {"code": "task_not_found"})
+                incarnation = task[0]
+                if incarnation is not None:
+                    if not isinstance(incarnation, str) or not re.fullmatch(r"[a-f0-9]{32}", incarnation):
+                        raise ValueError("invalid task history incarnation")
+                    rows = conn.execute(
+                        """SELECT id, json_extract(new_value, '$.acquired_at') AS occurred_at
+                           FROM task_history
+                           WHERE task_id=? AND action='lease_acquire' AND field_changed='lease'
+                             AND CASE WHEN length(new_value) <= 8192 AND json_valid(new_value)
+                                      THEN json_extract(new_value, '$.history_incarnation')=? END
+                           ORDER BY id DESC LIMIT 51""",
+                        (task_id, incarnation),
+                    )
+                    for event_id, occurred_at in rows:
+                        if (type(event_id) is not int or event_id < 1 or not isinstance(occurred_at, str)
+                                or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{6})?Z", occurred_at)):
+                            raise ValueError("invalid lease event")
+                        events.append({"id": event_id, "task_id": task_id, "action": "lease_acquire",
+                                       "occurred_at": occurred_at, "source": "task_history"})
+    except (sqlite3.Error, OSError, ValueError):
+        raise HTTPException(503, "Dauerhafte Lease-Quelle nicht verfügbar") from None
+    return {"schema": "bach.task-lease-events.v1", "task_id": task_id, "events": events[:50],
+            "has_more": len(events) > 50}
 
 
 def _resume_zettel(raw_messages, prompt):

@@ -975,7 +975,7 @@ class TaskLeaseClient:
             ):
                 raise LeaseProtocolError("Ungültiges Task-Ergebnislimit im Readback")
         return {key: value for key, value in data.items()
-                if key not in {"claim_id", "claim_request_id", "claim_task_version"}}
+                if key not in {"claim_id", "claim_request_id", "claim_task_version", "claim_history_incarnation"}}
 
     def observe_owned_task(self, task_id, *, lease_id, fence, task_version):
         """Read one current owned lease and its task without schema/claim writes.

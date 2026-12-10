@@ -121,6 +121,7 @@ LEASE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("claim_request_id", "TEXT"),
     ("claim_task_version", "TEXT"),
     ("claim_result_generation", "TEXT"),
+    ("claim_history_incarnation", "TEXT"),
     ("needs_split", "INTEGER NOT NULL DEFAULT 0"),
 )
 #: Spalten, die Release/Invalidierung leert; claim_fence bleibt als Hochwassermarke.
@@ -702,6 +703,7 @@ def _acquire_lease(conn: sqlite3.Connection, task_id: int, *, worker_id: str, ho
         issued = _fmt(now)
         expires = _fmt(now + timedelta(seconds=ttl))
         old_fence = int(row.get("claim_fence") or 0)
+        history_incarnation = row.get("claim_history_incarnation") or uuid.uuid4().hex
         cursor = conn.execute(
             """UPDATE tasks
                   SET status = 'in_progress', claim_id = ?, claimed_by = ?, claim_host = ?,
@@ -709,11 +711,13 @@ def _acquire_lease(conn: sqlite3.Connection, task_id: int, *, worker_id: str, ho
                       claim_fence = COALESCE(claim_fence, 0) + 1, claim_ttl_profile = ?,
                       claim_salt_ref = ?, claim_intent = ?, claim_request_id = ?, claim_task_version = ?,
                       claim_result_generation = ?,
+                      claim_history_incarnation = ?,
                       claimed_at = ?, updated_at = ?,
                       started_at = COALESCE(started_at, ?)
                 WHERE id = ? AND COALESCE(claim_fence, 0) = ? AND status = ?""",
             (lease_id, worker_id, host, issued, expires, issued, profile, _salt_ref(row.get("source")),
-             intent or None, request_id, version, result_generation, _local_naive(now), _local_naive(now), _local_naive(now),
+             intent or None, request_id, version, result_generation, history_incarnation,
+             _local_naive(now), _local_naive(now), _local_naive(now),
              task_id, old_fence, status),
         )
         if cursor.rowcount != 1:  # unter BEGIN IMMEDIATE nicht erwartbar; fail-closed
@@ -737,6 +741,7 @@ def _acquire_lease(conn: sqlite3.Connection, task_id: int, *, worker_id: str, ho
             "fence": old_fence + 1, "host": host, "ttl_profile": profile, "expires_at": expires,
             "requested_profile": (ttl_profile or cfg.default_profile).upper(),
             "took_over": state["kind"], "device": device,
+            "history_incarnation": history_incarnation, "acquired_at": issued,
         }, old_value=status)
         ack = _ack(conn, _row(conn, task_id) or {}, now)
         conn.commit()

@@ -350,6 +350,7 @@ async def get_task(task_id: int, _=Depends(verify_auth)):
         if not row:
             raise HTTPException(404, "Task nicht gefunden")
         result = dict(row)
+        result.pop("claim_history_incarnation", None)
         result.setdefault("result_max_chars", None)
         return result
     finally:
