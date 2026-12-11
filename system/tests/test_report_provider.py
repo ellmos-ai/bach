@@ -80,6 +80,43 @@ def _request_wire():
     }
 
 
+@pytest.mark.asyncio
+async def test_goal_source_binding_round_trips_and_requires_a_matching_prepared_echo():
+    from datetime import datetime, timedelta, timezone
+
+    original = _request_wire()
+    request = dict(original)
+    goal_source = {"source_ref": _SOURCE_REF, "source_revision": _SOURCE_REVISION}
+    request["goal_source"] = goal_source
+    with pytest.raises(ReportContractError, match="consent_request_digest_mismatch"):
+        ReportRequest.from_wire(request)
+    stable = {key: value for key, value in request.items() if key != "mode_consent"}
+    digest = hashlib.sha256(
+        json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    request["mode_consent"] = {**original["mode_consent"], "request_digest": digest}
+    assert ReportRequest.from_wire(original).to_wire() == original
+    assert ReportRequest.from_wire(request).to_wire() == request
+    with pytest.raises(ReportContractError, match="invalid_goal_source"):
+        ReportRequest.from_wire({**request, "goal_source": {**goal_source, "source_ref": "src_" + "a" * 48}})
+
+    async def prepare(incoming):
+        assert incoming == request
+        return {
+            "schema": SCHEMA, "run_id": "run_fixture", "status": "prepared", "preview_ref": "preview_fixture",
+            "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+            "request_digest": digest, "source_revision": _SOURCE_REVISION, "template_revision": _TEMPLATE_REVISION,
+            "source_count": 1, "reason_code": None, **echo,
+        }
+
+    echo = {}
+    adapter = ReportProviderAdapter(SimpleNamespace(prepare=prepare))
+    with pytest.raises(ReportContractError, match="goal_source_preview_mismatch"):
+        await adapter.prepare(request)
+    echo["goal_source"] = goal_source
+    assert (await adapter.prepare(request))["goal_source"] == goal_source
+
+
 def _watcher_wire(*, enabled=True, subject_refs=None):
     from datetime import datetime, timedelta, timezone
 

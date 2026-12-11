@@ -1801,7 +1801,10 @@ class ReportProviderAdapter:
         parsed = ReportRequest.from_wire(request)
         try:
             raw = await _resolve(self._provider.prepare(parsed.to_wire()))
-            return PreparedRun.from_wire(raw, expected_digest=parsed.digest).to_wire()
+            prepared = PreparedRun.from_wire(raw, expected_digest=parsed.digest)
+            if prepared.status == "prepared" and prepared.goal_source != parsed.goal_source:
+                raise ReportContractError("goal_source_preview_mismatch")
+            return prepared.to_wire()
         except ReportContractError:
             raise
         except Exception:
