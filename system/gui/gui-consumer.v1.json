@@ -5,8 +5,8 @@
   "status": "pinned_release",
   "source": {
     "repository": "open201miles/201miles-universal-gui",
-    "commit": "49bc03c6f7983e7e319628609064a92473fa7143",
-    "archive_sha256": "082cdb3fc0a445c2b01b4fe729aef2da3cc6c0eabd1dc46199f668da9f2d486e",
+    "commit": "225d8ba1c7dca03c1e7be674e17861db54ac3057",
+    "archive_sha256": "4acb87ee080c59cab491ce5fbf4ed84f8354bcc72eed865b820cd4146e32e291",
     "dist_manifest_schema": "ellmos-system-gui.dist.v1"
   },
   "required_backend_routes": [
@@ -15,7 +15,7 @@
     "/api/gui/capabilities"
   ],
   "installation_evidence": "Verify the served dist-manifest source_commit and every file hash against the pinned release artifact at deployment. A pin alone does not prove a live installation.",
-  "pinned_source_commit": "49bc03c6f7983e7e319628609064a92473fa7143",
-  "release_archive": "ellmos-system-gui-0.2.45-49bc03c6f798.zip",
-  "release_archive_sha256": "082cdb3fc0a445c2b01b4fe729aef2da3cc6c0eabd1dc46199f668da9f2d486e"
+  "pinned_source_commit": "225d8ba1c7dca03c1e7be674e17861db54ac3057",
+  "release_archive": "ellmos-system-gui-0.2.45-225d8ba1c7dc.zip",
+  "release_archive_sha256": "4acb87ee080c59cab491ce5fbf4ed84f8354bcc72eed865b820cd4146e32e291"
 }
