@@ -65,8 +65,8 @@ pyperclip>=1.9.0          # Clipboard access (prompt workflow)
 pyautogui>=0.9.54         # GUI automation (prompt session, ATI)
 
 # --- ellmos module cuts (Plan D extractions) ---
-# Assistant-Fachkerne (Nachrichten Welle 1, Notify Welle 3): privates Repo; auf Hosts als Klon + `pip install -e` bereitstellen
-assistant-core @ git+https://github.com/ellmos-ai/assistant-core.git@5b8ec5e689e25d0d342e44c68a4ba2024427b0be
+# Assistant-Fachkerne (Nachrichten Welle 1, Notify Welle 3): oeffentliches Repo open201miles/assistant-core (MIT)
+assistant-core @ git+https://github.com/open201miles/assistant-core.git@c522f79e3ee91d5b2f48d320b8cb35e5731155a0
 # Konten-Fachkern (Welle 2, D-20260903-003 = A): bank_accounts core (gui/server.py, hub/steuer.py CAMT import)
 accounts-core @ git+https://github.com/ellmos-ai/accounts-core.git@v0.1.1
 # Scheduler-Fachkern (TRANSFER-03, MODULRUECKTRANSFER Stufe 3): Provider-Seam hub/scheduler_provider.py;
