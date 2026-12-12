@@ -296,3 +296,78 @@ def test_review_candidates_rejects_unknown_schema_or_mismatched_intent(
     client = TaskLeaseClient(conn=mem_db)
     page = client._review_candidates(limit=10, offset=0)
     assert page["tasks"] == []
+
+
+def test_record_result_review_logs_failed_reconcile(mem_db, monkeypatch, caplog):
+    import logging
+    from types import SimpleNamespace
+
+    from hub._services import worker_result_review
+
+    class FakeConn:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    fake_conn = FakeConn()
+
+    def fake_record_review(conn, binding):
+        assert conn is fake_conn
+        return {"availability": "recorded", "task_id": 4599}
+
+    monkeypatch.setattr(worker_result_review, "record_review", fake_record_review)
+    client = TaskLeaseClient(conn=mem_db)
+    monkeypatch.setattr(client, "_get_local_connection", lambda: fake_conn)
+    client._conn = None
+
+    def boom(task_id):
+        raise RuntimeError("reconcile boom")
+
+    monkeypatch.setattr(client, "_reconcile_task_completion", boom)
+    binding = SimpleNamespace(_client=client, task_id=4599)
+
+    with caplog.at_level(logging.WARNING, logger="hub._services.task_lease_client"):
+        evidence = client._record_result_review(binding)
+
+    assert evidence == {"availability": "recorded", "task_id": 4599}
+    assert fake_conn.closed
+    assert any(
+        "4599" in rec.getMessage() and "Reconcile" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_record_result_review_reconciles_recorded_task(mem_db, monkeypatch):
+    from types import SimpleNamespace
+
+    from hub._services import worker_result_review
+
+    class FakeConn:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    fake_conn = FakeConn()
+    calls = []
+
+    def fake_record_review(conn, binding):
+        return {"availability": "recorded", "task_id": 4599}
+
+    monkeypatch.setattr(worker_result_review, "record_review", fake_record_review)
+    client = TaskLeaseClient(conn=mem_db)
+    monkeypatch.setattr(client, "_get_local_connection", lambda: fake_conn)
+    client._conn = None
+    monkeypatch.setattr(
+        client, "_reconcile_task_completion", lambda task_id: calls.append(task_id)
+    )
+    binding = SimpleNamespace(_client=client, task_id=4599)
+
+    evidence = client._record_result_review(binding)
+
+    assert evidence == {"availability": "recorded", "task_id": 4599}
+    assert calls == [4599]
+    assert fake_conn.closed
