@@ -428,12 +428,23 @@ def profile_backend_matches(profile_backend, backend, model=None):
     return actual == profile_backend and not local_endpoint
 
 
+def _loaded_fallback_resolver_module():
+    module = sys.modules.get("hub._services.chat.telegram_chat")
+    if module is not None:
+        return module
+    main_module = sys.modules.get("__main__")
+    spec = getattr(main_module, "__spec__", None) if main_module is not None else None
+    if getattr(spec, "name", None) == "hub._services.chat.telegram_chat":
+        return main_module
+    return None
+
+
 def resolve_fallback_backend(target):
     """Use an already-loaded BACH resolver; importing the connector starts side effects."""
     normalized = store._validated_model_fallbacks([target])[0]
     if normalized["backend"] in {"claude", "codex"}:
         raise RuntimeError("fallback_cli_backend_unsupported")
-    module = sys.modules.get("hub._services.chat.telegram_chat")
+    module = _loaded_fallback_resolver_module()
     factory = getattr(module, "_get_or_create_backend", None) if module is not None else None
     if not callable(factory):
         # This is unavailable runtime state, not an invalid caller type.

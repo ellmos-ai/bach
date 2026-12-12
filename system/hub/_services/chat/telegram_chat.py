@@ -10637,4 +10637,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("hub._services.chat.telegram_chat", sys.modules[__name__])
     raise SystemExit(main())
