@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-BACH Unified System Tray
+mile201 Unified System Tray
 
-Cross-platform (macOS/Windows/Linux) System Tray für das BACH OS.
+Cross-platform (macOS/Windows/Linux) System Tray für mile201.
 Steuert: Chat-Backend, Services, Prompts (PromptBoard), Idle Worker.
 
 Voraussetzungen:
@@ -94,7 +94,7 @@ DEFAULT_PROMPTS = {
         "Nächste Aufgabe": "Was ist die wichtigste Aufgabe die ich als nächstes erledigen sollte?",
     },
     "System": {
-        "Systemstatus": "Gib einen Überblick über den aktuellen BACH-Systemstatus",
+        "Systemstatus": "Gib einen Überblick über den aktuellen mile201-Systemstatus",
         "Wartungscheck": "Führe einen Wartungscheck durch: DB-Größe, Logs, offene Issues",
         "Übersetzungen prüfen": "Prüfe die Qualität der Übersetzungen in der Datenbank und berichte Probleme",
     },
@@ -108,6 +108,33 @@ DEFAULT_PROMPTS = {
 PROMPTBOARD_LIBRARY_ENV = "BACH_PROMPTBOARD_LIBRARY"
 PROMPTBOARD_APP_ENV = "BACH_PROMPTBOARD_APP"
 TRAY_LOCK_FILE = Path.home() / ".bach" / "chat_tray.lock"
+MILE201_TRAY_LOCK_FILE = Path.home() / ".bach" / "mile201_tray.lock"
+MILE201_LOGO_PATH = Path(__file__).resolve().parent / "mile201_logo.png"
+
+
+def _normalize_brand(brand: str | None) -> str:
+    """Normalize an optional tray brand identifier."""
+    return (brand or "mile201").strip().lower()
+
+
+def is_legacy_brand(brand: str | None) -> bool:
+    """Return True when the normalized tray brand uses the legacy mile200/bach identity."""
+    return _normalize_brand(brand) in ("mile200", "bach")
+
+
+def is_mile201_brand(brand: str | None) -> bool:
+    """Return True only when the normalized tray brand uses the mile201 identity."""
+    return _normalize_brand(brand) in ("mile201", "ocean")
+
+
+def resolve_tray_lock_file(brand: str | None) -> Path:
+    """Resolve the single-instance lock file, isolating legacy bach/mile200 from mile201."""
+    norm = _normalize_brand(brand)
+    if norm in ("bach", "mile200"):
+        return TRAY_LOCK_FILE
+    if norm in ("mile201", "ocean"):
+        return MILE201_TRAY_LOCK_FILE
+    return Path.home() / ".bach" / f"{norm}_tray.lock"
 
 
 def _is_terminal_parked(task) -> bool:
@@ -251,7 +278,7 @@ def get_tray_device_token() -> str:
         return ""
 
 
-class BACHTray:
+class Mile201Tray:
 
     POLL_INTERVAL = 5
     IDLE_THRESHOLD = 1  # Always-On prüft direkt; kein Leerlauf- oder Sitzungsfenster
@@ -260,8 +287,8 @@ class BACHTray:
 
     def __init__(self, host="127.0.0.1", port=8081, gui_port=8000,
                  ollama_host="127.0.0.1", remote=False,
-                 activity_url=None, gui_url=None, brand="bach", execution_state_path=None):
-        self.brand = (brand or "bach").lower()
+                 activity_url=None, gui_url=None, brand="mile201", execution_state_path=None):
+        self.brand = (brand or "mile201").lower()
         self.host = host
         self.port = port
         self.remote = remote
@@ -445,7 +472,7 @@ class BACHTray:
                     and isinstance(holder, str)
                     and re.fullmatch(r"worker-[0-9a-f]{32}@[A-Za-z0-9][A-Za-z0-9._-]{0,63}", holder)):
                 safe["lease_worker_id"] = holder
-        provider_request = BACHTray._safe_provider_request(
+        provider_request = Mile201Tray._safe_provider_request(
             execution.get("provider_request"),
             generation=safe.get("generation"),
             execution_state=safe["state"],
@@ -682,7 +709,7 @@ class BACHTray:
                 self._notify_error("Dauerstart konnte nicht bestätigt werden")
                 return
             if self.icon:
-                self.icon.notify("Dauerstart geändert", "BACH Worker")
+                self.icon.notify("Dauerstart geändert", "mile201 Worker")
             self._refresh()
             self._update_icon()
         return action
@@ -934,7 +961,7 @@ class BACHTray:
                 db_prompts = {}
                 fav_prompts = {}
                 for name, text, category, tags in cursor.fetchall():
-                    cat = (category.strip() if category and category.strip() else "BACH")
+                    cat = (category.strip() if category and category.strip() else "mile201")
                     name_str = str(name).strip()
                     text_str = str(text).strip()
                     db_prompts.setdefault(cat, {})[name_str] = text_str
@@ -1001,7 +1028,7 @@ class BACHTray:
         if self.icon:
             fav_count = len(self.favorite_prompts)
             total_count = sum(len(p) for p in self.prompts.values())
-            self.icon.notify(f"{fav_count} Favoriten, {total_count} Prompts geladen", "BACH Prompts")
+            self.icon.notify(f"{fav_count} Favoriten, {total_count} Prompts geladen", "mile201 Prompts")
             self._update_icon()
 
     def _reload_modular_status(self):
@@ -1039,7 +1066,7 @@ class BACHTray:
                         names += "..."
                     self.icon.notify(
                         f"{count} Modul-Update(s) verfügbar: {names}",
-                        "BACH Modul-Manager"
+                        "mile201 Modul-Manager"
                     )
                     self.icon.menu = self._build_menu()
         except Exception:
@@ -1055,12 +1082,12 @@ class BACHTray:
             if self.icon:
                 self.icon.menu = self._build_menu()
                 if ok:
-                    self.icon.notify("Alle Module erfolgreich aktualisiert und hot-wired!", "BACH Modul-Manager")
+                    self.icon.notify("Alle Module erfolgreich aktualisiert und hot-wired!", "mile201 Modul-Manager")
                 else:
-                    self.icon.notify(f"Update-Fehler: {msg}", "BACH Modul-Manager")
+                    self.icon.notify(f"Update-Fehler: {msg}", "mile201 Modul-Manager")
         except Exception as exc:
             if self.icon:
-                self.icon.notify(f"Update-Fehler: {exc}", "BACH Modul-Manager")
+                self.icon.notify(f"Update-Fehler: {exc}", "mile201 Modul-Manager")
 
     def _manual_check_module_updates(self, icon=None, item=None):
         self._check_module_updates(force=True)
@@ -1068,9 +1095,9 @@ class BACHTray:
             self.icon.menu = self._build_menu()
             if self.module_updates.get("has_updates"):
                 c = self.module_updates["count"]
-                self.icon.notify(f"{c} Modul-Update(s) verfügbar!", "BACH Modul-Manager")
+                self.icon.notify(f"{c} Modul-Update(s) verfügbar!", "mile201 Modul-Manager")
             else:
-                self.icon.notify("Alle Module sind auf dem aktuellen Stand.", "BACH Modul-Manager")
+                self.icon.notify("Alle Module sind auf dem aktuellen Stand.", "mile201 Modul-Manager")
 
     def _trigger_modules_sync(self, icon=None, item=None):
         try:
@@ -1080,7 +1107,7 @@ class BACHTray:
             self._check_module_updates(force=True)
             if self.icon:
                 self.icon.menu = self._build_menu()
-                self.icon.notify(f"Module synchronisiert ({self.modular_standalone_count}/{len(self.modular_status)} aktiv)", "BACH Module")
+                self.icon.notify(f"Module synchronisiert ({self.modular_standalone_count}/{len(self.modular_status)} aktiv)", "mile201 Module")
         except Exception:
             pass
 
@@ -1099,7 +1126,7 @@ class BACHTray:
         else:
             items.append(pystray.MenuItem("📦 Auf Modul-Updates prüfen", self._manual_check_module_updates))
 
-        items.append(pystray.MenuItem("🔄 Modul-Sync ausführen (bach update modules --sync)", self._trigger_modules_sync))
+        items.append(pystray.MenuItem("🔄 Modul-Sync ausführen (mile201)", self._trigger_modules_sync))
         items.append(pystray.Menu.SEPARATOR)
         if self.modular_status:
             for mod_name, info in sorted(self.modular_status.items()):
@@ -1156,7 +1183,7 @@ class BACHTray:
                 subprocess.run(["xclip", "-selection", "clipboard"],
                                input=text.encode("utf-8"), check=False)
             if notify and self.icon:
-                self.icon.notify("In Zwischenablage kopiert", "BACH Prompt")
+                self.icon.notify("In Zwischenablage kopiert", "mile201 Prompt")
         except FileNotFoundError:
             pass
 
@@ -1189,10 +1216,10 @@ class BACHTray:
                 try:
                     self._simulate_paste()
                     if self.icon:
-                        self.icon.notify("Prompt direkt eingefügt!", "BACH Quick-Insert")
+                        self.icon.notify("Prompt direkt eingefügt!", "mile201 Quick-Insert")
                 except Exception:
                     if self.icon:
-                        self.icon.notify("In Zwischenablage kopiert (Strg+V)", "BACH Quick-Insert")
+                        self.icon.notify("In Zwischenablage kopiert (Strg+V)", "mile201 Quick-Insert")
             threading.Thread(target=do_paste, daemon=True).start()
         return action
 
@@ -1205,12 +1232,12 @@ class BACHTray:
         if not self.icon:
             return
         if result and result.get("ok"):
-            self.icon.notify(answer, "BACH Antwort")
+            self.icon.notify(answer, "mile201 Antwort")
         else:
             # Ein gefangener Backend-Fehler liefert seit T-20260906-743610852
             # ok=False, traegt die Ursache aber im Antworttext. Die anzeigen,
             # statt sie gegen ein nacktes "fehlgeschlagen" zu tauschen.
-            self.icon.notify(answer or "Senden fehlgeschlagen", "BACH Fehler")
+            self.icon.notify(answer or "Senden fehlgeschlagen", "mile201 Fehler")
 
     def _make_prompt_copy_action(self, text):
         def action(*_):
@@ -1228,7 +1255,7 @@ class BACHTray:
             import webbrowser
             webbrowser.open(f"{self.gui_url}/chat")
             if self.icon:
-                self.icon.notify("Prompt kopiert & Chat geöffnet", "BACH Prompt")
+                self.icon.notify("Prompt kopiert & Chat geöffnet", "mile201 Prompt")
         return action
 
     # --- Idle Worker ---
@@ -1315,23 +1342,30 @@ class BACHTray:
     # --- Icons ---
 
     def _make_icon(self, color):
+        brand = _normalize_brand(getattr(self, "brand", "mile201"))
+        if is_mile201_brand(brand) and MILE201_LOGO_PATH.is_file():
+            try:
+                resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
+                base_img = Image.open(MILE201_LOGO_PATH).convert("RGBA").resize((64, 64), resampling)
+                draw = ImageDraw.Draw(base_img)
+                draw.ellipse([40, 40, 61, 61], fill=color, outline=(12, 18, 28, 255), width=2)
+                return base_img
+            except Exception:
+                pass
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
         draw.rounded_rectangle([4, 4, 60, 60], radius=12, fill=color)
+        badge = "200" if is_legacy_brand(brand) else "201"
         try:
             if sys.platform == "darwin":
-                font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 32)
+                font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 22)
             elif sys.platform == "win32":
-                font = ImageFont.truetype("arial", 32)
+                font = ImageFont.truetype("arial", 22)
             else:
-                font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 32)
-            letter = "O" if getattr(self, "brand", "bach") == "ocean" else "B"
-            offset_x = 13 if letter == "O" else 14
-            draw.text((offset_x, 10), letter, fill="white", font=font)
+                font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 22)
+            draw.text((12, 18), badge, fill="white", font=font)
         except OSError:
-            letter = "O" if getattr(self, "brand", "bach") == "ocean" else "B"
-            offset_x = 14 if letter == "O" else 16
-            draw.text((offset_x, 14), letter, fill="white")
+            draw.text((16, 22), badge, fill="white")
         return img
 
     @property
@@ -1355,7 +1389,7 @@ class BACHTray:
             self._api("POST", "/api/worker/toggle", body={"worker_id": WORKER_ID})
         except Exception as e:
             if self.icon:
-                self.icon.notify(f"Worker-Signal fehlgeschlagen: {e}", "BACH System")
+                self.icon.notify(f"Worker-Signal fehlgeschlagen: {e}", "mile201 System")
         self._refresh()
         self._update_icon()
 
@@ -1822,7 +1856,7 @@ class BACHTray:
         if app_path:
             prompt_items.append(pystray.MenuItem("PromptBoard App öffnen", self._open_promptboard))
         prompt_items.append(pystray.MenuItem("Prompt-Bibliothek (Web) öffnen", self._open_prompt_library))
-        prompt_items.append(pystray.MenuItem("PromptBoard in BACH importieren", self._import_promptboard_action))
+        prompt_items.append(pystray.MenuItem("PromptBoard in mile201 importieren", self._import_promptboard_action))
         prompt_items.append(pystray.MenuItem("Prompts nach PromptBoard exportieren", self._export_promptboard_action))
         prompt_items.append(pystray.MenuItem("🔄 PromptBoard Zwei-Wege-Sync", self._sync_promptboard_action))
         prompt_items.append(pystray.MenuItem("⭐ Favoriten synchronisieren", self._sync_favorites_action))
@@ -1881,9 +1915,11 @@ class BACHTray:
         items.append(pystray.Menu.SEPARATOR)
 
         # ── Zugangswege ──
-        gui_label = "Ocean Dashboard" if getattr(self, "brand", "bach") == "ocean" else "GUI Dashboard"
+        brand = getattr(self, "brand", "mile201")
+        is_legacy = is_legacy_brand(brand)
+        gui_label = "mile200 Dashboard" if is_legacy else "mile201 Dashboard"
         items.append(pystray.MenuItem(gui_label, self._open_gui, default=True))
-        chat_label = "Ocean Chat" if getattr(self, "brand", "bach") == "ocean" else "Buddha Chat"
+        chat_label = "mile200 Chat" if is_legacy else "mile201 Chat"
         quick_items = [
             pystray.MenuItem(f"💬 {chat_label}", self._open_webchat),
             pystray.MenuItem("🎙️ ELLMOS Talk (Live-Stimme)", self._open_talk),
@@ -1940,7 +1976,7 @@ class BACHTray:
 
     def _notify_error(self, action_name):
         if self.icon:
-            self.icon.notify(f"{action_name} fehlgeschlagen", "BACH")
+            self.icon.notify(f"{action_name} fehlgeschlagen", "mile201")
 
     def _make_backend_action(self, name):
         def action(*_):
@@ -2006,7 +2042,7 @@ class BACHTray:
         self._update_icon()
         if self.icon:
             label = "Ollama (Chat & Worker)" if pref == "ollama" else "Rechenjobs (Compute)"
-            self.icon.notify(f"Fackel: {label} bevorzugt", "BACH")
+            self.icon.notify(f"Fackel: {label} bevorzugt", "mile201")
 
     def _toggle_idle(self, *_):
         # Compatibility callback: the tray and GUI both change the persistent
@@ -2095,7 +2131,7 @@ class BACHTray:
         self._refresh()
         self._update_icon()
         if self.icon:
-            self.icon.notify("Modell & RAM für externe Prozesse freigegeben", "BACH")
+            self.icon.notify("Modell & RAM für externe Prozesse freigegeben", "mile201")
 
     def _make_slot_model_action(self, slot_id, model):
         def action(*_):
@@ -2167,7 +2203,7 @@ class BACHTray:
             if res is None or res.get("error"):
                 self._notify_error(f"Worker {worker_id} Start")
             elif self.icon:
-                self.icon.notify(f"Worker {worker_id} gestartet", "BACH Worker")
+                self.icon.notify(f"Worker {worker_id} gestartet", "mile201 Worker")
             self._refresh()
             self._update_icon()
         return action
@@ -2188,7 +2224,7 @@ class BACHTray:
             if res is None or res.get("error"):
                 self._notify_error(f"Worker {worker_id} Löschen")
             elif self.icon:
-                self.icon.notify(f"Worker {worker_id} gelöscht", "BACH Worker")
+                self.icon.notify(f"Worker {worker_id} gelöscht", "mile201 Worker")
             self._refresh()
             self._update_icon()
         return action
@@ -2211,7 +2247,7 @@ class BACHTray:
         app_path = self._promptboard_app_path()
         if not app_path:
             if self.icon:
-                self.icon.notify("PromptBoard-App nicht gefunden", "BACH PromptBoard")
+                self.icon.notify("PromptBoard-App nicht gefunden", "mile201 PromptBoard")
             return
         try:
             if sys.platform == "win32" and app_path.suffix.lower() in {".bat", ".msix", ".exe"}:
@@ -2230,7 +2266,7 @@ class BACHTray:
                 )
         except OSError:
             if self.icon:
-                self.icon.notify("PromptBoard-Start fehlgeschlagen", "BACH PromptBoard")
+                self.icon.notify("PromptBoard-Start fehlgeschlagen", "mile201 PromptBoard")
 
     def _import_promptboard_action(self, *_):
         """Imports prompts from PromptBoard library.json into BACH DB."""
@@ -2244,13 +2280,13 @@ class BACHTray:
             if self.icon:
                 self.icon.notify(
                     f"PromptBoard-Import: {imported} neu, {skipped} bestehend.",
-                    "BACH PromptBoard"
+                    "mile201 PromptBoard"
                 )
             self.prompts = self._load_prompts()
             self._update_icon()
         except Exception as e:
             if self.icon:
-                self.icon.notify(f"Import fehlgeschlagen: {e}", "BACH PromptBoard")
+                self.icon.notify(f"Import fehlgeschlagen: {e}", "mile201 PromptBoard")
 
     def _export_promptboard_action(self, *_):
         """Exports prompts from BACH DB into PromptBoard library.json."""
@@ -2265,13 +2301,13 @@ class BACHTray:
             if self.icon:
                 self.icon.notify(
                     f"PromptBoard-Export: {exported} neu, {updated} aktualisiert ({total} gesamt).",
-                    "BACH PromptBoard"
+                    "mile201 PromptBoard"
                 )
             self.prompts = self._load_prompts()
             self._update_icon()
         except Exception as e:
             if self.icon:
-                self.icon.notify(f"Export fehlgeschlagen: {e}", "BACH PromptBoard")
+                self.icon.notify(f"Export fehlgeschlagen: {e}", "mile201 PromptBoard")
 
     def _sync_promptboard_action(self, *_):
         """Bidirectionally synchronizes prompts between PromptBoard library.json and BACH DB."""
@@ -2289,13 +2325,13 @@ class BACHTray:
                 self.icon.notify(
                     f"PromptBoard Zwei-Wege-Sync: {imported} importiert, {exported} exportiert, "
                     f"{updated_bach + updated_pb} aktualisiert ({total} gesamt).",
-                    "BACH PromptBoard"
+                    "mile201 PromptBoard"
                 )
             self.prompts = self._load_prompts()
             self._update_icon()
         except Exception as e:
             if self.icon:
-                self.icon.notify(f"Sync fehlgeschlagen: {e}", "BACH PromptBoard")
+                self.icon.notify(f"Sync fehlgeschlagen: {e}", "mile201 PromptBoard")
 
     def _sync_favorites_action(self, *_):
         """Synchronizes PromptBoard library and updates favorite prompts in tray."""
@@ -2304,7 +2340,7 @@ class BACHTray:
         if self.icon:
             self.icon.notify(
                 f"Favoriten abgeglichen ({len(self.favorite_prompts)} aktiv).",
-                "BACH Favoriten"
+                "mile201 Favoriten"
             )
 
     def _record_audio_prompt_action(self, *_):
@@ -2317,17 +2353,17 @@ class BACHTray:
                 stt_ok, engine = voice.stt.available()
                 if not stt_ok:
                     if self.icon:
-                        self.icon.notify("Kein STT-Modul (Whisper/Vosk) installiert. Öffne Talk Web-GUI...", "BACH Sprach-Prompt")
+                        self.icon.notify("Kein STT-Modul (Whisper/Vosk) installiert. Öffne Talk Web-GUI...", "mile201 Sprach-Prompt")
                     import webbrowser
                     webbrowser.open(f"{self.gui_url}/talk")
                     return
                 if self.icon:
-                    self.icon.notify(f"STT aktiv ({engine}). Öffne Spracheingabe im Chat...", "BACH Sprach-Prompt")
+                    self.icon.notify(f"STT aktiv ({engine}). Öffne Spracheingabe im Chat...", "mile201 Sprach-Prompt")
                 import webbrowser
                 webbrowser.open(f"{self.gui_url}/chat?voice=1")
             except Exception as e:
                 if self.icon:
-                    self.icon.notify(f"Sprach-Interface: Öffne Talk ({e})...", "BACH Sprach-Prompt")
+                    self.icon.notify(f"Sprach-Interface: Öffne Talk ({e})...", "mile201 Sprach-Prompt")
                 import webbrowser
                 webbrowser.open(f"{self.gui_url}/talk")
 
@@ -2391,8 +2427,9 @@ class BACHTray:
 
     def run(self):
         self._refresh()
-        app_name = f"{self.brand}-system" if hasattr(self, "brand") else "bach-system"
-        app_title = "Open Ocean" if getattr(self, "brand", "bach") == "ocean" else "BACH System"
+        brand = _normalize_brand(getattr(self, "brand", "mile201"))
+        app_name = f"{brand}-system" if hasattr(self, "brand") else "mile201-system"
+        app_title = "mile200 System" if is_legacy_brand(brand) else "mile201"
         self.icon = pystray.Icon(
             app_name,
             self._icon_image,
@@ -2406,8 +2443,11 @@ class BACHTray:
         self.icon.run(setup=mark_tray_ready)
 
 
+BACHTray = Mile201Tray
+
+
 def main():
-    parser = argparse.ArgumentParser(description="BACH Unified System Tray")
+    parser = argparse.ArgumentParser(description="mile201 Unified System Tray")
     parser.add_argument("--host", default="127.0.0.1", help="Control API Host")
     parser.add_argument("--port", type=int, default=8081, help="Control API Port")
     parser.add_argument("--gui-port", type=int, default=8000, help="Web-GUI Port")
@@ -2415,7 +2455,12 @@ def main():
     parser.add_argument("--gui-url", default=None, help="Konfigurierbare GUI-URL")
     parser.add_argument("--ollama-host", default="127.0.0.1", help="Ollama Host")
     parser.add_argument("--remote", action="store_true", help="Remote-Client ohne lokale Schreib-Fallbacks")
-    parser.add_argument("--brand", default="bach", choices=["bach", "ocean"], help="System tray branding (bach oder ocean)")
+    parser.add_argument(
+        "--brand",
+        default="mile201",
+        choices=["mile201", "mile200", "bach", "ocean"],
+        help="System tray branding (mile201, mile200, bach oder ocean)",
+    )
     parser.add_argument(
         "--smoke-promptboard",
         action="store_true",
@@ -2428,10 +2473,10 @@ def main():
     )
     args = parser.parse_args()
 
-    tray = BACHTray(host=args.host, port=args.port, gui_port=args.gui_port,
-                    ollama_host=args.ollama_host, remote=args.remote,
-                    activity_url=args.activity_url, gui_url=args.gui_url,
-                    brand=args.brand)
+    tray = Mile201Tray(host=args.host, port=args.port, gui_port=args.gui_port,
+                       ollama_host=args.ollama_host, remote=args.remote,
+                       activity_url=args.activity_url, gui_url=args.gui_url,
+                       brand=args.brand)
     if args.smoke_promptboard:
         print(json.dumps(tray.promptboard_smoke_snapshot(), ensure_ascii=False, indent=2))
         return
@@ -2439,10 +2484,10 @@ def main():
         tray._check_module_updates(force=True)
         print(json.dumps(tray.modular_status_smoke_snapshot(), ensure_ascii=False, indent=2))
         return
-    lock_file = Path.home() / ".bach" / f"{args.brand}_tray.lock" if args.brand != "bach" else TRAY_LOCK_FILE
+    lock_file = resolve_tray_lock_file(args.brand)
     lock = acquire_single_instance_lock(lock_file)
     if lock is None:
-        print(f"BACH Tray ({args.brand}) läuft bereits (Single-Instance-Lock: {lock_file}).", file=sys.stderr)
+        print(f"mile201 Tray ({args.brand}) läuft bereits (Single-Instance-Lock: {lock_file}).", file=sys.stderr)
         sys.exit(3)
     tray._instance_lock = lock  # keep the OS lock alive for the tray's lifetime
     tray.run()
