@@ -1102,3 +1102,27 @@ def test_ocean_receipt_host_binding_drops_only_mdns_local_suffix(tmp_path, monke
     loaded = cp._ocean_receipt_workspace(config, sources)
     assert (loaded is not None) is accepted
     assert cp.os_host_id() == ("Name" if accepted else None)
+
+
+def test_only_the_public_roshambo_archive_is_projected_as_a_separate_link(tmp_path):
+    archive = "https://github.com/ellmos-ai/roshambo"
+    primary = "https://github.com/example-fixture/private-continuation"
+    path = tmp_path / "ai" / ".MODULES" / "modules.catalog.json"
+    module = {"id": "roshambo", "visibility": "private", "source_of_truth": {"repository": primary}}
+    config = cp.CatalogConfig(ai_root=tmp_path / "ai")
+
+    def projected(*modules):
+        _write(path, {"modules": modules})
+        return cp.observe(kind="module", config=config, host="FIXTURE")["items"]
+
+    baseline, = projected(module)
+    accepted, other = projected(
+        {**module, "public_archive_url": archive},
+        {**module, "id": "other-fixture", "public_archive_url": archive},
+    )
+    assert accepted == {**baseline, "public_archive_url": archive}
+    assert accepted["visibility"] == "private"
+    assert accepted["repository"] == primary
+    assert "public_archive_url" not in other
+    rejected, = projected({**module, "public_archive_url": primary})
+    assert rejected == baseline

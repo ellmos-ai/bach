@@ -515,6 +515,9 @@ def _modules(config, sources, repo_git, local_host):
                      visibility=_text(module.get("visibility"), 80), repository=_text(sot.get("repository"), 300),
                      provides=_strings(module.get("provides")), requires=_strings(module.get("requires")),
                      optional=_strings(module.get("optional")))
+        # Only the verified public competition archive is eligible for this separate link.
+        if module["id"] == "roshambo" and module.get("public_archive_url") == "https://github.com/ellmos-ai/roshambo":
+            item["public_archive_url"] = module["public_archive_url"]
         item["aliases"] = sorted({display, *_strings(module.get("repo_aliases"))} - {None, module["id"]})
         item["pin"]["commit"] = _text(module.get("commit_sha"), 80)
         item["relations"] = (
