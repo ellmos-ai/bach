@@ -586,7 +586,8 @@ jobs:
           "$RUNNER_TEMP/bound-worker-git-venv/bin/python" -B -m pytest -q -rA -p no:cacheprovider --timeout=120 \
             --basetemp="$RUNNER_TEMP/bound-worker-git-tests" \
             --junitxml="$RUNNER_TEMP/bound-worker-git.xml" \
-            system/tests/test_bound_worker_git.py
+            system/tests/test_bound_worker_git.py \
+            system/tests/test_worker_repo_root_switch.py
       - name: Require the complete bound Git scope without skips
         shell: bash
         run: |

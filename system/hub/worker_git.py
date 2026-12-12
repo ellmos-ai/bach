@@ -10,7 +10,8 @@ Implementiert:
    Bei Abbruch/WIP: Sichert Stand als lokalen [WIP]-Commit, nie gepusht.
 3. cleanup_task_worktree(task_id): Entfernt Worktree sauber.
 4. is_live_path_blocked(path): Schützt den Live-Ordner ~/services/bach vor
-   Schreibzugriffen außerhalb von bach-worktrees/.
+   Schreibzugriffen außerhalb von bach-worktrees/ (mit BACH_WORKER_REPO_ROOT
+   zusätzlich den Ordner des laufenden Codes).
 5. Schutz vor unberechtigtem Task-Abschluss ohne PR bei vorhandenen Codeänderungen.
 """
 from __future__ import annotations
@@ -779,11 +780,38 @@ def get_worktrees_dir() -> Path:
     return DEFAULT_WORKTREES_DIR.expanduser().resolve()
 
 
-def get_live_repo_root() -> Path:
+WORKER_REPO_ROOT_ENV = "BACH_WORKER_REPO_ROOT"
+
+
+def _code_location_root() -> Path:
+    return Path(__file__).resolve().parents[2].expanduser().resolve()
+
+
+def _running_code_root() -> Path:
     env_root = os.environ.get("BACH_ROOT")
     if env_root:
         return Path(env_root).expanduser().resolve()
-    return Path(__file__).resolve().parents[2].expanduser().resolve()
+    return _code_location_root()
+
+
+def get_live_repo_root() -> Path:
+    """Canonical Git repository of the workers.
+
+    Default: BACH_ROOT, else the folder the code runs from. A control service
+    running from a pinned source export (no .git) names its canonical worker
+    repository with BACH_WORKER_REPO_ROOT instead; BACH_ROOT keeps its other
+    readers. A set but unusable value (empty, relative, not a real directory,
+    a link) raises and never falls back to the running code.
+    """
+    raw = os.environ.get(WORKER_REPO_ROOT_ENV)
+    if raw is None:
+        return _running_code_root()
+    path = Path(raw).expanduser()
+    if not path.is_absolute() or path.is_symlink() or not path.is_dir():
+        raise RuntimeError(
+            f"{WORKER_REPO_ROOT_ENV} ist gesetzt, zeigt aber nicht auf ein "
+            "absolutes, echtes Verzeichnis")
+    return path.resolve(strict=True)
 
 
 def _resolve(p: str | Path) -> Path:
@@ -812,8 +840,14 @@ def is_live_path_blocked(path: str | Path) -> Optional[str]:
     if _is_under(resolved, worktrees_root):
         return None
 
-    live_root = get_live_repo_root()
-    if _is_under(resolved, live_root):
+    try:
+        live_roots = [get_live_repo_root()]
+    except RuntimeError as exc:  # unusable BACH_WORKER_REPO_ROOT: block, never guess
+        return str(exc)
+    if os.environ.get(WORKER_REPO_ROOT_ENV) is not None:
+        # Canonical repo and running code are different folders now: protect both.
+        live_roots += [_running_code_root(), _code_location_root()]
+    if any(_is_under(resolved, root) for root in live_roots):
         return "Nutze start_task_worktree()"
 
     return None
