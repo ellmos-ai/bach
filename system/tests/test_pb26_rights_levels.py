@@ -239,8 +239,13 @@ def test_execute_command_environment_hardening(tmp_path, monkeypatch):
         "GIT_ASKPASS": "/bin/echo",
         "SSH_ASKPASS": "/bin/echo",
         "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
+        # service-only: it outranks BACH_ROOT, so a child (a worker check run) must not inherit it
+        "BACH_WORKER_REPO_ROOT": str(tmp_path / "service-repo"),
+        "BACH_ROOT": str(tmp_path / "bach-root"),
     }
     hardened = worker_write_guard.build_execute_command_env(synthetic_env)
+    assert "BACH_WORKER_REPO_ROOT" not in hardened
+    assert hardened["BACH_ROOT"] == str(tmp_path / "bach-root")
 
     for removed in (
         "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
@@ -266,6 +271,7 @@ def test_execute_command_environment_hardening(tmp_path, monkeypatch):
     check_env, _, _ = worker_write_guard._worker_check_environment(tmp_path, environ=synthetic_env)
     assert "GITHUB_TOKEN" not in check_env
     assert "OPENAI_API_KEY" not in check_env
+    assert "BACH_WORKER_REPO_ROOT" not in check_env
     assert check_env["GIT_TERMINAL_PROMPT"] == "0"
     assert check_env["GIT_CONFIG_KEY_0"] == "credential.helper"
 
