@@ -927,9 +927,18 @@ def _authorized_file_mutation_paths(source, destination, worker_task_binding=Non
         ) from None
 
 
-def _live_write_denial(*paths) -> Optional[ToolErrorText]:
-    """Denial if a path lies in a live BACH folder: the guard of write_file/edit_file."""
+def _live_write_denial(*paths, worker_task_binding=None) -> Optional[ToolErrorText]:
+    """Denial if a path lies in a live BACH folder: the guard of write_file/edit_file.
+
+    A relative path resolves against the process cwd here. A bound worker means its
+    task tree (worker_write_guard), and the worker host runs inside the live folder
+    (launchd: cd ~/services/bach/system). So for a bound worker only absolute paths
+    are judged here; the bound tools ask again with the paths their authorization
+    returned (T-20261213-922813018).
+    """
     from hub.worker_git import is_live_path_blocked
+    if worker_task_binding is not None:
+        paths = [p for p in paths if os.path.isabs(os.path.expanduser(p))]
     if any(is_live_path_blocked(p) for p in paths):
         return _tool_policy_denial("path_not_authorized", "BLOCKIERT: Schreibpfad ist nicht freigegeben.")
     return None
@@ -2143,8 +2152,7 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             c = args.get("content", "")
             if not p:
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Ein gültiger Pfad ist erforderlich.")
-            from hub.worker_git import is_live_path_blocked
-            if err := is_live_path_blocked(p):
+            if _live_write_denial(p, worker_task_binding=worker_task_binding):
                 return _tool_policy_denial("write_path_denied", "BLOCKIERT: Schreibpfad nicht freigegeben.")
             if worker_task_binding is not None:
                 from hub._services.chat.worker_write_guard import authorize_mutation
@@ -2154,6 +2162,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                     authorize_mutation(worker_task_binding, paths=(target_file.parent,))
                 except Exception as e:
                     return _tool_policy_denial("write_path_denied", "BLOCKIERT: Task-Schreibpfad nicht bestätigt.")
+                if _live_write_denial(p):  # the task-tree path
+                    return _tool_policy_denial("write_path_denied", "BLOCKIERT: Schreibpfad nicht freigegeben.")
             try:
                 Path(p).parent.mkdir(parents=True, exist_ok=True)
             except Exception:  # noqa: BLE001 -- Filesystem operation may have started; report a bounded unknown effect.
@@ -2845,9 +2855,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             new_text = args.get("new_text", "")
             if not p or not old_text:
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Pfad und Suchtext sind erforderlich.")
-            from hub.worker_git import is_live_path_blocked
-            if is_live_path_blocked(p):
-                return _tool_policy_denial("path_not_authorized", "BLOCKIERT: Schreibpfad ist nicht freigegeben.")
+            if denial := _live_write_denial(p, worker_task_binding=worker_task_binding):
+                return denial
             if is_safe_write_path(p, mode):
                 if mode == "plan":
                     return _tool_policy_denial("mode_not_authorized", "BLOCKIERT: Schreibzugriff ist im Planmodus nicht freigegeben.")
@@ -2859,6 +2868,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                     p = str(target_file)
                 except Exception:  # noqa: BLE001 -- Path authorization uncertainty must remain denied.
                     return _tool_policy_denial("write_path_denied", "BLOCKIERT: Task-Schreibpfad nicht bestätigt.")
+                if denial := _live_write_denial(p):
+                    return denial
             try:
                 content = Path(p).read_text(encoding="utf-8")
             except FileNotFoundError:
@@ -2891,7 +2902,7 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Quelle und Ziel müssen gültige Pfadtexte sein.")
             if chr(0) in src or chr(0) in dst:
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Quelle oder Ziel enthält einen ungültigen Pfad.")
-            if denial := _live_write_denial(src, dst):  # a move changes both folders
+            if denial := _live_write_denial(src, dst, worker_task_binding=worker_task_binding):  # a move changes both folders
                 return denial
             if is_safe_write_path(src, mode) or is_safe_write_path(dst, mode):
                 return _tool_policy_denial("write_path_denied", "BLOCKIERT: Quell- oder Zielpfad ist nicht freigegeben.")
@@ -2899,6 +2910,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                 import shutil
                 source_path, destination_path = _authorized_file_mutation_paths(
                     src, dst, worker_task_binding)
+                if worker_task_binding is not None and (denial := _live_write_denial(source_path, destination_path)):
+                    return denial
                 source_stat = source_path.stat()
                 source_identity = (source_stat.st_dev, source_stat.st_ino)
                 source_is_directory = source_path.is_dir()
@@ -2926,7 +2939,7 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Quelle und Ziel müssen gültige Pfadtexte sein.")
             if chr(0) in src or chr(0) in dst:
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Quelle oder Ziel enthält einen ungültigen Pfad.")
-            if denial := _live_write_denial(dst):  # copying only reads the source
+            if denial := _live_write_denial(dst, worker_task_binding=worker_task_binding):  # copying only reads the source
                 return denial
             if is_safe_write_path(dst, mode):
                 return _tool_policy_denial("write_path_denied", "BLOCKIERT: Zielpfad ist nicht freigegeben.")
@@ -2934,6 +2947,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                 import shutil
                 source_path, destination_path = _authorized_file_mutation_paths(
                     src, dst, worker_task_binding)
+                if worker_task_binding is not None and (denial := _live_write_denial(destination_path)):
+                    return denial
                 source_is_directory = source_path.is_dir()
                 # Re-resolve both raw caller paths immediately before the copy
                 # sink; this catches a changed symlink/ancestor during dispatch.
@@ -3028,7 +3043,7 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             p = args.get("path", "")
             if not p:
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Ein Verzeichnispfad ist erforderlich.")
-            if denial := _live_write_denial(p):
+            if denial := _live_write_denial(p, worker_task_binding=worker_task_binding):
                 return denial
             if is_safe_write_path(p, mode):
                 return _tool_policy_denial("write_path_denied", "BLOCKIERT: Verzeichnispfad ist nicht freigegeben.")
@@ -3039,6 +3054,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                     p = str(target_dir)
                 except Exception:  # noqa: BLE001 -- Directory authorization uncertainty must remain denied.
                     return _tool_policy_denial("write_path_denied", "BLOCKIERT: Task-Verzeichnispfad nicht bestätigt.")
+                if denial := _live_write_denial(p):
+                    return denial
             try:
                 Path(p).mkdir(parents=True, exist_ok=True)
             except Exception:  # noqa: BLE001 -- Directory creation may have started; report unknown.
