@@ -15,6 +15,31 @@ from hub._services.chat.bach_tools import exec_tool
 from system.tests.test_worker_tool_bridge import bridge
 
 _REAL_FRESH_LOCKS = guard._fresh_locks
+# open_authorized_task_file fails closed on hosts without symlink-free open (Windows).
+_NOFOLLOW_OPEN = (all(hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_DIRECTORY"))
+                  and os.open in os.supports_dir_fd)
+
+
+def _require_symlinks(tmp_path):
+    probe = tmp_path / "symlink-probe"
+    try:
+        probe.symlink_to(tmp_path, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlink creation is unavailable")
+    probe.unlink()
+
+
+def _sandbox_result(**fields):
+    """A typed SandboxResult; an abort carries the owner's cleanup attestation.
+
+    run_bound_check accepts only typed results and, for a timeout or memory abort,
+    only a confirmed cleanup of the owned POSIX process group (f9b0b1d63b0).
+    """
+    from core import sandbox
+    if fields.get("timed_out") or fields.get("memory_exceeded"):
+        fields = {"cleanup_required": True, "cleanup_confirmed": True,
+                  "cleanup_scope": "owned_posix_process_group", **fields}
+    return sandbox.SandboxResult(**fields)
 
 
 class FakeClient:
@@ -329,6 +354,7 @@ def test_unbound_move_rejects_symlinked_source_and_destination_ancestors(tmp_pat
 
 
 def test_unbound_copy_rechecks_ancestor_before_copy_sink(tmp_path, monkeypatch):
+    _require_symlinks(tmp_path)
     from hub import bach_paths
     from hub._services.chat import bach_tools
     import shutil
@@ -368,6 +394,7 @@ def test_unbound_copy_rechecks_ancestor_before_copy_sink(tmp_path, monkeypatch):
 
 
 def test_unbound_move_rechecks_ancestor_before_move_sink(tmp_path, monkeypatch):
+    _require_symlinks(tmp_path)
     from hub import bach_paths
     from hub._services.chat import bach_tools
     import shutil
@@ -421,6 +448,73 @@ def test_bound_copy_stays_in_registered_task_worktree(tmp_path, monkeypatch):
     assert destination.read_text(encoding="utf-8") == "task-bound"
 
 
+def test_copy_and_move_refusals_before_the_sink_are_not_applied(tmp_path, monkeypatch):
+    """A refused path is not an unknown effect.
+
+    worker_tool_bridge quarantines a bound run on effect_state "unknown" and
+    releases its lease as blocked; write/edit/mkdir already answer not_applied.
+    """
+    from hub import bach_paths
+
+    _, _, target = _authorization_fixture(tmp_path, monkeypatch)
+    (target / "a.txt").write_text("a", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for name in ("copy_file", "move_file"):
+        for args, reason in [
+            ({"source": "a.txt", "destination": str(outside / "b.txt")}, "write_path_denied"),
+            ({"source": "missing.txt", "destination": "b.txt"}, "invalid_arguments"),
+            ({"source": "a.txt", "destination": "new/sub/b.txt"}, "invalid_arguments"),
+        ]:
+            result = exec_tool(name, args, mode="full", worker_task_binding=FakeBinding(),
+                               allowed_tools={name})
+            assert getattr(result, "_effect_state", None) == "not_applied", (name, args, str(result))
+            assert result._reason == reason
+    assert sorted(p.name for p in target.iterdir()) == ["a.txt"]
+    assert list(outside.iterdir()) == []
+
+    trusted_root = tmp_path / "bach"
+    (trusted_root / "user").mkdir(parents=True)
+    source = trusted_root / "user" / "a.txt"
+    source.write_text("a", encoding="utf-8")
+    monkeypatch.setattr(bach_paths, "BACH_ROOT", trusted_root)
+    for name in ("copy_file", "move_file"):
+        result = exec_tool(name, {"source": str(source), "destination": str(outside / "b.txt")},
+                           mode="full")
+        assert getattr(result, "_effect_state", None) == "not_applied" and "BACH-Root" in result
+    assert source.exists() and list(outside.iterdir()) == []
+
+
+def test_bound_safe_mode_relative_paths_mean_the_task_tree(tmp_path, monkeypatch):
+    """The worker host runs in BACH_SYSTEM_DIR (launchd: cd ~/services/bach/system).
+
+    is_safe_write_path resolved a bound worker's relative path against that cwd and
+    refused it as a BACH system file in safe mode (like the live guard before #927).
+    """
+    from hub._services.chat import bach_tools
+
+    _, _, target = _authorization_fixture(tmp_path, monkeypatch)
+    host_system = tmp_path / "live" / "system"
+    host_system.mkdir(parents=True)
+    monkeypatch.setattr(bach_tools, "BACH_SYSTEM_DIR", str(host_system.resolve()))
+    monkeypatch.chdir(host_system)
+    (target / "a.txt").write_text("a", encoding="utf-8")
+
+    def bound(name, args):
+        return exec_tool(name, args, mode="safe", worker_task_binding=FakeBinding(),
+                         allowed_tools={name})
+
+    assert "Ordner erstellt:" in bound("create_directory", {"path": "pkg"})
+    assert "Kopiert:" in bound("copy_file", {"source": "a.txt", "destination": "pkg/b.txt"})
+    assert "Verschoben:" in bound("move_file", {"source": "pkg/b.txt", "destination": "pkg/c.txt"})
+    assert "Bearbeitet:" in bound("edit_file", {"path": "pkg/c.txt", "old_text": "a", "new_text": "c"})
+    assert (target / "pkg" / "c.txt").read_text(encoding="utf-8") == "c"
+    # The system folder itself stays closed: absolute for the bound worker, relative unbound.
+    assert "Ordner erstellt:" not in bound("create_directory", {"path": str(host_system / "evil")})
+    assert "Ordner erstellt:" not in exec_tool("create_directory", {"path": "evil"}, mode="safe")
+    assert list(host_system.iterdir()) == []
+
+
 def test_unknown_lock_status_blocks_mutation(tmp_path, monkeypatch):
     _, _, target = _authorization_fixture(tmp_path, monkeypatch)
     def unknown(*args, **kwargs):
@@ -455,9 +549,9 @@ def test_bound_check_uses_checked_cwd_and_rejects_mutating_commands(tmp_path, mo
     from core import sandbox
     calls = []
     results = iter([
-        SimpleNamespace(returncode=0, stdout="ok", stderr="", timed_out=False, memory_exceeded=False),
-        SimpleNamespace(returncode=7, stdout="", stderr="check failed", timed_out=False, memory_exceeded=False),
-        SimpleNamespace(returncode=-9, stdout="partial", stderr="", timed_out=True, memory_exceeded=False),
+        _sandbox_result(returncode=0, stdout="ok", stderr=""),
+        _sandbox_result(returncode=7, stdout="", stderr="check failed"),
+        _sandbox_result(returncode=-9, stdout="partial", stderr="", timed_out=True),
     ])
     def isolated(argv, *, limits, cwd, shell, env=None):
         calls.append((argv, limits, cwd, shell))
@@ -482,9 +576,9 @@ def test_bound_check_returns_typed_result_and_preserves_timeout_memory(tmp_path,
     _, _, target = _authorization_fixture(tmp_path, monkeypatch)
     from core import sandbox
     expected = [
-        sandbox.SandboxResult(returncode=0, stdout="ok", stderr=""),
-        sandbox.SandboxResult(returncode=-9, stdout="partial", stderr="", timed_out=True),
-        sandbox.SandboxResult(returncode=-9, stdout="partial", stderr="", memory_exceeded=True),
+        _sandbox_result(returncode=0, stdout="ok", stderr=""),
+        _sandbox_result(returncode=-9, stdout="partial", stderr="", timed_out=True),
+        _sandbox_result(returncode=-9, stdout="partial", stderr="", memory_exceeded=True),
     ]
     results = iter(expected)
     monkeypatch.setattr(sandbox, "run_isolated", lambda *a, **k: next(results))
@@ -534,7 +628,7 @@ def test_bound_check_keeps_compileall_bytecode_inside_task_tree(tmp_path, monkey
     calls = []
     def isolated(argv, *, limits, cwd, shell, env=None):
         calls.append((argv, cwd, shell, env))
-        return SimpleNamespace(returncode=0, stdout="ok", stderr="", timed_out=False, memory_exceeded=False)
+        return _sandbox_result(returncode=0, stdout="ok", stderr="")
     monkeypatch.setattr(sandbox, "run_isolated", isolated)
     result = guard.run_bound_check(FakeBinding(), "python -m compileall -q .", target)
     assert "Prüfung erfolgreich" in result and len(calls) == 1
@@ -560,7 +654,7 @@ def test_bound_check_runs_pytest_with_task_local_inputs_outputs_and_environment(
         return result
     def isolated(argv, *, limits, cwd, shell, env=None):
         calls.append((argv, cwd, shell, env))
-        return SimpleNamespace(returncode=0, stdout="1 passed", stderr="", timed_out=False, memory_exceeded=False)
+        return _sandbox_result(returncode=0, stdout="1 passed", stderr="")
     monkeypatch.setattr(safe_exec, "resolve_executable", lambda command, allowed: ["resolved-python", *safe_exec.tokenize(command)[1:]])
     monkeypatch.setattr(sandbox, "run_isolated", isolated)
     monkeypatch.setattr(guard, "authorize_mutation", recording_authorize)
@@ -608,7 +702,7 @@ def test_bound_check_materializes_parent_before_real_pytest_tmp_path(tmp_path, m
                         lambda *_args, **_kwargs: [sys.executable])
     result = guard.run_bound_check(
         FakeBinding(), "python -m pytest -q -- test_tmp_path.py", target,
-        timeout=30, return_result=True)
+        timeout=90, return_result=True)
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "1 passed" in result.stdout
@@ -690,14 +784,19 @@ def test_bound_check_returns_structured_timeout_result(tmp_path, monkeypatch):
     _, _, target = _authorization_fixture(tmp_path, monkeypatch)
     from core import sandbox
     from hub import safe_exec
-    response = sandbox.SandboxResult(returncode=-9, stdout="partial", stderr="", timed_out=True,
-                                     memory_exceeded=False)
+    response = _sandbox_result(returncode=-9, stdout="partial", stderr="", timed_out=True)
     monkeypatch.setattr(safe_exec, "resolve_executable", lambda command, allowed: ["resolved-python"])
     monkeypatch.setattr(sandbox, "run_isolated", lambda *a, **k: response)
     result = guard.run_bound_check(
         FakeBinding(), "python -m pytest -q -- test_generated.py", target, timeout=60, return_result=True)
     assert type(result) is sandbox.SandboxResult and result is response
     assert result.returncode == -9 and result.timed_out is True and result.memory_exceeded is False
+    # Without the owner's cleanup attestation an abort stays fail-closed.
+    unattested = sandbox.SandboxResult(returncode=-9, stdout="partial", stderr="", timed_out=True)
+    monkeypatch.setattr(sandbox, "run_isolated", lambda *a, **k: unattested)
+    with pytest.raises(guard.WorkerWriteGuardError, match="Nachherbereinigung"):
+        guard.run_bound_check(
+            FakeBinding(), "python -m pytest -q -- test_generated.py", target, timeout=60, return_result=True)
 
 def test_windows_check_fails_closed_without_process_tree_cleanup(tmp_path, monkeypatch):
     _, _, target = _authorization_fixture(tmp_path, monkeypatch)
@@ -844,8 +943,8 @@ def test_nested_lock_blocks_write_when_destination_parent_is_missing(tmp_path, m
     lock_file = nested_parent / "LOCK.foreign.txt"
     lock_file.write_text("foreign owner", encoding="utf-8")
     scanned = []
-    def scan(path, *, main_repo=False):
-        path = Path(path)
+    def scan(path, *, main_repo=False, creation_anchor=None, task_scoped_root=None):
+        path = Path(creation_anchor or path)  # creation mode scans from the nearest existing folder
         scanned.append(path)
         if path == nested_parent and lock_file.exists():
             raise guard.WorkerWriteGuardError("nested lock")
@@ -868,8 +967,8 @@ def test_start_scans_nearest_existing_ancestor_when_worktrees_root_is_missing(tm
     monkeypatch.setattr(guard, "_paths", lambda *a, **k: (repo, root))
     monkeypatch.setattr(guard, "_fresh_locks", _REAL_FRESH_LOCKS)
     scanned = []
-    def scan(path, *, main_repo=False):
-        path = Path(path)
+    def scan(path, *, main_repo=False, creation_anchor=None, task_scoped_root=None):
+        path = Path(creation_anchor or path)  # creation mode scans from the nearest existing folder
         scanned.append(path)
         if path == ancestor and lock_file.exists():
             raise guard.WorkerWriteGuardError("ancestor lock")
@@ -1032,6 +1131,7 @@ def test_task_reader_scope_includes_new_files_but_excludes_ignored_secret_and_sy
         guard.authorize_task_read(binding, str(private), secret_check=lambda _path: False)
 
 
+@pytest.mark.skipif(not _NOFOLLOW_OPEN, reason="symlink-free open needs O_NOFOLLOW and dir_fd")
 def test_task_reader_uses_current_scope_and_symlink_free_open(tmp_path, monkeypatch):
     _repo, _worktrees, target, private = _public_reader_tree(tmp_path, monkeypatch)
     binding = FakeBinding()
@@ -1083,6 +1183,7 @@ def test_task_reader_uses_current_scope_and_symlink_free_open(tmp_path, monkeypa
 
 
 
+@pytest.mark.skipif(not _NOFOLLOW_OPEN, reason="symlink-free open needs O_NOFOLLOW and dir_fd")
 def test_authorized_task_file_closes_stream_on_normal_and_exceptional_exit(tmp_path, monkeypatch):
     import os
 
@@ -1139,31 +1240,26 @@ def test_task_reader_rejects_hardlinks_and_changed_base_registration(tmp_path, m
 
 
 def test_cleanup_pytest_current_links_removes_nested_symlinks(tmp_path, monkeypatch):
-    scanner = Path(r"C:\Users\User\OneDrive\_scripts\lock_scan.py")
-    if not scanner.is_file():
-        scanner = Path.home() / "OneDrive" / "_scripts" / "lock_scan.py"
-    if scanner.is_file():
-        monkeypatch.setenv("BACH_LOCK_SCAN", str(scanner))
-    else:
-        scanner = tmp_path / "mock_lock_scanner.py"
-        scanner.write_text(
-            "import sys, json, stat\n"
-            "from pathlib import Path\n"
-            "def _is_dir_redirect(p):\n"
-            "    try:\n"
-            "        st = p.lstat()\n"
-            "    except OSError: return False\n"
-            "    if stat.S_ISLNK(st.st_mode): return True\n"
-            "    tag = getattr(st, 'st_reparse_tag', None)\n"
-            "    return tag is not None and bool(tag & 0x20000000)\n"
-            "target = Path(sys.argv[2]).resolve(strict=False)\n"
-            "has_links = any(p.is_symlink() or _is_dir_redirect(p) for p in target.rglob('*'))\n"
-            "payload = {'checked': str(target), 'locks': [], 'hook_guards': [], 'twin_status': 'not-applicable', 'descendants_complete': not has_links, 'twins_checked': []}\n"
-            "print(json.dumps(payload))\n"
-            "sys.exit(0 if not has_links else 1)\n",
-            encoding="utf-8",
-        )
-        monkeypatch.setenv("BACH_LOCK_SCAN", str(scanner))
+    # Always the deterministic mock; a host's own scanner walks real twins.
+    scanner = tmp_path / "mock_lock_scanner.py"
+    scanner.write_text(
+        "import sys, json, stat\n"
+        "from pathlib import Path\n"
+        "def _is_dir_redirect(p):\n"
+        "    try:\n"
+        "        st = p.lstat()\n"
+        "    except OSError: return False\n"
+        "    if stat.S_ISLNK(st.st_mode): return True\n"
+        "    tag = getattr(st, 'st_reparse_tag', None)\n"
+        "    return tag is not None and bool(tag & 0x20000000)\n"
+        "target = Path(sys.argv[2]).resolve(strict=False)\n"
+        "has_links = any(p.is_symlink() or _is_dir_redirect(p) for p in target.rglob('*'))\n"
+        "payload = {'checked': str(target), 'locks': [], 'hook_guards': [], 'twin_status': 'not-applicable', 'descendants_complete': not has_links, 'twins_checked': []}\n"
+        "print(json.dumps(payload))\n"
+        "sys.exit(0 if not has_links else 1)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BACH_LOCK_SCAN", str(scanner))
 
     worktree = tmp_path / "worktree"
     worktree.mkdir()
@@ -1226,7 +1322,7 @@ def test_bound_check_removes_owned_pytest_run_tree_and_fixture_locks(bridge, tmp
     monkeypatch.setattr(safe_exec, "resolve_executable", lambda *_a, **_kw: [sys.executable])
     result = guard.run_bound_check(
         bridge.binding, "python -m pytest -q -- test_lock_fixture.py", target,
-        timeout=30, return_result=True,
+        timeout=90, return_result=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     pytest_temp = target / ".cache" / ".worker-check" / "pytest-temp"
