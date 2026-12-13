@@ -944,8 +944,12 @@ def _live_write_denial(*paths, worker_task_binding=None) -> Optional[ToolErrorTe
     return None
 
 
-#: Git subcommands the live guard stops (list of #1361; checkout now in every form).
-_GIT_LIVE_MUTATIONS = frozenset({"commit", "checkout", "merge", "push", "rebase"})
+#: Git subcommands the live guard stops (list of #1361; checkout now in every form;
+#: reset, pull, switch, worktree and clean change the work tree, index, refs or worktrees).
+_GIT_LIVE_MUTATIONS = frozenset({
+    "commit", "checkout", "merge", "push", "rebase",
+    "reset", "pull", "switch", "worktree", "clean",
+})
 #: Git global options that take the next token as their value.
 _GIT_VALUE_OPTIONS = frozenset({
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
@@ -979,6 +983,8 @@ def _git_mutation_dirs(cmd: str, given_cwd) -> list:
         i += 1
     if i >= len(argv) or argv[i] not in _GIT_LIVE_MUTATIONS:
         return []
+    if argv[i:i + 2] == ["worktree", "list"]:
+        return []  # read-only, as in run_bound_check
     return [here, *named, *([given_cwd] if given_cwd else [])]
 
 
