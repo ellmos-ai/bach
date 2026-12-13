@@ -821,34 +821,64 @@ def _resolve(p: str | Path) -> Path:
         return Path(p).expanduser()
 
 
+def _identity(path: Path) -> Optional[tuple[int, int]]:
+    """(device, inode) of an existing path, None if it does not exist.
+
+    Any other stat failure (rights, unreachable drive) raises: the caller cannot tell.
+    """
+    try:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return info.st_dev, info.st_ino
+
+
 def _is_under(child: Path, parent: Path) -> bool:
+    """True if child is parent or lies below it; raises OSError when that is unclear.
+
+    Spelling first, then folder identity: is parent the nearest existing ancestor of
+    child or one of its parents? Identity holds where spellings mislead - other case
+    on APFS/NTFS, macOS firmlinks, links - and never folds case on Linux.
+    """
     c = os.path.normcase(str(child)).rstrip(r"\/")
     par = os.path.normcase(str(parent)).rstrip(r"\/")
-    return c == par or c.startswith(par + os.sep)
+    if c == par or c.startswith(par + os.sep):
+        return True
+    target = _identity(parent)
+    if target is None:
+        return False  # nothing can lie below a folder that does not exist
+    if not target[1]:
+        raise OSError(f"Keine Dateikennung für {parent}")  # inode 0 would match anything
+    found = [_identity(node) for node in (child, *child.parents)]
+    if not any(found):  # not even the drive answers (Windows reports it as missing)
+        raise OSError(f"Laufwerk nicht erreichbar: {child.anchor}")
+    return target in found
 
 
 def is_live_path_blocked(path: str | Path) -> Optional[str]:
     """Prüft, ob der Pfad unter dem Live-Ordner ~/services/bach liegt, außerhalb
 
     von bach-worktrees/. Falls ja, blockieren mit 'Nutze start_task_worktree()'.
+    Lässt sich das nicht feststellen (Rechte, Laufwerk, Linkschleife), wird gesperrt.
     """
     if os.environ.get("BACH_ALLOW_LIVE_WRITE") == "1":
         return None
 
-    resolved = _resolve(path)
-    worktrees_root = get_worktrees_dir()
-    if _is_under(resolved, worktrees_root):
-        return None
-
     try:
-        live_roots = [get_live_repo_root()]
-    except RuntimeError as exc:  # unusable BACH_WORKER_REPO_ROOT: block, never guess
-        return str(exc)
-    if os.environ.get(WORKER_REPO_ROOT_ENV) is not None:
-        # Canonical repo and running code are different folders now: protect both.
-        live_roots += [_running_code_root(), _code_location_root()]
-    if any(_is_under(resolved, root) for root in live_roots):
-        return "Nutze start_task_worktree()"
+        resolved = Path(path).expanduser().resolve()
+        if _is_under(resolved, get_worktrees_dir()):
+            return None
+        try:
+            live_roots = [get_live_repo_root()]
+        except RuntimeError as exc:  # unusable BACH_WORKER_REPO_ROOT: block, never guess
+            return str(exc)
+        if os.environ.get(WORKER_REPO_ROOT_ENV) is not None:
+            # Canonical repo and running code are different folders now: protect both.
+            live_roots += [_running_code_root(), _code_location_root()]
+        if any(_is_under(resolved, root) for root in live_roots):
+            return "Nutze start_task_worktree()"
+    except (OSError, RuntimeError, ValueError):
+        return "Schreibpfad nicht prüfbar, gesperrt"
 
     return None
 
