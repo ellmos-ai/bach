@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -124,6 +125,16 @@ class TestLivePathProtection:
         assert is_live_path_blocked(fake_worktrees / "task-100" / "system" / "test.py") is None
 
         # Pfad völlig außerhalb -> erlaubt
+        assert is_live_path_blocked(tmp_path / "other" / "file.txt") is None
+
+    @pytest.mark.skipif(os.name != "nt", reason="Only Windows has drives that can be absent")
+    def test_live_path_on_unreachable_drive_is_blocked(self, tmp_path, monkeypatch):
+        fake_live = tmp_path / "services" / "bach"
+        fake_live.mkdir(parents=True)
+        monkeypatch.setenv("BACH_ROOT", str(fake_live))
+        monkeypatch.setenv("BACH_WORKTREES_DIR", str(tmp_path / "services" / "bach-worktrees"))
+        absent = next(f"{d}:/" for d in "QRSTUVWXYZ" if not os.path.exists(f"{d}:/"))
+        assert is_live_path_blocked(Path(absent) / "services" / "bach" / "x.py")
         assert is_live_path_blocked(tmp_path / "other" / "file.txt") is None
 
     def test_live_path_override_allows_writes(self, tmp_path, monkeypatch):
