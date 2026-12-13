@@ -55,15 +55,19 @@ class FakeClient:
 
     def read(self, task_id, *, lease_id=None, now=None):
         self.calls.append((task_id, lease_id, now))
-        return self.view
+        return SimpleNamespace(**self.view)  # the pytest run owner reads attributes
 
 
 class FakeBinding:
     task_id = 41
+    # Identity the per-invocation pytest run owner pins on POSIX (f9b0b1d63b0).
+    _generation = "generation-41"
 
     def __init__(self, client=None):
         self._client = client or FakeClient()
         self._now = object()
+        self._ack = SimpleNamespace(fence=4)
+        self._snapshot = {"task_version": "v" * 64}
 
     def assert_active(self):
         return None
@@ -663,7 +667,10 @@ def test_bound_check_runs_pytest_with_task_local_inputs_outputs_and_environment(
     argv, cwd, shell, env = calls[0]
     assert argv[0] == "resolved-python" and argv[1:3] == ["-m", "pytest"]
     assert str(target / "test_smoke.py") in argv
-    assert "--basetemp" in argv and str(target / ".cache" / ".worker-check" / "pytest-temp") in argv
+    # POSIX gives each invocation its own run-<uuid> below pytest-temp (f9b0b1d63b0).
+    basetemp = Path(argv[argv.index("--basetemp") + 1])
+    pytest_temp = target / ".cache" / ".worker-check" / "pytest-temp"
+    assert basetemp == pytest_temp or (basetemp.parent == pytest_temp and basetemp.name.startswith("run-"))
     assert "cache_dir=" + str(target / ".cache" / ".worker-check" / "pytest-cache") in argv
     assert "addopts=" in argv
     assert "testpaths=" + str(target) in argv and "confcutdir=" + str(target) in argv
@@ -1239,8 +1246,11 @@ def test_task_reader_rejects_hardlinks_and_changed_base_registration(tmp_path, m
     assert guard.authorize_task_read(binding, ".", secret_check=lambda _path: False).root == target
 
 
-def test_cleanup_pytest_current_links_removes_nested_symlinks(tmp_path, monkeypatch):
-    # Always the deterministic mock; a host's own scanner walks real twins.
+def _mock_lock_scanner(tmp_path, monkeypatch):
+    """Deterministic lock_scan.py stand-in: reports links and LOCK*.txt below the target.
+
+    CI hosts have no canonical scanner, and a developer's own scanner walks real twins.
+    """
     scanner = tmp_path / "mock_lock_scanner.py"
     scanner.write_text(
         "import sys, json, stat\n"
@@ -1254,12 +1264,17 @@ def test_cleanup_pytest_current_links_removes_nested_symlinks(tmp_path, monkeypa
         "    return tag is not None and bool(tag & 0x20000000)\n"
         "target = Path(sys.argv[2]).resolve(strict=False)\n"
         "has_links = any(p.is_symlink() or _is_dir_redirect(p) for p in target.rglob('*'))\n"
-        "payload = {'checked': str(target), 'locks': [], 'hook_guards': [], 'twin_status': 'not-applicable', 'descendants_complete': not has_links, 'twins_checked': []}\n"
+        "locks = [{'path': str(p)} for p in target.rglob('LOCK*.txt')]\n"
+        "payload = {'checked': str(target), 'locks': locks, 'hook_guards': [], 'twin_status': 'not-applicable', 'descendants_complete': not has_links, 'twins_checked': []}\n"
         "print(json.dumps(payload))\n"
-        "sys.exit(0 if not has_links else 1)\n",
+        "sys.exit(0 if not (has_links or locks) else 1)\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("BACH_LOCK_SCAN", str(scanner))
+
+
+def test_cleanup_pytest_current_links_removes_nested_symlinks(tmp_path, monkeypatch):
+    _mock_lock_scanner(tmp_path, monkeypatch)
 
     worktree = tmp_path / "worktree"
     worktree.mkdir()
@@ -1305,6 +1320,7 @@ def test_bound_check_removes_owned_pytest_run_tree_and_fixture_locks(bridge, tmp
     monkeypatch.setattr(guard, "_paths", lambda *a, **k: (repo, root))
     monkeypatch.setattr(guard, "_registered_tree", lambda *a, **k: target)
     monkeypatch.setattr(guard, "_fresh_locks", lambda *a, **k: None)
+    _mock_lock_scanner(tmp_path, monkeypatch)
 
     (target / "test_lock_fixture.py").write_text(
         "import os\n"
