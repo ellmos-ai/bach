@@ -830,6 +830,10 @@ def _identity(path: Path) -> Optional[tuple[int, int]]:
         info = os.stat(path)
     except (FileNotFoundError, NotADirectoryError):
         return None
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 123:  # ERROR_INVALID_NAME (`*`, `?`): cannot exist
+            return None
+        raise
     return info.st_dev, info.st_ino
 
 
