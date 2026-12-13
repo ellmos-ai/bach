@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from hub import bach_paths, worker_git
-from hub._services.chat import bach_tools
+from hub._services.chat import bach_tools, worker_write_guard as guard
 from hub._services.chat.bach_tools import exec_tool
 from system.tests.test_worker_repo_root_switch import (  # noqa: F401 - fixture
     SWITCH, _link, _other_spelling, _same_folder, pinned_export,
@@ -210,3 +210,81 @@ def test_live_guard_blocks_when_the_live_folder_has_no_inode(pinned_export, monk
 
     monkeypatch.setattr(os, "stat", stat)
     assert worker_git.is_live_path_blocked(elsewhere)
+
+
+# (4) Bound workers mean task-tree paths (T-20261213-922813018).
+
+def _refused(result) -> bool:
+    return getattr(result, "_reason", None) in {"path_not_authorized", "write_path_denied"}
+
+
+@pytest.fixture
+def bound(live, monkeypatch):
+    """A bound worker on live.task while the host process runs in the live folder.
+
+    launchd starts the worker host with `cd ~/services/bach/system`
+    (system/launchd/com.bach.telegram-bot.plist). worker_write_guard resolves a
+    relative path in the task tree; its lease and lock seams are stubbed as in
+    test_worker_write_guard.py.
+    """
+    monkeypatch.setattr(guard, "_fresh_lease", lambda *a, **k: None)
+    monkeypatch.setattr(guard, "_paths", lambda *a, **k: (live.repo, live.task.parent))
+    monkeypatch.setattr(guard, "_registered_tree", lambda *a, **k: live.task)
+    monkeypatch.setattr(guard, "_fresh_locks", lambda *a, **k: None)
+    host_cwd = live.repo / "system"
+    host_cwd.mkdir()
+    monkeypatch.chdir(host_cwd)
+    binding = SimpleNamespace(task_id=1, assert_active=lambda: None)
+    return lambda name, args: exec_tool(
+        name, args, mode="full", worker_task_binding=binding, allowed_tools={name})
+
+
+def test_bound_relative_paths_land_in_the_task_tree(live, bound):
+    assert "Geschrieben:" in bound("write_file", {"path": "system/new.py", "content": "x = 1"})
+    assert "Bearbeitet:" in bound("edit_file", {"path": "system/new.py", "old_text": "1", "new_text": "2"})
+    assert "Ordner erstellt:" in bound("create_directory", {"path": "pkg"})
+    assert "Kopiert:" in bound("copy_file", {"source": "system/new.py", "destination": "pkg/copy.py"})
+    assert "Verschoben:" in bound("move_file", {"source": "pkg/copy.py", "destination": "pkg/moved.py"})
+    assert (live.task / "system" / "new.py").read_text(encoding="utf-8") == "x = 2"
+    assert (live.task / "pkg" / "moved.py").exists() and not (live.task / "pkg" / "copy.py").exists()
+    assert not any((live.repo / "system").iterdir()) and not (live.repo / "pkg").exists()
+
+
+@pytest.mark.parametrize("name,args", [
+    ("write_file", {"path": "{repo}/evil.py", "content": "x"}),
+    ("create_directory", {"path": "{repo}/evil"}),
+    ("copy_file", {"source": "a.txt", "destination": "{repo}/evil"}),
+])
+def test_bound_absolute_live_path_stays_blocked(live, bound, name, args):
+    (live.task / "a.txt").write_text("a", encoding="utf-8")
+    args = {key: value.format(repo=live.repo) for key, value in args.items()}
+    assert _refused(bound(name, args))
+    assert not (live.repo / "evil.py").exists() and not (live.repo / "evil").exists()
+
+
+def test_bound_task_tree_inside_the_live_folder_is_blocked(live, bound, monkeypatch):
+    """The guard still checks the resolved task-tree path, not only the confinement."""
+    tree = live.repo / "tree"
+    tree.mkdir()
+    (tree / "a.txt").write_text("a", encoding="utf-8")
+    monkeypatch.setattr(guard, "_registered_tree", lambda *a, **k: tree)
+    assert _refused(bound("write_file", {"path": "b.py", "content": "x"}))
+    assert _refused(bound("edit_file", {"path": "a.txt", "old_text": "a", "new_text": "b"}))
+    assert _refused(bound("create_directory", {"path": "d"}))
+    assert _refused(bound("copy_file", {"source": "a.txt", "destination": "c.txt"}))
+    assert _refused(bound("move_file", {"source": "a.txt", "destination": "c.txt"}))
+    assert sorted(p.name for p in tree.iterdir()) == ["a.txt"]
+    assert (tree / "a.txt").read_text(encoding="utf-8") == "a"
+
+
+@pytest.mark.parametrize("name,args", [
+    ("write_file", {"path": "evil.py", "content": "x"}),
+    ("edit_file", {"path": "a.txt", "old_text": "a", "new_text": "b"}),
+    ("create_directory", {"path": "evil"}),
+])
+def test_unbound_relative_path_in_the_live_cwd_stays_blocked(live, monkeypatch, name, args):
+    monkeypatch.chdir(live.repo)
+    (live.repo / "a.txt").write_text("a", encoding="utf-8")
+    assert _refused(exec_tool(name, args, mode="full"))
+    assert not (live.repo / "evil.py").exists() and not (live.repo / "evil").exists()
+    assert (live.repo / "a.txt").read_text(encoding="utf-8") == "a"
