@@ -589,7 +589,8 @@ jobs:
             --junitxml="$RUNNER_TEMP/bound-worker-git.xml" \
             system/tests/test_bound_worker_git.py \
             system/tests/test_worker_repo_root_switch.py \
-            system/tests/test_live_guard_writers.py
+            system/tests/test_live_guard_writers.py \
+            system/tests/test_worker_write_guard.py
       - name: Require the complete bound Git scope without skips
         shell: bash
         run: |
@@ -599,9 +600,11 @@ jobs:
           from pathlib import Path
 
           cases = ET.parse(Path(os.environ["RUNNER_TEMP"]) / "bound-worker-git.xml").getroot().findall(".//testcase")
-          if len(cases) < 85 or any(
+          # Only the native Windows handle tests of test_worker_write_guard.py may skip here.
+          if len(cases) < 190 or any(
               case.find(tag) is not None
               for case in cases for tag in ("failure", "error", "skipped")
+              if not (tag == "skipped" and case.get("name", "").startswith("test_windows_"))
           ):
               raise SystemExit("Bound worker Git regressions incomplete or unsuccessful")
           print(f"Bound worker Git: {len(cases)} cases, no skips/failures/errors")
