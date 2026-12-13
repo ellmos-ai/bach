@@ -112,6 +112,14 @@ def ran(monkeypatch):
     ("free", "git -C {repo} commit -m x", None),  # -C hid the subcommand from the text check
     ("repo", "git commit -m x", "{task}"),  # unbound commands run in the process cwd
     ("task", "git --git-dir={repo}/.git commit -m x", None),
+    # Further subcommands that change the work tree, index, refs or worktrees.
+    ("repo", "git reset --hard HEAD~1", None),
+    ("repo", "git pull --ff-only", None),
+    ("repo", "git switch -c other", None),
+    ("repo", "git worktree add ../other", None),
+    ("repo", "git clean -fdx", None),
+    ("free", "git -C {repo} reset --hard", None),
+    ("task", "git --work-tree={repo} clean -f", None),
 ])
 def test_git_mutation_in_the_live_folder_is_blocked(live, ran, monkeypatch, where, command, cwd):
     monkeypatch.chdir(getattr(live, where))
@@ -127,6 +135,11 @@ def test_git_mutation_in_the_live_folder_is_blocked(live, ran, monkeypatch, wher
     ("repo", "git -C {task} push origin HEAD"),
     ("task", "git commit -m x"),
     ("repo", "git status"),
+    ("task", "git reset --hard HEAD"),
+    ("repo", "git -C {task} pull --ff-only"),
+    ("task", "git switch -c other"),
+    ("repo", "git -C {task} clean -fd"),
+    ("repo", "git worktree list"),  # read-only, as in run_bound_check
 ])
 def test_git_in_the_task_tree_still_runs(live, ran, monkeypatch, where, command):
     monkeypatch.chdir(getattr(live, where))
