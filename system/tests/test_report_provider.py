@@ -502,7 +502,7 @@ def test_document_reader_uses_generic_pipeline_and_hashes_source_revision(tmp_pa
 
 def test_document_reader_supports_legacy_doc_only_after_complete_generic_extraction(tmp_path):
     source = tmp_path / "synthetic.doc"
-    source.write_bytes(b"synthetic legacy Word fixture")
+    source.write_bytes(_DOC_BYTES)
     revision = hashlib.sha256(source.read_bytes()).hexdigest()
 
     class CompleteExtractor:
@@ -530,7 +530,7 @@ def test_document_reader_supports_legacy_doc_only_after_complete_generic_extract
 def test_document_reader_rejects_legacy_doc_extraction_marker(tmp_path, monkeypatch):
     _fake_tools(monkeypatch, {"antiword"}, lambda args, data: None)  # converter present but unable to read the file
     source = tmp_path / "synthetic.doc"
-    source.write_bytes(b"synthetic legacy Word fixture")
+    source.write_bytes(_DOC_BYTES)
     revision = hashlib.sha256(source.read_bytes()).hexdigest()
 
     class FailedExtractor:
@@ -580,11 +580,25 @@ def test_document_reader_rejects_partial_pdf_with_blank_page(tmp_path, monkeypat
     assert error.value.reason_code == "source_extraction_incomplete"
 
 
+_DOC_BYTES = bytes.fromhex("d0cf11e0a1b11ae1") + b"synthetic legacy Word fixture"
+
+
+def _png_bytes():
+    pytest.importorskip("PIL")
+    from io import BytesIO
+
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (16, 16), "white").save(buffer, "PNG")
+    return buffer.getvalue()
+
+
 def _fake_tools(monkeypatch, present, answer):
     """Pretend only the tools in `present` are on PATH; `answer(args, data)` stands in for every subprocess call."""
     calls = []
 
-    def run(args, data=None):
+    def run(args, data=None, budget=None):
         calls.append((list(args), data))
         return answer(list(args), data)
 
@@ -639,14 +653,14 @@ def test_document_reader_ocrs_pages_without_text_over_stdin(tmp_path, monkeypatc
     source = _text_and_blank_pdf(tmp_path / "scan.pdf")
 
     def answer(args, data):
-        return b"PNG-BYTES" if args[0].endswith("pdftoppm") else "Erkannter Text\n".encode()
+        return _png_bytes() if args[0].endswith("pdftoppm") else "Erkannter Text\n".encode()
 
     calls = _fake_tools(monkeypatch, {"pdftoppm", "tesseract"}, answer)
 
     assert _read(source)["content"] == "Probe Dokument Text\nErkannter Text"
     render, ocr = calls
     assert render[0][:1] == ["/fake/pdftoppm"] and "-f" in render[0] and render[0][render[0].index("-f") + 1:][:3] == ["2", "-l", "2"] and render[0][-1] == "-"
-    assert ocr == (["/fake/tesseract", "stdin", "stdout", "-l", "deu"], b"PNG-BYTES")
+    assert ocr[0] == ["/fake/tesseract", "stdin", "stdout", "-l", "deu+eng"] and ocr[1].startswith(_png_bytes()[:8])
 
 
 def test_document_reader_refuses_scan_when_ocr_or_renderer_is_missing(tmp_path, monkeypatch):
@@ -658,13 +672,215 @@ def test_document_reader_refuses_scan_when_ocr_or_renderer_is_missing(tmp_path, 
     _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: b"text")
     assert _refusal(source) == "ocr_render_unavailable"
 
-    _fake_tools(monkeypatch, {"pdftoppm", "tesseract"}, lambda args, data: b"PNG" if "pdftoppm" in args[0] else b" \n")
+    _fake_tools(monkeypatch, {"pdftoppm", "tesseract"}, lambda args, data: _png_bytes() if "pdftoppm" in args[0] else b" \n")
     assert _refusal(source) == "source_extraction_incomplete"  # OCR found nothing: still incomplete
+
+
+def _image_pdf(path, with_text=False):
+    """One-page PDF whose page carries a (fictional) embedded image; optionally with the text layer of _MINIMAL_TEXT_PDF."""
+    from io import BytesIO
+
+    pytest.importorskip("PIL")
+    from PIL import Image
+    from pypdf import PdfReader
+
+    Image.init()
+    Image.new("RGB", (40, 40), "white").save(path, "PDF")
+    if not with_text:
+        return path
+    page = PdfReader(str(path)).pages[0]
+    page.merge_page(PdfReader(BytesIO(_MINIMAL_TEXT_PDF)).pages[0])
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    writer.add_page(page)
+    with path.open("wb") as target:
+        writer.write(target)
+    return path
+
+
+def test_document_reader_keeps_text_layer_when_logo_image_has_no_ocr_text(tmp_path, monkeypatch):
+    source = _image_pdf(tmp_path / "logo.pdf", with_text=True)
+    calls = _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: b"  \n")  # logo: nothing recognized
+
+    assert _read(source)["content"] == "Probe Dokument Text"
+    assert len(calls) == 1 and calls[0][0][-2:] == ["-l", "deu+eng"]  # the image was read, no page was rendered
+
+
+def test_document_reader_appends_image_text_to_the_text_layer(tmp_path, monkeypatch):
+    source = _image_pdf(tmp_path / "stamp.pdf", with_text=True)
+    _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: "Stempeltext\n".encode())
+
+    assert _read(source)["content"] == "Probe Dokument Text\nStempeltext"
+
+
+def test_document_reader_reads_scan_page_without_text_from_its_image(tmp_path, monkeypatch):
+    source = _image_pdf(tmp_path / "scan.pdf")
+    calls = _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: "Scantext\n".encode())
+
+    assert _read(source)["content"] == "Scantext"
+    assert [call[0][0] for call in calls] == ["/fake/tesseract"]  # no renderer needed
+
+
+def test_document_reader_refuses_pdf_images_without_tesseract(tmp_path, monkeypatch):
+    for with_text in (True, False):
+        source = _image_pdf(tmp_path / f"images-{with_text}.pdf", with_text=with_text)
+        _fake_tools(monkeypatch, set(), lambda args, data: None)
+        assert _refusal(source) == "ocr_unavailable"
+
+
+def test_document_reader_refuses_scan_page_whose_image_has_no_text(tmp_path, monkeypatch):
+    source = _image_pdf(tmp_path / "empty-scan.pdf")
+    _fake_tools(monkeypatch, {"tesseract", "pdftoppm"}, lambda args, data: b"")
+    assert _refusal(source) == "source_extraction_incomplete"
+
+
+def test_document_reader_converts_unreadable_image_formats_for_tesseract():
+    pytest.importorskip("PIL")
+    from PIL import Image
+
+    image = SimpleNamespace(name="x0.jp2", image=Image.new("CMYK", (4, 4)), data=b"raw")
+    assert BachDocumentReaderPort._image_png(image).startswith(b"\x89PNG")
+    assert BachDocumentReaderPort._image_png(SimpleNamespace(name="x0.jpg", data=b"jpeg")) == b"jpeg"
+
+
+def test_ocr_never_passes_non_image_bytes_to_tesseract(monkeypatch):
+    calls = _fake_tools(monkeypatch, {"tesseract"}, lambda args, data, budget=None: b"leaked")
+    # tesseract would read these bytes as a list of file names
+    for data in (b"/etc/passwd\nC:/Users/x/secret.png\n", b"", _png_bytes()[:20], b"GIF89a" + b"0" * 30):
+        with pytest.raises(ReportHostPortError) as error:
+            BachDocumentReaderPort._ocr(data, "ocr_unavailable")
+        assert error.value.reason_code == "unsupported_source"
+    assert calls == []
+
+
+def test_ocr_only_hands_reencoded_png_and_bounds_pixels(monkeypatch):
+    pytest.importorskip("PIL")
+    from io import BytesIO
+
+    from PIL import Image
+
+    calls = _fake_tools(monkeypatch, {"tesseract"}, lambda args, data, budget=None: b"ok")
+    buffer = BytesIO()
+    Image.new("RGB", (8, 8), "white").save(buffer, "TIFF")
+    assert BachDocumentReaderPort._ocr(buffer.getvalue(), "ocr_unavailable") == "ok"
+    assert calls[0][1].startswith(_png_bytes()[:8]) and calls[0][1] != buffer.getvalue()
+
+    monkeypatch.setattr(BachDocumentReaderPort, "_MAX_IMAGE_PIXELS", 10)
+    with pytest.raises(ReportHostPortError) as error:
+        BachDocumentReaderPort._ocr(_png_bytes(), "ocr_unavailable")
+    assert error.value.reason_code == "unsupported_source" and len(calls) == 1
+
+
+def test_document_reader_checks_image_magic_against_extension(tmp_path, monkeypatch):
+    calls = _fake_tools(monkeypatch, {"tesseract"}, lambda args, data, budget=None: b"text")
+    listing = tmp_path / "listing.png"
+    listing.write_bytes(b"/etc/passwd\n")
+    wrong_kind = tmp_path / "jpeg-as.png"
+    wrong_kind.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 20)
+
+    assert _refusal(listing) == "unsupported_source"
+    assert _refusal(wrong_kind) == "unsupported_source"
+    assert calls == []
+
+
+def test_document_reader_requires_ole_signature_for_doc(tmp_path, monkeypatch):
+    source = tmp_path / "fake.doc"
+    source.write_bytes(b"-> /etc/passwd, not a Word file")
+    calls = _fake_tools(monkeypatch, {"antiword", "textutil"}, lambda args, data, budget=None: b"text")
+
+    class Pipeline:
+        def _extract_text_from_file(self, _path):
+            raise AssertionError("no converter may see a file without OLE signature")
+
+    assert _refusal(source, BachDocumentReaderPort(Pipeline())) == "unsupported_source"
+    assert calls == []
+
+
+def test_document_reader_textutil_runs_without_loading_resources(tmp_path, monkeypatch):
+    source = tmp_path / "synthetic.doc"
+    source.write_bytes(_DOC_BYTES)
+    calls = _fake_tools(monkeypatch, {"textutil"}, lambda args, data, budget=None: b"Text\n")
+
+    assert _read(source)["content"] == "Text"
+    assert calls[0][0][1:-1] == ["-convert", "txt", "-format", "doc", "-noload", "-stdout"]
+
+
+def test_tool_budget_limits_ocr_calls_and_total_time():
+    from hub._services.document.report_provider_adapter import _ToolBudget
+
+    budget = _ToolBudget(ocr_calls=2)
+    budget.charge_ocr()
+    budget.charge_ocr()
+    with pytest.raises(ReportHostPortError) as error:
+        budget.charge_ocr()
+    assert error.value.reason_code == "source_extraction_incomplete"
+
+    assert _ToolBudget(seconds=1000, per_call=5).timeout() == 5
+    assert 0 < _ToolBudget(seconds=3, per_call=120).timeout() <= 3
+    with pytest.raises(ReportHostPortError):
+        _ToolBudget(seconds=0).timeout()
+
+
+def test_document_reader_stops_pdf_with_more_ocr_calls_than_the_budget(tmp_path, monkeypatch):
+    import hub._services.document.report_provider_adapter as adapter
+
+    from pypdf import PdfReader, PdfWriter
+
+    one = _image_pdf(tmp_path / "one.pdf")
+    writer = PdfWriter()
+    for _ in range(3):
+        writer.add_page(PdfReader(str(one)).pages[0])
+    source = tmp_path / "three.pdf"
+    with source.open("wb") as target:
+        writer.write(target)
+    calls = _fake_tools(monkeypatch, {"tesseract"}, lambda args, data, budget=None: b"Seitentext")
+    assert _read(source)["content"].count("Seitentext") == 3
+
+    real = adapter._ToolBudget
+    monkeypatch.setattr(adapter, "_ToolBudget", lambda: real(ocr_calls=2))
+    calls.clear()
+    assert _refusal(source) == "source_extraction_incomplete"
+    assert len(calls) == 2
+
+
+def test_document_reader_refuses_oversized_page_before_rendering(tmp_path, monkeypatch):
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=20000, height=20000)
+    source = tmp_path / "huge.pdf"
+    with source.open("wb") as target:
+        writer.write(target)
+    calls = _fake_tools(monkeypatch, {"pdftoppm", "tesseract"}, lambda args, data, budget=None: b"text")
+
+    assert _refusal(source) == "source_extraction_incomplete"
+    assert calls == []
+
+
+def test_document_reader_uses_fitz_only_when_pdftoppm_is_not_installed(tmp_path, monkeypatch):
+    source = _text_and_blank_pdf(tmp_path / "scan.pdf")
+    used = []
+
+    class FakeFitz:
+        @staticmethod
+        def open(_path):
+            used.append("fitz")
+            raise RuntimeError("must not be reached")
+
+    monkeypatch.setitem(sys.modules, "fitz", FakeFitz)
+    _fake_tools(monkeypatch, {"pdftoppm", "tesseract"}, lambda args, data, budget=None: None)  # pdftoppm fails
+    assert _refusal(source) == "ocr_render_unavailable"
+    assert used == []
+
+    _fake_tools(monkeypatch, {"tesseract"}, lambda args, data, budget=None: b"text")
+    assert _refusal(source) == "ocr_render_unavailable"  # fitz is tried now (and fails in this fake)
+    assert used == ["fitz"]
 
 
 def test_document_reader_ocrs_image_files_and_refuses_without_tesseract(tmp_path, monkeypatch):
     source = tmp_path / "scan.png"
-    source.write_bytes(b"synthetic image bytes")
+    source.write_bytes(_png_bytes())
 
     calls = _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: "Bildtext\n".encode())
     assert _read(source) == {
@@ -673,7 +889,8 @@ def test_document_reader_ocrs_image_files_and_refuses_without_tesseract(tmp_path
         "source_revision": hashlib.sha256(source.read_bytes()).hexdigest(),
         "complete": True,
     }
-    assert calls == [(["/fake/tesseract", "stdin", "stdout", "-l", "deu"], b"synthetic image bytes")]
+    assert [call[0] for call in calls] == [["/fake/tesseract", "stdin", "stdout", "-l", "deu+eng"]]
+    assert calls[0][1].startswith(_png_bytes()[:8])
 
     _fake_tools(monkeypatch, set(), lambda args, data: None)
     assert _refusal(source) == "ocr_unavailable"
@@ -681,7 +898,7 @@ def test_document_reader_ocrs_image_files_and_refuses_without_tesseract(tmp_path
 
 def test_document_reader_reads_legacy_doc_with_antiword_then_textutil(tmp_path, monkeypatch):
     source = tmp_path / "synthetic.doc"
-    source.write_bytes(b"synthetic legacy Word fixture")
+    source.write_bytes(_DOC_BYTES)
 
     calls = _fake_tools(monkeypatch, {"antiword", "textutil"}, lambda args, data: b"Text via antiword\n")
     assert _read(source)["content"] == "Text via antiword"
@@ -689,12 +906,12 @@ def test_document_reader_reads_legacy_doc_with_antiword_then_textutil(tmp_path, 
 
     calls = _fake_tools(monkeypatch, {"textutil"}, lambda args, data: b"Text via textutil\n")
     assert _read(source)["content"] == "Text via textutil"
-    assert calls[0][0][:-1] == ["/fake/textutil", "-convert", "txt", "-stdout"]
+    assert calls[0][0][:-1] == ["/fake/textutil", "-convert", "txt", "-format", "doc", "-noload", "-stdout"]
 
 
 def test_document_reader_refuses_legacy_doc_without_converter(tmp_path, monkeypatch):
     source = tmp_path / "synthetic.doc"
-    source.write_bytes(b"synthetic legacy Word fixture")
+    source.write_bytes(_DOC_BYTES)
 
     class NoConverter:
         def _extract_text_from_file(self, _path):
