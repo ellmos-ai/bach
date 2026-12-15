@@ -697,6 +697,224 @@ EMAIL_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+# OCR-Fehler in Briefköpfen/-füßen: getrennte Zeichen und Zeilenumbrüche in
+# E-Mail-Adressen. Die Fundstelle bleibt im Originalformat als Mapping-Key,
+# damit die De-Anonymisierung exakt zurückersetzen kann.
+OCR_EMAIL_PATTERN = re.compile(
+    r'(?<![A-Z0-9._%+-])'
+    r'(?P<email>(?:[A-Z0-9._%+-][ \t]*){1,64}'
+    r'\s*@\s*(?:[A-Z0-9-][ \t]*){1,63}'
+    r'(?:\s*\.\s*(?:[A-Z0-9-][ \t]*){1,63}){1,4})',
+    re.IGNORECASE
+)
+
+LABELED_PHONE_FRAGMENT_PATTERN = re.compile(
+    r'(?ix)\b(?:tel(?:efon)?|fax|mobil|telefax|durchwahl|phone)\.?\s*[:#]?\s*'
+    r'(?P<value>[+0-9OIl()./ \t\-…]{3,32})'
+)
+
+SENSITIVE_ID_LABEL_PATTERN = re.compile(
+    r'(?ix)\b(?:'
+    r'[i1l]\s*[b8]\s*a\s*n|b\s*[i1l]\s*c|'
+    r'h\s*r\s*b|h\s*r\s*a|'
+    r'v\s*r|vereinsregister|handelsregister|amtsgericht|'
+    r'u\s*s\s*t(?:\s*[- ]?\s*id(?:nr)?\.?)?|'
+    r'steuer(?:nummer|\s*[- ]?\s*nr\.?)|'
+    r'blz|bankleitzahl|konto(?:nummer|\s*[- ]?\s*nr\.?)|kto\.?'
+    r')\b'
+)
+
+SENSITIVE_CONTACT_LABEL_PATTERN = re.compile(
+    r'(?ix)\b(?:tel(?:efon)?|fax|mobil|telefax|durchwahl|e\s*[- ]?mail|'
+    r'www|https?\s*[:/]|kontakt|bankverbindung)\b'
+)
+OCR_DOMAIN_PATTERN = re.compile(
+    r'(?i)(?<![\w@.-])(?P<domain>(?:[A-Z0-9-](?:[ \t]*[A-Z0-9-]){0,62}[ \t]*\.\s*)+'
+    r'(?:d[ \t]*e|c[ \t]*o[ \t]*m|n[ \t]*e[ \t]*t|o[ \t]*r[ \t]*g|'
+    r'e[ \t]*u|i[ \t]*n[ \t]*f[ \t]*o|b[ \t]*i[ \t]*z|'
+    r'c[ \t]*l[ \t]*i[ \t]*n[ \t]*i[ \t]*c|h[ \t]*e[ \t]*a[ \t]*l[ \t]*t[ \t]*h|'
+    r'c[ \t]*a[ \t]*r[ \t]*e|o[ \t]*r[ \t]*g\.\s*u[ \t]*k|c[ \t]*o\.\s*u[ \t]*k))(?![\w-])'
+)
+
+_PERSON_RELATION_PATTERN = re.compile(
+    r'(?i)\b(?:mutter|vater|eltern|bruder|schwester|geschwister|'
+    r'großmutter|grossmutter|großvater|grossvater|tante|onkel|'
+    r'ehefrau|ehemann|angehörige|angehoerige|familie|verwandte)\b'
+)
+_PERSON_DATE_CONTEXT_PATTERN = re.compile(
+    r'(?i)\b(?:geboren|geb\.?|geburtsdatum|geburtstag|heirat|heiratete|'
+    r'eheschließung|eheschliessung|trauung|verheiratet|'
+    r'mutter|vater|eltern|bruder|schwester|geschwister|'
+    r'großmutter|grossmutter|großvater|grossvater|tante|onkel|'
+    r'ehefrau|ehemann|angehörige|angehoerige)\b'
+)
+_REPORT_PERIOD_CONTEXT_PATTERN = re.compile(
+    r'(?i)\b(?:berichtszeitraum|leistungszeitraum|förderzeitraum|'
+    r'foerderzeitraum|fallzeitraum|zeitraum)\b'
+)
+_PERSONAL_DATE_VALUE_PATTERN = re.compile(
+    r'(?i)(?<!\d)(?:'
+    r'\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?|'
+    r'\d{4}-\d{1,2}-\d{1,2}|'
+    r'\d{1,2}\.\s*(?:jan(?:uar)?|feb(?:ruar)?|märz|maerz|apr(?:il)?|'
+    r'mai|jun(?:i)?|jul(?:i)?|aug(?:ust)?|sep(?:tember)?|okt(?:ober)?|'
+    r'nov(?:ember)?|dez(?:ember)?)\s*\d{0,4}'
+    r')(?!\d)'
+)
+_AGE_VALUE_PATTERN = re.compile(
+    r'(?i)(?<!\w)(?:'
+    r'\d{1,2}\s*;\s*\d{1,2}\s*Jahren?|'
+    r'\d{1,2}\s*Jahren?\s+und\s+\d{1,2}\s*Monaten?|'
+    r'\d{1,3}\s*Monaten?'
+    r')(?!\w)'
+)
+_GENETIC_PATTERNS = (
+    re.compile(r'(?i)(?<![A-Z0-9])(?:c|p)\.\s*\(?\*?[-+]?\d+(?:[+-]\d+)?(?:_\*?[-+]?\d+(?:[+-]\d+)?)?(?:[A-Z]{1,3}|\([^)]{2,24}\)|\?|=|>|del|dup|ins|inv)[A-Z0-9>*?=().-]*(?![A-Z0-9])'),
+    re.compile(r'(?i)(?<!\w)p\.\(?[A-Z][a-z]{2}\d+(?:[A-Z][a-z]{2}|Ter|\*)?\)?'),
+    re.compile(r'(?i)(?<!\w)\d{1,2}[pq]\d{1,2}(?:\.\d+)?(?!\w)'),
+    re.compile(r'(?i)(?<!\w)(?:45|46|47|48|49|69),\s*(?:XX|XY|X{1,3}Y?)(?:,[A-Z0-9()]+)*'),
+    re.compile(r'(?i)(?<!\w)[A-Z][A-Z0-9]{1,10}\s+(?:c|p)\.\s*\(?[-+]?\d'),
+)
+_PARENT_PROFESSION_PATTERN = re.compile(
+    r'(?i)\b(?:der\s+|die\s+)?(?:vater|mutter|eltern|bruder|schwester|'
+    r'angehörige|angehoerige)\b[^.!?;\n]{0,60}?\b(?:arbeitet|arbeitete|ist|war)\s+'
+    r'(?:als|von\s+beruf)\s+(?P<value>[^,.;!?\n]{2,80})'
+)
+_FAMILY_HEALTH_MARKER_PATTERN = re.compile(
+    r'(?i)\b(?:leidet\s+an|erkrankt\s+an|diagnose|diagnostiziert|'
+    r'erbkrankheit|erblich(?:e[nrms]?)?|genetisch\s+bedingt|mutation|tumor|krebs|'
+    r'diabetes|epilepsie|mukoviszidose|hämophilie|haemophilie|'
+    r'herzfehler|schizophrenie|bipolare\s+störung|bipolare\s+stoerung)\b'
+)
+
+
+def _append_unique(target: List[str], value: str) -> None:
+    value = value.strip()
+    if value and value not in target:
+        target.append(value)
+
+
+def _coarse_age_range(value: str) -> str:
+    """Reduce month-precision ages to a reversible, coarse one-year band."""
+    match = re.search(r'(?i)(\d{1,2})\s*;\s*\d{1,2}\s*Jahren?', value)
+    if not match:
+        match = re.search(r'(?i)(\d{1,2})\s*Jahren?\s+und\s+\d{1,2}\s*Monaten?', value)
+    if match:
+        years = int(match.group(1))
+    else:
+        months = re.search(r'(?i)(\d{1,3})\s*Monaten?', value)
+        years = int(months.group(1)) // 12 if months else 0
+    return f"{years}–{years + 1} Jahre"
+
+
+def _contextual_sensitive_values(text: str, whitelist: Iterable[str] = ()) -> Dict[str, List[str]]:
+    """Find privacy-sensitive values whose meaning depends on nearby wording."""
+    found = {key: [] for key in (
+        "person_dates", "ages", "genetics", "parent_professions", "family_health",
+        "sensitive_lines",
+    )}
+
+    sentence_boundary = re.compile(r'(?<=[!?;])\s+|(?<!\d)\.\s+(?=[A-ZÄÖÜ])|[\r\n]+')
+    for clause in sentence_boundary.split(text):
+        for match in _PERSONAL_DATE_VALUE_PATTERN.finditer(clause):
+            context = clause[max(0, match.start() - 48):min(len(clause), match.end() + 24)]
+            if (_PERSON_DATE_CONTEXT_PATTERN.search(context)
+                    and not _REPORT_PERIOD_CONTEXT_PATTERN.search(context)):
+                _append_unique(found["person_dates"], match.group(0))
+
+    for match in _AGE_VALUE_PATTERN.finditer(text):
+        value = match.group(0)
+        preceding = text[max(0, match.start() - 16):match.start()]
+        if re.search(r'(?i)\b(?:in|nach|vor|seit|für|fuer|innerhalb)\s*$', preceding):
+            continue
+        _append_unique(found["ages"], value)
+
+    for pattern in _GENETIC_PATTERNS:
+        for match in pattern.finditer(text):
+            _append_unique(found["genetics"], match.group(0))
+            prefix = text[max(0, match.start() - 20):match.start()]
+            gene = re.search(r'(?i)(?<!\w)([A-Z][A-Z0-9]{1,10})\s+$', prefix)
+            if gene:
+                _append_unique(found["genetics"], gene.group(1) + " " + match.group(0))
+
+    for match in _PARENT_PROFESSION_PATTERN.finditer(text):
+        _append_unique(found["parent_professions"], match.group("value"))
+
+    for clause in re.split(r"(?<=[.!?;])\s+|[\r\n]+", text):
+        if _PERSON_RELATION_PATTERN.search(clause) and _FAMILY_HEALTH_MARKER_PATTERN.search(clause):
+            _append_unique(found["family_health"], clause)
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    line_counts: Dict[str, int] = {}
+    for line in lines:
+        line_counts[line] = line_counts.get(line, 0) + 1
+    sensitive_id_label = SENSITIVE_ID_LABEL_PATTERN
+    contact_marker = SENSITIVE_CONTACT_LABEL_PATTERN
+    allowed = [value.casefold() for value in whitelist if value]
+    for line in lines:
+        has_email = bool(EMAIL_PATTERN.search(line) or ("@" in line and OCR_EMAIL_PATTERN.search(line)))
+        has_phone = bool(PHONE_PATTERN.search(line) or LABELED_PHONE_FRAGMENT_PATTERN.search(line))
+        has_street = bool(STREET_PATTERN.search(line))
+        has_domain = bool(OCR_DOMAIN_PATTERN.search(line))
+        has_id_label = bool(sensitive_id_label.search(line))
+        signals = sum((has_email, has_phone, has_street, has_domain, has_id_label))
+        nonspace = [char for char in line if not char.isspace()]
+        special_ratio = (sum(not char.isalnum() for char in nonspace) / len(nonspace)) if nonspace else 0
+        repeated_ocr_signature = line_counts[line] > 1 and len(nonspace) >= 14 and special_ratio >= 0.12
+        protected_line = any(value in line.casefold() for value in allowed)
+        official_email = any(
+            (match.group("email").casefold().split("@", 1)[1].split(".", 1)[0] in {"amt", "jugendamt", "firma"})
+            for match in EMAIL_PATTERN.finditer(line)
+        )
+        starts_contact_field = bool(re.match(
+            r'(?i)^\s*(?:kontakt|e\s*[- ]?mail|email|www|https?\s*[:/]|'
+            r'tel(?:efon)?|fax|mobil|telefax|durchwahl)\b', line
+        ))
+        contact_value = has_email or has_phone or has_street or has_domain
+        marked_contact_line = bool(has_id_label or (
+            contact_marker.search(line) and (
+                (has_street and contact_value)
+                or (starts_contact_field and (has_email or has_domain))
+            )
+        )) and (contact_value or has_id_label)
+        multi_signal_line = has_street and signals >= 2 and special_ratio >= 0.08
+        if marked_contact_line or multi_signal_line or repeated_ocr_signature:
+            if not protected_line and not official_email:
+                _append_unique(found["sensitive_lines"], line)
+        ocr_email_spans = ([match.span("email") for match in OCR_EMAIL_PATTERN.finditer(line)]
+                           if "@" in line else [])
+        for match in OCR_DOMAIN_PATTERN.finditer(line):
+            if any(start <= match.start("domain") and match.end("domain") <= end
+                   for start, end in ocr_email_spans):
+                continue
+            domain = match.group("domain")
+            if any(domain.casefold() == value.casefold() or domain.casefold().endswith("." + value.casefold())
+                   for value in allowed):
+                continue
+            _append_unique(found.setdefault("domains", []), domain)
+
+    for match in LABELED_PHONE_FRAGMENT_PATTERN.finditer(text):
+        value = match.group("value").strip().rstrip(".,;:")
+        if len(re.findall(r"\d", value)) >= 3 or "…" in value:
+            _append_unique(found.setdefault("phones", []), value)
+
+    for match in OCR_EMAIL_PATTERN.finditer(text) if "@" in text else ():
+        value = match.group("email").strip()
+        compact = re.sub(r"\s+", "", value)
+        domain = compact.rsplit("@", 1)[-1].casefold() if "@" in compact else ""
+        distorted = bool(re.search(r"\s|[01]", value))
+        whitelisted = any(
+            compact.casefold() == item.casefold() or domain == item.casefold()
+            for item in allowed
+        )
+        official = domain.split(".", 1)[0] in {"amt", "jugendamt", "firma"}
+        if "@" in value and distorted and not whitelisted and not official:
+            # OCR-spaced addresses are handled by exact-span mapping rather than
+            # guessed identity inference, which requires a normal email token.
+            _append_unique(found.setdefault("ocr_emails", []), value)
+
+    return found
+
 # Straßenadressen: "Musterstr. 5", "Hauptstraße 123a", "Am Waldweg 7 b",
 # optional gefolgt von ", PLZ Ort" (z.B. aus Tabellenzellen "Sonnenstr. 4, 79585 Steinen").
 # HINWEIS: Deckt NICHT den Fall zweier direkt aneinandergereihter PLZ/Ort-Angaben
@@ -1682,15 +1900,21 @@ class DocumentAnonymizer:
             "addresses": [],
             "institutions": [],
             "table_row_names": [],
-            "ner_person_names": []
+            "ner_person_names": [],
+            "person_dates": [],
+            "ages": [],
+            "genetics": [],
+            "parent_professions": [],
+            "family_health": [],
+            "sensitive_lines": [],
+            "domains": [],
+            "ocr_emails": [],
         }
 
         # Telefonnummern finden
         phones = PHONE_PATTERN.findall(text)
         for phone in phones:
-            cleaned = phone.strip()
-            if cleaned and cleaned not in found["phones"]:
-                found["phones"].append(cleaned)
+            _append_unique(found["phones"], phone)
 
         # Konto- und Kennnummern (IBAN, BIC, Steuer-ID, Versichertennummern), R7-F2
         found["ids"] = list(dict.fromkeys(m.group(0) for regex in ID_PATTERNS for m in regex.finditer(text)))
@@ -1728,7 +1952,94 @@ class DocumentAnonymizer:
         found["emails"] = _find_sensitive_emails(text, [*ner_names, *found["table_row_names"]], allowed,
             manual_terms or [], trusted_names=known_names or [])
 
+        contextual = _contextual_sensitive_values(text, whitelist=allowed)
+        for key in ("person_dates", "ages", "genetics", "parent_professions", "family_health",
+                    "sensitive_lines", "domains", "ocr_emails", "phones"):
+            for value in contextual.get(key, []):
+                _append_unique(found[key], value)
+
         return found
+
+    @staticmethod
+    def _add_contextual_mappings(mappings: Dict[str, Dict[str, str]], scanned_data: Dict[str, List[str]]) -> None:
+        """Store contextual findings under reversible, unique placeholders."""
+        labels = (
+            ("person_dates", "PERSONENDATUM"),
+            ("ages", "ALTER"),
+            ("genetics", "GENETISCHE_ANGABE"),
+            ("parent_professions", "BERUF_ANGEHOERIGE"),
+            ("family_health", "FAMILIENANAMNESE"),
+            ("sensitive_lines", "KONTAKTZEILE"),
+            ("domains", "DOMAIN"),
+            ("ocr_emails", "OCR_EMAIL"),
+        )
+        sensitive = mappings.setdefault("sensitive", {})
+        all_values = {value for category in mappings.values() for value in category.values()}
+        for field_name, label in labels:
+            for value in scanned_data.get(field_name, []):
+                if not value or value in sensitive or value in all_values:
+                    continue
+                index = 1
+                placeholder = f"[{label}_{index:03d}_ANON]"
+                replacement = f"{_coarse_age_range(value)} {placeholder}" if field_name == "ages" else placeholder
+                while replacement in all_values:
+                    index += 1
+                    placeholder = f"[{label}_{index:03d}_ANON]"
+                    replacement = f"{_coarse_age_range(value)} {placeholder}" if field_name == "ages" else placeholder
+                sensitive[value] = replacement
+                all_values.add(replacement)
+
+    @staticmethod
+    def _add_scanned_mappings(
+        mappings: Dict[str, Dict[str, str]], scanned_data: Dict[str, List[str]],
+        excluded_name_parts: Optional[Iterable[str]] = None,
+    ) -> None:
+        """Merge scanner output into the profile without losing round-trip keys."""
+        existing_keys = {key for category in mappings.values() for key in category}
+        for phone in scanned_data.get("phones", []):
+            if phone and phone not in existing_keys:
+                mappings.setdefault("phones", {})
+                mappings["phones"][phone] = _generate_fake_phone(
+                    [*scanned_data.get("phones", []), *mappings["phones"], *mappings["phones"].values()]
+                )
+                existing_keys.add(phone)
+
+        misc = mappings.setdefault("misc", {})
+        used_values = {value for category in mappings.values() for value in category.values()}
+        for value in scanned_data.get("ids", []):
+            if not value or value in existing_keys:
+                continue
+            index = 1
+            placeholder = f"[KENNUNG_{index:03d}_ANON]"
+            while placeholder in used_values:
+                index += 1
+                placeholder = f"[KENNUNG_{index:03d}_ANON]"
+            misc[value] = placeholder
+            used_values.add(placeholder)
+            existing_keys.add(value)
+
+        for email in scanned_data.get("emails", []):
+            if email and email not in existing_keys:
+                mappings.setdefault("emails", {})
+                mappings["emails"][email] = (
+                    _generate_fake_email(email, excluded_name_parts=excluded_name_parts)
+                    if excluded_name_parts else _generate_fake_email(email)
+                )
+                existing_keys.add(email)
+
+        for address in scanned_data.get("addresses", []):
+            if address and address not in existing_keys:
+                mappings.setdefault("addresses", {})
+                mappings["addresses"][address] = _generate_fake_address()
+                existing_keys.add(address)
+
+        for institution in scanned_data.get("institutions", []):
+            if institution and institution not in existing_keys:
+                mappings.setdefault("institutions", {})
+                mappings["institutions"][institution] = _generate_fake_institution(institution)
+                existing_keys.add(institution)
+
+        DocumentAnonymizer._add_contextual_mappings(mappings, scanned_data)
 
     def create_profile(
         self,
@@ -1784,7 +2095,8 @@ class DocumentAnonymizer:
             "addresses": {},
             "phones": {},
             "emails": {},
-            "misc": {}
+            "misc": {},
+            "sensitive": {},
         }
 
         # Hauptname
@@ -1856,32 +2168,7 @@ class DocumentAnonymizer:
 
         # Automatisch gescannte Daten (Telefon, E-Mail, Adressen)
         if scanned_data:
-            # Telefonnummern
-            for phone in scanned_data.get("phones", []):
-                if phone not in mappings["phones"]:
-                    mappings["phones"][phone] = _generate_fake_phone(
-                        [*scanned_data.get("phones", []), *mappings["phones"], *mappings["phones"].values()])
-
-            # Konto- und Kennnummern
-            for value in scanned_data.get("ids", []):
-                mappings["misc"].setdefault(value, "[KENNUNG_ANON]")
-
-            # E-Mail-Adressen
-            for email in scanned_data.get("emails", []):
-                if email not in mappings["emails"]:
-                    mappings["emails"][email] = _generate_fake_email(email, excluded_name_parts=excluded_name_parts)
-
-            # Straßenadressen
-            for addr in scanned_data.get("addresses", []):
-                if addr not in mappings["addresses"]:
-                    mappings["addresses"][addr] = _generate_fake_address()
-
-            # Institutionsnamen (Schulen, Kliniken, etc.)
-            for inst in scanned_data.get("institutions", []):
-                if inst not in mappings.get("institutions", {}):
-                    if "institutions" not in mappings:
-                        mappings["institutions"] = {}
-                    mappings["institutions"][inst] = _generate_fake_institution(inst)
+            self._add_scanned_mappings(mappings, scanned_data, excluded_name_parts)
 
         return AnonymProfile(
             client_id=client_id,
@@ -2064,12 +2351,24 @@ class DocumentAnonymizer:
         # Complete whole-address mappings before the shared replacement helpers
         # suppress partial name replacements inside addresses.
         text = self.extract_text_from_file(filepath)
-        existing = {key for category in profile.mappings.values() for key in category}
-        emails = _find_sensitive_emails(text, (), profile.whitelist,
+        scanned = _contextual_sensitive_values(text, whitelist=profile.whitelist)
+        scanned["phones"] = list(dict.fromkeys(
+            [*PHONE_PATTERN.findall(text),
+             *(match.group("value").strip().rstrip(".,;:") for match in LABELED_PHONE_FRAGMENT_PATTERN.finditer(text)
+               if len(re.findall(r"\d", match.group("value"))) >= 3 or "…" in match.group("value"))]
+        ))
+        scanned["ids"] = list(dict.fromkeys(
+            match.group(0) for regex in ID_PATTERNS for match in regex.finditer(text)
+        ))
+        scanned["addresses"] = list(dict.fromkeys(
+            match.group(0).strip() for match in STREET_PATTERN.finditer(text)
+        ))
+        scanned["institutions"] = list(dict.fromkeys(
+            match.group(0).strip() for match in INSTITUTION_PATTERN.finditer(text)
+        ))
+        scanned["emails"] = _find_sensitive_emails(text, (), profile.whitelist,
             profile.mappings.get("misc", ()), trusted_names=profile.mappings.get("names", ()))
-        for email in emails:
-            if email not in existing:
-                profile.mappings.setdefault("emails", {})[email] = _generate_fake_email(email)
+        self._add_scanned_mappings(profile.mappings, scanned)
 
         return self._apply_profile_to_file_with_output(filepath, profile)
 
