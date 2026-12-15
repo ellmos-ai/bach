@@ -1,5 +1,13 @@
 # BACH Changelog
 
+## Unreleased — Berichts-Leser: PDF mit Bildern, Scans, `.doc` ohne antiword
+
+- `BachDocumentReaderPort` (`report_provider_adapter.py`) liest die Textebene eines PDF unverändert und hängt den OCR-Text eingebetteter Bilder an (auch in Form-XObjects). Ein Bild ohne erkennbaren Text (Logo) wird übersprungen. Eine Seite ohne Textebene und ohne extrahierbares Bild wird mit `pdftoppm` (ersatzweise optional PyMuPDF, nur wenn `pdftoppm` fehlt) gerendert und per OCR gelesen. OCR läuft über `tesseract stdin stdout -l deu+eng`, ohne Temp-Dateien. Bilddateien (png, jpg, tif) werden ebenfalls gelesen.
+- Bleiben bewusst Ablehnungen: Bilder ohne tesseract (`ocr_unavailable`), fehlender Seitenrenderer (`ocr_render_unavailable`), Inline-Bilder auf Seiten mit Textebene, Formulare, eingebettete Dateien und jede Annotation außer einem `/Link` ohne Erscheinungsbild. Neue öffentliche Ablehnungscodes: `ocr_unavailable`, `ocr_render_unavailable`, `doc_converter_unavailable`.
+- Sicherheitsgrenzen: tesseract bekommt nur von Pillow neu kodierte PNG-Bytes (Stdin-Daten, die kein Bild sind, würde tesseract als Dateiliste lesen); höchstens 50 Mio. Pixel, deklarierte Bildgröße wird vor dem Dekodieren geprüft, mehrseitige TIFF abgelehnt; je Dokument höchstens 60 OCR-Aufrufe und 300 s; Seitengröße inklusive `/UserUnit` begrenzt, `pdftoppm -scale-to`.
+- `.doc`: antiword, sonst macOS `textutil` (`-format doc -noload`); die OLE-Signatur wird vor jedem Konverter verlangt (`unsupported_source` sonst). Ohne Konverter `doc_converter_unavailable`.
+- Tests in `system/tests/test_report_provider.py`, darunter echte kleine PDFs und ein echter tesseract-Lauf (übersprungen, wenn tesseract mit deu+eng fehlt).
+
 ## Unreleased — Deploy-Werkzeuge für den Dienst-Host im Repo
 
 - Neu: `system/tools/deploy/` mit `deploy.sh`, `workers_ctl.py` und `gui_dist_switch.sh`. Bisher lagen diese Werkzeuge nur ungetrackt auf dem Dienst-Host. Pfade und Dienste lassen sich über Umgebungsvariablen einstellen; das Skript enthält keine Hostnamen.
