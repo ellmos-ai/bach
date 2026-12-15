@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -39,6 +40,13 @@ def test_ocr_contact_lines_domains_and_phone_fragments_are_found(scan):
     assert domain in run(domain)["domains"]
 
 
+def test_phone_fragment_labels_include_telefonnr_and_private_tel(scan):
+    _service, run = scan
+    found = run("Telefonnr.: 030 123456; Tel. privat: 0049 … 31")
+    assert "030 123456" in found["phones"]
+    assert "0049 … 31" in found["phones"]
+
+
 def test_repeated_high_punctuation_ocr_signature_is_masked(scan):
     _service, run = scan
     signature = "M·u·s·t·e·r·|·S·t·r·.·12"
@@ -59,7 +67,8 @@ def test_bank_and_register_labels_are_masked_as_complete_fields(scan):
         "BLZ: 10020030",
     ]
     found = run("\n".join(lines))
-    assert set(lines).issubset(set(found["sensitive_lines"]))
+    assert {"HRB 12345", "VR 6789"}.issubset(set(found["ids"]))
+    assert "Das Amtsgericht hat die Vormundschaft geregelt." not in found["sensitive_lines"]
 
 
 def test_person_dates_are_found_but_report_period_dates_are_not(scan):
@@ -78,11 +87,11 @@ def test_person_dates_are_found_but_report_period_dates_are_not(scan):
 
 def test_ages_are_found_at_month_precision(scan):
     _service, run = scan
-    found = run("3;7 Jahre, 43 Monate und im Alter von 3 Jahren und 7 Monaten")
-    assert "3;7 Jahre" in found["ages"]
+    found = run("im Alter von 3;7 Jahren, das Kind ist 43 Monate alt und Lebensalter 5;2")
+    assert "3;7 Jahren" in found["ages"]
     assert "43 Monate" in found["ages"]
-    assert "3 Jahren und 7 Monaten" in found["ages"]
-    assert not run("Der Termin findet in 3 Monaten statt.")["ages"]
+    assert "5;2" in found["ages"]
+    assert not run("Berichtszeitraum: 12 Monate; alle 6 Monate; Termin in 3 Monaten.")["ages"]
 
 
 def test_hgvs_chromosome_and_karyotype_notation_are_found(scan):
@@ -107,7 +116,7 @@ def test_hgvs_chromosome_and_karyotype_notation_are_found(scan):
 def test_parent_profession_requires_family_context(scan):
     _service, run = scan
     found = run("Der Vater arbeitet als Sozialpädagoge. Die Lehrerin berichtet.")
-    assert "Sozialpädagoge" in found["parent_professions"]
+    assert any("Sozialpädagoge" in value for value in found["parent_professions"])
     assert "Lehrerin" not in found["parent_professions"]
 
 
@@ -126,6 +135,26 @@ def test_family_health_is_found_and_whitelist_and_report_terms_stay_out(scan):
     assert not found["genetics"]
 
 
+def test_family_health_open_relation_patterns_keep_the_surrounding_sentence(scan):
+    service, run = scan
+    cases = (
+        "Großmutter mütterlicherseits: Chorea Huntington",
+        "Der Onkel hat ADHS",
+        "Bei der Tante wurde Autismus diagnostiziert",
+        "Großvater litt an Depression",
+    )
+    for text in cases:
+        found = run(text)
+        assert found["family_health"] == [text]
+        profile = service.create_profile("Lena Beispiel", "15.03.2016", scanned_data=found)
+        mapping = profile.mappings["sensitive"][text]
+        assert "[FAMILIENANAMNESE_" in mapping
+        assert mapping.replace(mapping[mapping.index("[FAMILIENANAMNESE_"):mapping.index("]") + 1], "") == text.replace(
+            next(pattern.search(text).group("value") for pattern in anonymizer._FAMILY_HEALTH_VALUE_PATTERNS
+                 if pattern.search(text)), ""
+        )
+
+
 def test_whitelisted_official_contact_line_is_not_whole_line_masked(scan):
     _service, run = scan
     line = "Sachbearbeiterin Sandra Behrend · Tel.: 030/123456"
@@ -134,11 +163,99 @@ def test_whitelisted_official_contact_line_is_not_whole_line_masked(scan):
     assert "030/123456" in found["phones"]
 
 
+def test_registry_words_and_repeated_markdown_headers_are_not_contact_lines(scan):
+    _service, run = scan
+    text = (
+        "Das Amtsgericht hat die Vormundschaft geregelt.\n"
+        "In der Ergotherapie steht die VR-Brille bereit.\n"
+        "| Name | Geburtsdatum | Anschrift | Telefonnummer |\n"
+        "| Name | Geburtsdatum | Anschrift | Telefonnummer |"
+    )
+    found = run(text)
+    assert not found["sensitive_lines"]
+    assert not found["ids"]
+
+
+def test_register_codes_are_found_without_masking_the_label(scan):
+    _service, run = scan
+    found = run("Handelsregister: HRB 12345, Amtsgericht Beispielstadt; Vereinsregister VR 6789")
+    assert {"HRB 12345", "VR 6789"}.issubset(set(found["ids"]))
+    assert not found["sensitive_lines"]
+
+
+def test_date_fragments_without_full_calendar_date_are_not_person_dates(scan):
+    _service, run = scan
+    found = run("Die Schwester hat Geburtstag am 2-3, 7.5 und 31.02.2010.")
+    assert not found["person_dates"]
+
+
+def test_age_context_supports_decimal_years_and_bare_lifespan_value(scan):
+    _service, run = scan
+    found = run("Lebensalter 3,7 Jahre; mit 4;2 Jahren.")
+    assert {"3,7 Jahre", "4;2 Jahren"}.issubset(set(found["ages"]))
+
+
+def test_each_original_age_gets_its_own_placeholder(scan):
+    service, run = scan
+    found = run("im Alter von 43 Monaten und mit 5;2 Jahren")
+    profile = service.create_profile("Lena Beispiel", "15.03.2016", scanned_data=found)
+    age_values = [profile.mappings["sensitive"][value] for value in found["ages"]]
+    placeholders = [value.rsplit(" ", 1)[-1] for value in age_values]
+    assert len(age_values) == 2
+    assert len(set(placeholders)) == 2
+
+
+def test_profession_patterns_are_contextual_and_replace_only_the_job(tmp_path, scan):
+    service, _run = scan
+    original = (
+        "Vater ist Schreiner. Die Mutter ist Lehrerin. Beruf der Mutter: Bäckerin. "
+        "Die Erzieherin der Kita berichtet über den Termin."
+    )
+    scanned = service.scan_text_for_sensitive_data(original)
+    assert len(scanned["parent_professions"]) == 3
+    profile = service.create_profile("Lena Beispiel", "15.03.2016", scanned_data=scanned)
+    path = tmp_path / "synthetische-berufe.txt"
+    path.write_text(original, encoding="utf-8")
+
+    success, count = service.anonymize_file(str(path), profile)
+    masked = path.read_text(encoding="utf-8")
+    assert success and count >= 3
+    assert all(word not in masked for word in ("Schreiner", "Lehrerin", "Bäckerin"))
+    assert "Die Erzieherin der Kita berichtet über den Termin." in masked
+    assert "Vater ist [BERUF_ANGEHOERIGE_" in masked
+
+
+def test_whitelisted_institution_and_generic_institution_words_survive(tmp_path, scan):
+    service, run = scan
+    text = "Sonnenschule Musterdorf berichtet. Grundschule und Kinderklinik bleiben Gattungswörter."
+    found = run(text, whitelist=["Sonnenschule Musterdorf"])
+    assert "Sonnenschule Musterdorf" not in found["institutions"]
+    assert "Grundschule" not in found["institutions"]
+    assert "Kinderklinik" not in found["institutions"]
+    profile = service.create_profile("Lena Beispiel", "15.03.2016", whitelist=["Sonnenschule Musterdorf"])
+    path = tmp_path / "synthetische-einrichtung.txt"
+    path.write_text(text, encoding="utf-8")
+    success, _count = service.anonymize_file(str(path), profile)
+    result = path.read_text(encoding="utf-8")
+    assert success
+    assert "Sonnenschule Musterdorf berichtet." in result
+    assert "Grundschule" in result and "Kinderklinik" in result
+
+
+def test_ocr_domain_pattern_is_bounded_for_long_input():
+    text = "a " * 25_000
+    started = time.perf_counter()
+    matches = list(anonymizer.OCR_DOMAIN_PATTERN.finditer(text))
+    assert time.perf_counter() - started < 1.0
+    assert not matches
+
+
 def test_whitelist_matches_only_exact_words_and_preserves_only_that_span(scan):
     _service, run = scan
     line = "Amtmann GmbH · Handelsregister HRB 12345"
     found = run(line, whitelist=["Amt"])
-    assert line in found["sensitive_lines"]
+    assert line not in found["sensitive_lines"]
+    assert "HRB 12345" in found["ids"]
 
 
 def test_excel_neighbor_cells_pair_labels_and_anonymize_person_date(tmp_path, scan):
@@ -169,25 +286,173 @@ def test_excel_neighbor_cells_pair_labels_and_anonymize_person_date(tmp_path, sc
     result.close()
 
 
-def test_excel_postscan_rejects_unmapped_residual(tmp_path, monkeypatch):
+def test_excel_postscan_uses_real_scanner_and_rejects_residual(tmp_path):
     profile = anonymizer.AnonymProfile(
         client_id="K_TEST",
         tarnname="Lena Beispiel",
         fake_geburtsdatum="15.03.2016",
-        mappings={"misc": {"PrivateValue": "[KENNUNG_001_ANON]"}},
+        mappings={},
     )
     path = tmp_path / "synthetische-restprobe.xlsx"
     wb = openpyxl.Workbook()
-    wb.active["A1"] = "PrivateValue"
+    wb.active["A1"] = "private@example.org"
     wb.save(path)
     service = anonymizer.DocumentAnonymizer()
 
-    def residual_scan(_text, **_kwargs):
-        return {"ids": ["unmapped synthetic identifier"]}
-
-    monkeypatch.setattr(service, "scan_text_for_sensitive_data", residual_scan)
     success, _count = service._anonymize_excel(path, profile)
     assert not success
+    assert not path.exists()
+
+
+def test_scanned_third_party_names_get_unique_reversible_mappings():
+    mappings = {"names": {}, "misc": {}}
+    anonymizer.DocumentAnonymizer._add_scanned_mappings(
+        mappings,
+        {"ner_person_names": ["Erika Beispiel"], "table_row_names": ["Nora Muster"]},
+    )
+    assert mappings["names"]["Erika Beispiel"] != mappings["names"]["Nora Muster"]
+    assert set(mappings["names"].values()) == {"[PERSON_001_ANON]", "[PERSON_002_ANON]"}
+
+    protected = {"names": {}, "misc": {}}
+    anonymizer.DocumentAnonymizer._add_scanned_mappings(
+        protected,
+        {"ner_person_names": ["Erika Beispiel"], "table_row_names": ["Nora Muster"]},
+        whitelist=["Nora Muster"],
+    )
+    assert "Erika Beispiel" in protected["names"]
+    assert "Nora Muster" not in protected["names"]
+
+
+def test_noisy_scanned_name_span_does_not_override_a_known_mapping():
+    mappings = {"names": {"Max Mustermann": "Felix Bergmann"}}
+    anonymizer.DocumentAnonymizer._add_scanned_mappings(
+        mappings,
+        {"ner_person_names": ["Aktendeckblatt Max Mustermann"]},
+    )
+    assert mappings["names"] == {"Max Mustermann": "Felix Bergmann"}
+
+
+def test_noisy_scanned_name_span_keeps_additional_people():
+    mappings = {"names": {"Max Mustermann": "Felix Bergmann"}}
+    anonymizer.DocumentAnonymizer._add_scanned_mappings(
+        mappings,
+        {"ner_person_names": ["Max Mustermann und Erika Beispiel"]},
+    )
+    assert mappings["names"]["Max Mustermann"] == "Felix Bergmann"
+    assert mappings["names"]["Erika Beispiel"] == "[PERSON_001_ANON]"
+
+
+def test_contextual_date_does_not_override_an_explicit_profile_mapping():
+    mappings = {"dates": {"12.05.2010": "14.05.2010"}}
+    anonymizer.DocumentAnonymizer._add_contextual_mappings(
+        mappings, {"person_dates": ["12.05.2010"]}
+    )
+    assert mappings["dates"]["12.05.2010"] == "14.05.2010"
+    assert "12.05.2010" not in mappings.get("sensitive", {})
+
+
+def test_excel_adjacent_cells_do_not_form_a_cross_cell_address(tmp_path, scan):
+    service, _run = scan
+    path = tmp_path / "synthetischer-tabellenkontext.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active.append(["Soziales Umfeld", "2"])
+    wb.save(path)
+
+    extracted = service.extract_text_from_file(str(path))
+    assert not anonymizer.STREET_PATTERN.search(extracted)
+    found = service.scan_files_for_sensitive_data([path])
+    assert not found["addresses"]
+    success, _count, output = service.anonymize_file_with_output(
+        str(path), anonymizer.AnonymProfile("K_TEST", "Lena Beispiel", "15.03.2016", mappings={})
+    )
+    assert success and output == path and path.exists()
+
+
+def test_empty_excel_workbook_still_anonymizes_successfully(tmp_path, scan):
+    path = tmp_path / "synthetisch-leer.xlsx"
+    openpyxl.Workbook().save(path)
+    profile = anonymizer.AnonymProfile("K_TEST", "Lena Beispiel", "15.03.2016", mappings={})
+    service, _run = scan
+    success, count, output = service.anonymize_file_with_output(str(path), profile)
+    assert success and count == 0 and output == path and path.exists()
+
+
+def test_iban_variants_are_scanned_as_complete_ids(scan):
+    _service, run = scan
+    values = (
+        "DE89-3704-0044-0532-0130-00",
+        "Bankverbindung DE89 3704 0044 0532 0130 00",
+    )
+    for text in values:
+        found = run(text)
+        assert text[text.index("DE89"): ] in found["ids"]
+
+
+def test_direct_file_scan_uses_the_same_id_detection_as_shared_scan(tmp_path, scan):
+    service, run = scan
+    original = "Bankverbindung DE89-3704-0044-0532-0130-00"
+    shared = run(original)
+    path = tmp_path / "synthetische-iban.txt"
+    path.write_text(original, encoding="utf-8")
+    profile = anonymizer.AnonymProfile("K_TEST", "Lena Beispiel", "15.03.2016", mappings={})
+    success, _count, _output = service.anonymize_file_with_output(str(path), profile)
+    assert success
+    identifier = "DE89-3704-0044-0532-0130-00"
+    assert identifier in shared["ids"]
+    assert identifier in profile.mappings["misc"]
+    assert identifier not in path.read_text(encoding="utf-8")
+
+
+def test_xlsx_formulas_are_scanned_replaced_and_checked(tmp_path, scan):
+    path = tmp_path / "synthetische-formel.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = '=HYPERLINK("mailto:private@example.org","Kontakt")'
+    ws["A2"] = '="Tel. "&A3'
+    ws["A3"] = "030/123456"
+    wb.save(path)
+
+    service, _run = scan
+    extracted = service.extract_text_from_file(str(path))
+    assert 'HYPERLINK("mailto:private@example.org"' in extracted
+    profile = anonymizer.AnonymProfile("K_TEST", "Lena Beispiel", "15.03.2016", mappings={})
+    success, _count, output = service.anonymize_file_with_output(str(path), profile)
+    assert success and output == path
+    result = openpyxl.load_workbook(path, data_only=False)
+    formula = result.active["A1"].value
+    assert isinstance(formula, str) and formula.startswith("=HYPERLINK(")
+    assert "private@example.org" not in formula
+    assert profile.mappings["emails"]["private@example.org"] in formula
+    assert "030/123456" not in result.active["A3"].value
+    result.close()
+
+
+@pytest.mark.parametrize("suffix", [".txt", ".docx", ".xlsx", ".eml"])
+def test_shared_postscan_rejects_residuals_for_output_formats(tmp_path, suffix):
+    original = "private@example.org"
+    path = tmp_path / ("synthetische-restprobe" + suffix)
+    if suffix == ".txt":
+        path.write_text(original, encoding="utf-8")
+    elif suffix == ".docx":
+        doc = anonymizer.Document()
+        doc.add_paragraph(original)
+        doc.save(path)
+    elif suffix == ".xlsx":
+        wb = openpyxl.Workbook()
+        wb.active["A1"] = original
+        wb.save(path)
+    else:
+        from email.message import EmailMessage
+        message = EmailMessage()
+        message.set_content(original)
+        path.write_bytes(message.as_bytes())
+
+    profile = anonymizer.AnonymProfile(
+        "K_TEST", "Lena Beispiel", "15.03.2016", mappings={"misc": {original: original}}
+    )
+    service = anonymizer.DocumentAnonymizer()
+    success, _count, output = service.anonymize_file_with_output(str(path), profile)
+    assert not success and output is None and not path.exists()
 
 
 def test_temp_profile_maps_new_categories_from_all_files_independent_of_order(tmp_path, monkeypatch):
@@ -203,7 +468,7 @@ def test_temp_profile_maps_new_categories_from_all_files_independent_of_order(tm
         encoding="utf-8",
     )
     second.write_text(
-        "Die Schwester heiratete am 12.05.2010. 43 Monate. "
+        "Die Schwester heiratete am 12.05.2010. Die Schwester ist 43 Monate alt. "
         "SCN1A c.123 A>G. Tel.: 0049 … 31\n"
         "w w w . klinik . d e\nkontakt @ klin1k . d e",
         encoding="utf-8",
@@ -224,7 +489,7 @@ def test_temp_profile_maps_new_categories_from_all_files_independent_of_order(tm
         "12.05.2010",
         "43 Monate",
         "SCN1A c.123 A>G",
-        "Sozialpädagoge",
+        "Der Vater arbeitet als Sozialpädagoge",
         "Die Mutter leidet an Diabetes.",
         "0049 … 31",
         "w w w . klinik . d e",
