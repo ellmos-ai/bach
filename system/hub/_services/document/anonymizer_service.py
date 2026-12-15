@@ -713,20 +713,28 @@ LABELED_PHONE_FRAGMENT_PATTERN = re.compile(
     r'(?P<value>[+0-9OIl()./ \t\-…]{3,32})'
 )
 
-SENSITIVE_ID_LABEL_PATTERN = re.compile(
-    r'(?ix)\b(?:'
+_SENSITIVE_ID_LABEL_SOURCE = (
     r'[i1l]\s*[b8]\s*a\s*n|b\s*[i1l]\s*c|'
     r'h\s*r\s*b|h\s*r\s*a|'
     r'v\s*r|vereinsregister|handelsregister|amtsgericht|'
     r'u\s*s\s*t(?:\s*[- ]?\s*id(?:nr)?\.?)?|'
     r'steuer(?:nummer|\s*[- ]?\s*nr\.?)|'
     r'blz|bankleitzahl|konto(?:nummer|\s*[- ]?\s*nr\.?)|kto\.?'
-    r')\b'
+)
+SENSITIVE_ID_LABEL_PATTERN = re.compile(r'(?ix)\b(?:' + _SENSITIVE_ID_LABEL_SOURCE + r')\b')
+SENSITIVE_ID_VALUE_PATTERN = re.compile(
+    r'(?ix)(?P<label>\b(?:' + _SENSITIVE_ID_LABEL_SOURCE + r')\b)'
+    r'(?:\s*[:#=]\s*|\s+)'
+    r'(?P<value>[^\r\n,;|]{2,80}?)'
+    r'(?=\s+\b(?:' + _SENSITIVE_ID_LABEL_SOURCE + r')\b|[,;|]|\r?\n|$)'
 )
 
 SENSITIVE_CONTACT_LABEL_PATTERN = re.compile(
     r'(?ix)\b(?:tel(?:efon)?|fax|mobil|telefax|durchwahl|e\s*[- ]?mail|'
     r'www|https?\s*[:/]|kontakt|bankverbindung)\b'
+)
+SENSITIVE_PERSON_LABEL_PATTERN = re.compile(
+    r'(?i)\b(?:name|person|anschrift|adresse|geburtsdatum|geburtstag|geboren)\b'
 )
 OCR_DOMAIN_PATTERN = re.compile(
     r'(?i)(?<![\w@.-])(?P<domain>(?:[A-Z0-9-](?:[ \t]*[A-Z0-9-]){0,62}[ \t]*\.\s*)+'
@@ -769,6 +777,9 @@ _AGE_VALUE_PATTERN = re.compile(
     r')(?!\w)'
 )
 _GENETIC_PATTERNS = (
+    # Gen-verankerte HGVS-Angaben müssen vollständig erfasst werden. Das
+    # absichtlich case-sensitive Symbol verhindert Treffer wie "siehe p. 12".
+    re.compile(r'(?<!\w)[A-Z][A-Z0-9]{1,10}\s+(?:c|p)\.\s*\(?\*?[-+]?\d+(?:[+-]\d+)?(?:_\*?[-+]?\d+(?:[+-]\d+)?)?\)?(?:\s*(?:[ACGT]+\s*>\s*[ACGT]+|(?:del|dup|ins|inv)[ACGT]*))?(?!\w)'),
     re.compile(r'(?i)(?<![A-Z0-9])(?:c|p)\.\s*\(?\*?[-+]?\d+(?:[+-]\d+)?(?:_\*?[-+]?\d+(?:[+-]\d+)?)?(?:[A-Z]{1,3}|\([^)]{2,24}\)|\?|=|>|del|dup|ins|inv)[A-Z0-9>*?=().-]*(?![A-Z0-9])'),
     re.compile(r'(?i)(?<!\w)p\.\(?[A-Z][a-z]{2}\d+(?:[A-Z][a-z]{2}|Ter|\*)?\)?'),
     re.compile(r'(?i)(?<!\w)\d{1,2}[pq]\d{1,2}(?:\.\d+)?(?!\w)'),
@@ -791,6 +802,67 @@ def _append_unique(target: List[str], value: str) -> None:
     value = value.strip()
     if value and value not in target:
         target.append(value)
+
+
+def _whitelist_patterns(whitelist: Iterable[str]) -> List["re.Pattern"]:
+    """Compile exact whitelist values with token boundaries, never substrings."""
+    patterns = []
+    for value in whitelist:
+        value = value.strip()
+        if not value:
+            continue
+        escaped = re.escape(value)
+        escaped = escaped.replace(r"\ ", r"\s+")
+        if "@" in value:
+            left, right = r"(?<![\w.%+-])", r"(?![\w.-])"
+        elif "." in value and " " not in value:
+            left, right = r"(?<![\w.-])", r"(?![\w.-])"
+        else:
+            left, right = r"(?<!\w)", r"(?!\w)"
+        patterns.append(re.compile(left + escaped + right, re.IGNORECASE))
+    return patterns
+
+
+def _whitelist_spans(text: str, whitelist: Iterable[str]) -> List[Tuple[int, int]]:
+    return [match.span() for pattern in _whitelist_patterns(whitelist) for match in pattern.finditer(text)]
+
+
+def _unprotected_segments(text: str, protected_spans: Iterable[Tuple[int, int]]) -> List[str]:
+    """Split text around protected tokens so only the exact whitelist value survives."""
+    merged = []
+    for start, end in sorted(protected_spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    segments = []
+    cursor = 0
+    for start, end in merged:
+        if start > cursor:
+            segments.append(text[cursor:start])
+        cursor = max(cursor, end)
+    if cursor < len(text):
+        segments.append(text[cursor:])
+    result = []
+    for segment in segments:
+        residual = SENSITIVE_ID_LABEL_PATTERN.sub("", segment)
+        residual = SENSITIVE_CONTACT_LABEL_PATTERN.sub("", residual)
+        residual = SENSITIVE_PERSON_LABEL_PATTERN.sub("", residual)
+        if re.search(r"[\w@]", residual):
+            result.append(segment)
+    return result
+
+
+def _extract_labeled_id_values(text: str, whitelist: Iterable[str] = ()) -> List[str]:
+    """Extract the value after a bank/register label as a separate reversible key."""
+    values = []
+    allowed_patterns = _whitelist_patterns(whitelist)
+    for match in SENSITIVE_ID_VALUE_PATTERN.finditer(text):
+        value = re.sub(r"\s+(?:und|sowie|bzw\.?)\s*$", "", match.group("value"), flags=re.IGNORECASE)
+        value = value.strip(" \t:#=-–").rstrip(" .")
+        if value and not any(pattern.fullmatch(value) for pattern in allowed_patterns):
+            _append_unique(values, value)
+    return values
 
 
 def _coarse_age_range(value: str) -> str:
@@ -860,11 +932,17 @@ def _contextual_sensitive_values(text: str, whitelist: Iterable[str] = ()) -> Di
         nonspace = [char for char in line if not char.isspace()]
         special_ratio = (sum(not char.isalnum() for char in nonspace) / len(nonspace)) if nonspace else 0
         repeated_ocr_signature = line_counts[line] > 1 and len(nonspace) >= 14 and special_ratio >= 0.12
-        protected_line = any(value in line.casefold() for value in allowed)
-        official_email = any(
-            (match.group("email").casefold().split("@", 1)[1].split(".", 1)[0] in {"amt", "jugendamt", "firma"})
-            for match in EMAIL_PATTERN.finditer(line)
-        )
+        protected_spans = _whitelist_spans(line, allowed)
+        official_domains = {"amt", "jugendamt", "firma"}
+        allowed_values = {value.casefold().strip() for value in allowed if value.strip()}
+        for pattern in (EMAIL_PATTERN, OCR_EMAIL_PATTERN):
+            for match in pattern.finditer(line):
+                email = match.groupdict().get("email") or match.group(0)
+                compact = re.sub(r"\s+", "", email).casefold()
+                domain = compact.rsplit("@", 1)[-1] if "@" in compact else ""
+                if (domain.split(".", 1)[0] in official_domains
+                        or compact in allowed_values or domain in allowed_values):
+                    protected_spans.append(match.span("email") if "email" in match.groupdict() else match.span())
         starts_contact_field = bool(re.match(
             r'(?i)^\s*(?:kontakt|e\s*[- ]?mail|email|www|https?\s*[:/]|'
             r'tel(?:efon)?|fax|mobil|telefax|durchwahl)\b', line
@@ -878,8 +956,8 @@ def _contextual_sensitive_values(text: str, whitelist: Iterable[str] = ()) -> Di
         )) and (contact_value or has_id_label)
         multi_signal_line = has_street and signals >= 2 and special_ratio >= 0.08
         if marked_contact_line or multi_signal_line or repeated_ocr_signature:
-            if not protected_line and not official_email:
-                _append_unique(found["sensitive_lines"], line)
+            for segment in _unprotected_segments(line, protected_spans):
+                _append_unique(found["sensitive_lines"], segment)
         ocr_email_spans = ([match.span("email") for match in OCR_EMAIL_PATTERN.finditer(line)]
                            if "@" in line else [])
         for match in OCR_DOMAIN_PATTERN.finditer(line):
@@ -1909,6 +1987,8 @@ class DocumentAnonymizer:
             "domains": [],
             "ocr_emails": [],
         }
+        allowed = [*self.global_whitelist.get("names", []),
+                   *self.global_whitelist.get("organizations", []), *(whitelist or [])]
 
         # Telefonnummern finden
         phones = PHONE_PATTERN.findall(text)
@@ -1917,6 +1997,8 @@ class DocumentAnonymizer:
 
         # Konto- und Kennnummern (IBAN, BIC, Steuer-ID, Versichertennummern), R7-F2
         found["ids"] = list(dict.fromkeys(m.group(0) for regex in ID_PATTERNS for m in regex.finditer(text)))
+        for value in _extract_labeled_id_values(text, allowed):
+            _append_unique(found["ids"], value)
 
         # Adressen finden
         addresses = STREET_PATTERN.findall(text)
@@ -1945,7 +2027,6 @@ class DocumentAnonymizer:
         # Generische Personennamen-Erkennung (spaCy NER, DE+EN) -- Hauptmechanismus
         # fuer unbekannte Drittpersonen; faengt auch Namen und Schreibvarianten,
         # die keine Regel/Liste explizit vorgesehen hat.
-        allowed = [*self.global_whitelist.get("names", []), *self.global_whitelist.get("organizations", []), *(whitelist or [])]
         ner_names = detect_person_names_ner(text, whitelist=allowed)
         found["ner_person_names"] = ner_names
         found["emails"] = _find_sensitive_emails(text, [*ner_names, *found["table_row_names"]], allowed,
@@ -2225,11 +2306,32 @@ class DocumentAnonymizer:
 
             elif suffix in (".xlsx", ".xls") and EXCEL_AVAILABLE:
                 wb = openpyxl.load_workbook(str(path), data_only=True)
+                extracted_lines = []
                 for sheet in wb.worksheets:
                     for row in sheet.iter_rows():
+                        values = []
                         for cell in row:
-                            if cell.value:
-                                text += str(cell.value) + " "
+                            value = cell.value
+                            if isinstance(value, (datetime, date)):
+                                values.append(value.isoformat()[:10])
+                            else:
+                                values.append(str(value).strip() if value is not None else "")
+                        # Jede Zelle bleibt eine eigene Scan-Zeile. So treffen
+                        # Zeilenerkenner und zellweise Ersetzung dieselben Werte.
+                        extracted_lines.extend(value for value in values if value)
+                        # Labels und Werte stehen in Tabellen oft nebeneinander.
+                        # Die synthetische Zeile liefert den Kontext; der Wert
+                        # bleibt zugleich separat als Mapping-Schlüssel erkennbar.
+                        for index, label in enumerate(values[:-1]):
+                            value = values[index + 1]
+                            if not label or not value:
+                                continue
+                            if (SENSITIVE_ID_LABEL_PATTERN.search(label)
+                                    or SENSITIVE_CONTACT_LABEL_PATTERN.search(label)
+                                    or SENSITIVE_PERSON_LABEL_PATTERN.search(label)
+                                    or _PERSON_DATE_CONTEXT_PATTERN.search(label)):
+                                extracted_lines.append(f"{label.rstrip(' :#=')} : {value}")
+                text = "\n".join(extracted_lines)
                 wb.close()
 
             elif suffix == ".eml":
@@ -2290,7 +2392,15 @@ class DocumentAnonymizer:
             "emails": [],
             "addresses": [],
             "table_row_names": [],
-            "ner_person_names": []
+            "ner_person_names": [],
+            "person_dates": [],
+            "ages": [],
+            "genetics": [],
+            "parent_professions": [],
+            "family_health": [],
+            "sensitive_lines": [],
+            "domains": [],
+            "ocr_emails": [],
         }
 
         supported = {".docx", ".doc", ".txt", ".md", ".pdf", ".xlsx", ".xls", ".eml", ".msg"}
@@ -2299,8 +2409,7 @@ class DocumentAnonymizer:
         whitelist = tuple(whitelist or [])
         email_candidates = []
 
-        for filepath in filepaths:
-            filepath = Path(filepath)
+        for filepath in sorted((Path(path) for path in filepaths), key=lambda path: str(path).casefold()):
             if filepath.is_file() and filepath.suffix.lower() in supported:
                 text = self.extract_text_from_file(str(filepath))
                 found = self.scan_text_for_sensitive_data(text, known_names=known_names, manual_terms=manual_terms, whitelist=whitelist)
@@ -2437,11 +2546,31 @@ class DocumentAnonymizer:
         # Gleiche/verschachtelte Wurzeln VOR jeder Schreibaktion ablehnen (mkdir, Profil, Schluessel)
         ensure_disjoint_roots(src, dest)
 
+        # Erst alle Eingaben gemeinsam scannen und das Profil anreichern.
+        # Dadurch ist die Abdeckung unabhängig von der Verarbeitungsreihenfolge.
+        files = sorted(
+            (f for f in src.rglob("*") if f.is_file() and not f.name.startswith(".")),
+            key=lambda path: str(path.relative_to(src)).casefold(),
+        )
+        supported = {".docx", ".doc", ".txt", ".md", ".pdf", ".xlsx", ".xls", ".eml", ".msg"}
+        scan_files = [path for path in files if path.suffix.lower() in supported]
+        if scan_files:
+            try:
+                scanned = self.scan_files_for_sensitive_data(
+                    scan_files,
+                    known_names=profile.mappings.get("names", {}).keys(),
+                    manual_terms=profile.mappings.get("misc", {}).keys(),
+                    whitelist=profile.whitelist,
+                )
+                self._add_scanned_mappings(profile.mappings, scanned)
+            except Exception:
+                # Ohne vollständigen Vorab-Scan darf keine Rohkopie im Ziel
+                # entstehen. Die Meldung enthält bewusst keine Aktenwerte.
+                raise RuntimeError("Vorab-Scan fehlgeschlagen; es wurde keine Ausgabe geschrieben.") from None
+
         dest.mkdir(parents=True, exist_ok=True)
         (dest / "output").mkdir(exist_ok=True)
 
-        # Dateien zaehlen
-        files = [f for f in src.rglob("*") if f.is_file() and not f.name.startswith(".")]
         self._progress = ProgressInfo(total_files=len(files), status="anonymizing")
 
         # Dateien verarbeiten
@@ -2585,6 +2714,7 @@ class DocumentAnonymizer:
             text = path.read_text(encoding="latin-1")
 
         count = 0
+        had_content = False
         sorted_replacements = self._sorted_replacements(profile)
 
         for old, new in sorted_replacements:
@@ -2828,13 +2958,17 @@ class DocumentAnonymizer:
         count = 0
         sorted_replacements = self._sorted_replacements(profile)
 
-        date_mappings = profile.mappings.get("dates", {})
+        date_mappings = {}
+        for category in ("dates", "sensitive", "misc"):
+            date_mappings.update(profile.mappings.get(category, {}))
 
         # Alle Tabellenblätter durchgehen
         for sheet_name in wb.sheetnames:
             sheet = wb[sheet_name]
             for row in sheet.iter_rows():
                 for cell in row:
+                    if cell.value is not None and str(cell.value).strip():
+                        had_content = True
                     if cell.value and isinstance(cell.value, str):
                         original = cell.value
                         new_value = original
@@ -2849,8 +2983,12 @@ class DocumentAnonymizer:
                         # Objekt, NICHT als Text "TT.MM.JJJJ" -- der str()-Zweig
                         # oben griff hier nie, das echte Datum blieb also in
                         # jeder Datums-formatierten Zelle unanonymisiert.
-                        cell_date_str = cell.value.strftime("%d.%m.%Y")
-                        fake_str = date_mappings.get(cell_date_str)
+                        cell_date_forms = (
+                            cell.value.strftime("%d.%m.%Y"),
+                            cell.value.strftime("%Y-%m-%d"),
+                        )
+                        fake_str = next((date_mappings[value] for value in cell_date_forms
+                                         if value in date_mappings), None)
                         if fake_str:
                             try:
                                 fake_dt = datetime.strptime(fake_str, "%d.%m.%Y")
@@ -2864,11 +3002,65 @@ class DocumentAnonymizer:
                                     cell.value = fake_dt.date()
                                 count += 1
                             except ValueError:
-                                pass
+                                # Kontextuelle Personendaten werden als
+                                # Platzhalter gemappt, nicht als Tarn-Datum.
+                                cell.value = fake_str
+                                count += 1
 
         wb.save(str(path))
         wb.close()
+        # Der Excel-Pfad wird nach dem Schreiben erneut über dieselbe
+        # Extraktion und Erkennung geprüft. Ein Restwert verwirft die Ausgabe.
+        try:
+            post_text = self.extract_text_from_file(str(path))
+            if had_content and not post_text.strip():
+                return False, 0
+            post_scan = self.scan_text_for_sensitive_data(post_text, whitelist=profile.whitelist)
+        except Exception:
+            return False, 0
+        if self._has_unmasked_sensitive_findings(post_scan, profile):
+            return False, 0
         return True, count
+
+    @staticmethod
+    def _has_unmasked_sensitive_findings(
+        findings: Dict[str, List[str]], profile: AnonymProfile
+    ) -> bool:
+        """Return true when a post-anonymization scan finds an unmasked value."""
+        replacements = [value for mapping in profile.mappings.values() for value in mapping.values() if value]
+        whitelist_patterns = _whitelist_patterns(profile.whitelist or [])
+
+        def is_placeholder(value: str) -> bool:
+            return bool(re.fullmatch(r"\[[A-Z0-9_ -]{1,80}_ANON\]", value.strip(), re.IGNORECASE))
+
+        def is_replacement(value: str) -> bool:
+            folded = value.casefold()
+            return any(
+                folded == replacement.casefold()
+                or (len(folded) >= 4 and folded in replacement.casefold())
+                for replacement in replacements
+            )
+
+        for category, values in findings.items():
+            for value in values:
+                if (not value or is_placeholder(value) or is_replacement(value)
+                        or any(pattern.fullmatch(value.strip()) for pattern in whitelist_patterns)):
+                    continue
+                if category != "sensitive_lines":
+                    return True
+
+                residual = re.sub(r"\[[A-Z0-9_ -]{1,80}_ANON\]", "", value, flags=re.IGNORECASE)
+                for replacement in sorted(replacements, key=len, reverse=True):
+                    if len(replacement) >= 4:
+                        residual = re.sub(re.escape(replacement), "", residual, flags=re.IGNORECASE)
+                for pattern in whitelist_patterns:
+                    residual = pattern.sub("", residual)
+                residual = SENSITIVE_ID_LABEL_PATTERN.sub("", residual)
+                residual = SENSITIVE_CONTACT_LABEL_PATTERN.sub("", residual)
+                residual = SENSITIVE_PERSON_LABEL_PATTERN.sub("", residual)
+                if re.search(r"[\w@]", residual):
+                    return True
+        return False
 
     def _anonymize_filename(self, filepath: Path, profile: AnonymProfile) -> Path:
         """

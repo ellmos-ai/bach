@@ -998,7 +998,8 @@ Interpersonelle Interaktionen:
             "phones": {},
             "ids": {},  # Konto- und Kennnummern aus dem Akten-Scan (R7-F2)
             "emails": {},
-            "misc": {}
+            "misc": {},
+            "sensitive": {},
         }
 
         # Hauptname
@@ -1173,6 +1174,12 @@ Interpersonelle Interaktionen:
                     fake_addr = _generate_fake_address()
                     mappings["addresses"][addr] = fake_addr
 
+            # Kontextuelle Erkennungen (u. a. Personendaten, Alter, Genetik,
+            # Angehörigenangaben, OCR-Kontaktzeilen und Domains) werden wie
+            # andere Scanfunde reversibel im Profil abgelegt.
+            DocumentAnonymizer._add_contextual_mappings(mappings, scanned)
+            identity.update(mappings["sensitive"])
+
             # Personennamen von Drittpersonen (z.B. andere Kinder in Gruppen-
             # protokollen) -- werden sonst von KEINER Erkennung erfasst, da nur
             # explizit uebergebene Namen (Klient/Eltern) gemappt werden.
@@ -1226,7 +1233,8 @@ Interpersonelle Interaktionen:
 
         # Regex-Funde (Telefon, Mail, Adressen) sind sichere Kennungen; kurze Woerter (< 3) und
         # Whitelist nicht, sonst sperrt die Pruefung ohne Wortgrenzen-Sinn ("li.", Amtspersonen).
-        identity |= set(mappings["phones"]) | set(mappings["ids"]) | set(mappings["emails"]) | set(mappings["addresses"])
+        identity |= (set(mappings["phones"]) | set(mappings["ids"]) | set(mappings["emails"])
+                     | set(mappings["addresses"]) | set(mappings["sensitive"]))
         wl_lower = {w.lower() for w in wl}
         identity_terms = sorted(t for t in identity if len(t.strip()) >= 3 and t.lower() not in wl_lower)
 
