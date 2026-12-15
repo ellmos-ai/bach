@@ -813,7 +813,7 @@ _PARENT_PROFESSION_PATTERN = re.compile(
 _PARENT_PROFESSION_SIMPLE_PATTERN = re.compile(
     r'(?i:\b(?:der\s+|die\s+)?(?:vater|mutter|eltern|bruder|schwester|'
     r'angehörige|angehoerige)\b[^.!?;\n]{0,40}?\b(?:ist|war)\s+'
-    r'(?:(?:von\s+beruf)\s+)?'
+    r'(?:(?:von\s+beruf)\s+)?)'
     r'(?P<value>[A-ZÄÖÜ][\wäöüß-]*)'
 )
 _PARENT_PROFESSION_LABEL_PATTERN = re.compile(

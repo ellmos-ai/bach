@@ -567,3 +567,13 @@ def test_new_replacements_roundtrip_through_deanonymizer(tmp_path, scan):
     assert success
     assert path.read_text(encoding="utf-8") == original
 
+
+
+def test_anonymizer_module_imports_and_profession_pattern_is_case_sensitive():
+    """Befund 11/P: Modul laedt; Beruf nur als grossgeschriebenes Substantiv."""
+    import importlib
+
+    mod = importlib.import_module("hub._services.document.anonymizer_service")
+    found = [m.group("value") for m in mod._PARENT_PROFESSION_SIMPLE_PATTERN.finditer(
+        "Der Vater ist Schreiner. Die Mutter ist sehr engagiert. Der Vater war beim Gespraech anwesend.")]
+    assert found == ["Schreiner"]
