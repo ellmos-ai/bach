@@ -569,7 +569,8 @@ class TempAnonymProfile:
             fake_geburtsdatum=self.fake_geburtsdatum,
             mappings=self.mappings,
             created=self.created,
-            whitelist=self.whitelist
+            whitelist=self.whitelist,
+            identity_terms=self.identity_terms,
         )
 
 

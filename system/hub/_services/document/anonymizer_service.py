@@ -2158,6 +2158,30 @@ def ensure_disjoint_roots(source: Path, target: Path) -> None:
         raise ValueError("Quell- und Ausgabeordner duerfen weder gleich noch ineinander verschachtelt sein")
 
 
+def _docx_root(container):
+    return getattr(container, "_element", None) or getattr(container, "element", None)
+
+
+def _iter_docx_textbox_paragraphs(container):
+    if not DOCX_AVAILABLE:
+        return
+    root = _docx_root(container)
+    if root is None:
+        return
+    for paragraph_xml in root.xpath(".//w:txbxContent//w:p"):
+        yield DocxParagraph(paragraph_xml, container)
+
+
+def _docx_container_text(container) -> List[str]:
+    paragraphs = [paragraph.text for paragraph in getattr(container, "paragraphs", [])]
+    for table in getattr(container, "tables", []):
+        for row in table.rows:
+            for cell in row.cells:
+                paragraphs.append(cell.text)
+    paragraphs.extend(p.text for p in _iter_docx_textbox_paragraphs(container))
+    return paragraphs
+
+
 class DocumentAnonymizer:
     """
     Anonymisiert Dokumente durch konsistente Pseudonymisierung.
@@ -2549,28 +2573,35 @@ class DocumentAnonymizer:
         )
 
     def extract_text_from_file(self, filepath: str) -> str:
-        """
-        Extrahiert Text aus einer Datei zum Scannen.
+        """Best-effort-Extraktion für allgemeine Anzeige- und Suchpfade."""
+        try:
+            return self._extract_text_from_file(filepath, strict=False, require_content=False)
+        except Exception as e:
+            print(f"[WARN] Text-Extraktion fehlgeschlagen: {e}")
+            return ""
 
-        Args:
-            filepath: Pfad zur Datei
+    def extract_text_from_file_strict(self, filepath: str, *, require_content: bool = True) -> str:
+        """Strenge Extraktion für Vorabscan und Ausgabegate; Fehler brechen den Lauf ab."""
+        return self._extract_text_from_file(filepath, strict=True, require_content=require_content)
 
-        Returns:
-            Extrahierter Text
-        """
+    def _extract_text_from_file(self, filepath: str, *, strict: bool, require_content: bool) -> str:
         path = Path(filepath)
         suffix = path.suffix.lower()
+        if not path.is_file():
+            raise FileNotFoundError(f"Eingabedatei fehlt: {path.name}")
         text = ""
 
         try:
-            if suffix == ".docx" and DOCX_AVAILABLE:
+            if suffix == ".docx":
+                if not DOCX_AVAILABLE:
+                    raise RuntimeError("python-docx ist nicht verfügbar")
                 doc = Document(str(path))
-                paragraphs = [p.text for p in doc.paragraphs]
-                # Auch Tabellen
-                for table in doc.tables:
-                    for row in table.rows:
-                        for cell in row.cells:
-                            paragraphs.append(cell.text)
+                paragraphs = _docx_container_text(doc)
+                for section in doc.sections:
+                    for part in (section.header, section.first_page_header, section.even_page_header,
+                                 section.footer, section.first_page_footer, section.even_page_footer):
+                        if part:
+                            paragraphs.extend(_docx_container_text(part))
                 text = "\n".join(paragraphs)
 
             elif suffix == ".doc":
@@ -2587,13 +2618,24 @@ class DocumentAnonymizer:
                 except UnicodeDecodeError:
                     text = path.read_text(encoding="latin-1")
 
-            elif suffix == ".pdf" and FITZ_AVAILABLE:
+            elif suffix == ".pdf":
+                if not FITZ_AVAILABLE:
+                    raise RuntimeError("PyMuPDF ist nicht verfügbar")
                 doc = fitz.open(str(path))
-                for page in doc:
-                    text += page.get_text()
-                doc.close()
+                try:
+                    extracted_pages = []
+                    for page in doc:
+                        page_text = page.get_text()
+                        if page.get_images(full=True) and not page_text.strip():
+                            raise ValueError("PDF enthält eine Bildseite ohne Textebene")
+                        extracted_pages.append(page_text)
+                    text = "\n".join(extracted_pages)
+                finally:
+                    doc.close()
 
-            elif suffix in (".xlsx", ".xls") and EXCEL_AVAILABLE:
+            elif suffix in (".xlsx", ".xls"):
+                if not EXCEL_AVAILABLE:
+                    raise RuntimeError("openpyxl ist nicht verfügbar")
                 # Read formula source as well as ordinary cells. Cached formula
                 # results may be missing or stale and can hide embedded PII.
                 wb = openpyxl.load_workbook(str(path), data_only=False)
@@ -2632,9 +2674,18 @@ class DocumentAnonymizer:
 
             elif suffix == ".msg":
                 # Outlook-Binaerformat (optionale extract-msg-Bibliothek)
+                if not MSG_AVAILABLE:
+                    raise RuntimeError("extract-msg ist nicht verfügbar")
                 text = _extract_msg_text(str(path))
+            elif strict:
+                raise ValueError(f"Nicht unterstütztes Dateiformat: {suffix or '(ohne Endung)'}")
         except Exception as e:
+            if strict:
+                raise RuntimeError(f"Strenge Extraktion fehlgeschlagen für {path.name}") from e
             print(f"[WARN] Text-Extraktion fehlgeschlagen fuer {path.name}: {e}")
+
+        if strict and require_content and path.stat().st_size > 0 and not text.strip():
+            raise ValueError(f"Nicht-leere Eingabe ohne extrahierbaren Text: {path.name}")
 
         return text
 
@@ -2749,7 +2800,10 @@ class DocumentAnonymizer:
         """
         # Direct and multi-file processing share the same detector so additions
         # to scan_text_for_sensitive_data cannot silently bypass this path.
-        text = self.extract_text_from_file(filepath)
+        try:
+            text = self.extract_text_from_file_strict(filepath)
+        except Exception:
+            return False, 0, None
         scanned = self.scan_text_for_sensitive_data(
             text,
             known_names=profile.mappings.get("names", {}).keys(),
@@ -2773,6 +2827,7 @@ class DocumentAnonymizer:
         """Wie _apply_profile_to_file, mit verbindlichem Ausgabepfad (None = keine Ausgabe)."""
         path = Path(filepath)
         suffix = path.suffix.lower()
+        input_nonempty = path.exists() and path.stat().st_size > 0
         if suffix == ".doc":
             success, count, output_path = self._convert_doc_to_txt(path, profile)
         elif suffix == ".msg":
@@ -2791,12 +2846,12 @@ class DocumentAnonymizer:
         # A shared post-scan gate covers every output format, including
         # converted legacy files. Any residual finding invalidates the output.
         try:
-            post_text = self.extract_text_from_file(str(output_path))
-            scan_text = self._mask_profile_replacements_for_scan(post_text, profile)
-            post_scan = self.scan_text_for_sensitive_data(scan_text, whitelist=profile.whitelist)
+            post_text = self.extract_text_from_file_strict(
+                str(output_path), require_content=input_nonempty
+            )
         except Exception:
-            post_scan = {"scan_failed": ["unreadable output"]}
-        if self._has_unmasked_sensitive_findings(post_scan, profile):
+            post_text = None
+        if post_text is None or self._has_unmasked_sensitive_findings(post_text, profile):
             output_path.unlink(missing_ok=True)
             if output_path != path:
                 path.unlink(missing_ok=True)
@@ -2990,23 +3045,24 @@ class DocumentAnonymizer:
                     else:
                         paragraph.add_run(new_p_text)
 
-        # Paragraphen
-        replace_in_paragraphs(doc.paragraphs)
+        def replace_in_container(container):
+            replace_in_paragraphs(getattr(container, "paragraphs", []))
+            for table in getattr(container, "tables", []):
+                for row in table.rows:
+                    for cell in row.cells:
+                        replace_in_paragraphs(cell.paragraphs)
+            replace_in_paragraphs(list(_iter_docx_textbox_paragraphs(container)))
 
-        # Tabellen
-        for table in doc.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    replace_in_paragraphs(cell.paragraphs)
+        replace_in_container(doc)
 
         # Header/Footer
         for section in doc.sections:
             for header in [section.header, section.first_page_header, section.even_page_header]:
                 if header:
-                    replace_in_paragraphs(header.paragraphs)
+                    replace_in_container(header)
             for footer in [section.footer, section.first_page_footer, section.even_page_footer]:
                 if footer:
-                    replace_in_paragraphs(footer.paragraphs)
+                    replace_in_container(footer)
 
         doc.save(str(path))
         return True, count
@@ -3317,16 +3373,11 @@ class DocumentAnonymizer:
         # Der Excel-Pfad wird nach dem Schreiben erneut über dieselbe
         # Extraktion und Erkennung geprüft. Ein Restwert verwirft die Ausgabe.
         try:
-            post_text = self.extract_text_from_file(str(path))
-            if had_content and not post_text.strip():
-                path.unlink(missing_ok=True)
-                return False, 0
-            scan_text = self._mask_profile_replacements_for_scan(post_text, profile)
-            post_scan = self.scan_text_for_sensitive_data(scan_text, whitelist=profile.whitelist)
+            post_text = self.extract_text_from_file_strict(str(path))
         except Exception:
             path.unlink(missing_ok=True)
             return False, 0
-        if self._has_unmasked_sensitive_findings(post_scan, profile):
+        if self._has_unmasked_sensitive_findings(post_text, profile):
             path.unlink(missing_ok=True)
             return False, 0
         return True, count
@@ -3360,50 +3411,58 @@ class DocumentAnonymizer:
         return residual_text
 
     @staticmethod
-    def _has_unmasked_sensitive_findings(
-        findings: Dict[str, List[str]], profile: AnonymProfile
-    ) -> bool:
-        """Return true when a post-anonymization scan finds an unmasked value."""
-        source_values = {
-            key.casefold() for mapping in profile.mappings.values() for key in mapping if key
+    def _has_unmasked_sensitive_findings(text: str, profile: AnonymProfile) -> bool:
+        """Strict output gate: mapped identities and hard identifiers only."""
+        identity_terms = {
+            term for mapping in profile.mappings.values() for term in mapping if term
         }
-        replacements = [
-            value for mapping in profile.mappings.values() for key, value in mapping.items()
-            if value and value.casefold() not in source_values
+        identity_terms.update(getattr(profile, "identity_terms", []) or [])
+        for term in identity_terms:
+            if not term or re.fullmatch(r"\[[A-Z0-9_ -]{1,80}_ANON\]", term, re.IGNORECASE):
+                continue
+            left = r"(?<!\w)" if term[0].isalnum() or term[0] == "_" else ""
+            right = r"(?!\w)" if term[-1].isalnum() or term[-1] == "_" else ""
+            if re.search(left + re.escape(term) + right, text, re.IGNORECASE):
+                return True
+
+        mapped_outputs = [
+            value for mapping in profile.mappings.values() for value in mapping.values() if value
         ]
-        whitelist_patterns = _whitelist_patterns(profile.whitelist or [])
+        whitelist = profile.whitelist or []
 
-        def is_placeholder(value: str) -> bool:
-            return bool(re.fullmatch(r"\[[A-Z0-9_ -]{1,80}_ANON\]", value.strip(), re.IGNORECASE))
+        def is_safe_value(value: str, kind: str) -> bool:
+            if not value or re.fullmatch(r"\[[A-Z0-9_ -]{1,80}_ANON\]", value.strip(), re.IGNORECASE):
+                return True
+            allowed = [*mapped_outputs, *whitelist]
+            if kind == "phone":
+                normalize = lambda item: re.sub(r"\D", "", item)
+            elif kind in ("email", "ocr_email"):
+                normalize = lambda item: re.sub(r"\s+", "", item).casefold()
+            else:
+                normalize = lambda item: re.sub(r"[^A-Z0-9]", "", item.upper())
+            candidate = normalize(value)
+            return bool(candidate and any(candidate == normalize(item) for item in allowed))
 
-        def is_replacement(value: str) -> bool:
-            folded = value.casefold()
-            return any(
-                folded == replacement.casefold()
-                or (len(folded) >= 4 and folded in replacement.casefold())
-                for replacement in replacements
-            )
+        hard_matches: List[Tuple[str, str]] = []
+        for match in EMAIL_PATTERN.finditer(text):
+            hard_matches.append((match.group("email"), "email"))
+        for match in OCR_EMAIL_PATTERN.finditer(text) if "@" in text else ():
+            hard_matches.append((match.groupdict().get("email") or match.group(0), "ocr_email"))
+        for match in PHONE_PATTERN.finditer(text):
+            if len(re.findall(r"\d", match.group(0))) >= 7:
+                hard_matches.append((match.group(0), "phone"))
+        for match in LABELED_PHONE_FRAGMENT_PATTERN.finditer(text):
+            value = match.group("value").strip().rstrip(".,;:")
+            if len(re.findall(r"\d", value)) >= 7:
+                hard_matches.append((value, "phone"))
+        for regex in (*ID_PATTERNS, OCR_IBAN_PATTERN):
+            for match in regex.finditer(text):
+                hard_matches.append((match.groupdict().get("value") or match.group(0), "id"))
+        for pattern in (SENSITIVE_ID_VALUE_PATTERN, REGISTER_ID_VALUE_PATTERN):
+            for match in pattern.finditer(text):
+                hard_matches.append((match.groupdict().get("value") or match.group(0), "id"))
 
-        for category, values in findings.items():
-            for value in values:
-                if (not value or is_placeholder(value) or is_replacement(value)
-                        or any(pattern.fullmatch(value.strip()) for pattern in whitelist_patterns)):
-                    continue
-                if category != "sensitive_lines":
-                    return True
-
-                residual = re.sub(r"\[[A-Z0-9_ -]{1,80}_ANON\]", "", value, flags=re.IGNORECASE)
-                for replacement in sorted(replacements, key=len, reverse=True):
-                    if len(replacement) >= 4:
-                        residual = re.sub(re.escape(replacement), "", residual, flags=re.IGNORECASE)
-                for pattern in whitelist_patterns:
-                    residual = pattern.sub("", residual)
-                residual = SENSITIVE_ID_LABEL_PATTERN.sub("", residual)
-                residual = SENSITIVE_CONTACT_LABEL_PATTERN.sub("", residual)
-                residual = SENSITIVE_PERSON_LABEL_PATTERN.sub("", residual)
-                if re.search(r"[\w@]", residual):
-                    return True
-        return False
+        return any(not is_safe_value(value, kind) for value, kind in hard_matches)
 
     def _anonymize_filename(self, filepath: Path, profile: AnonymProfile) -> Path:
         """
