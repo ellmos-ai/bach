@@ -449,9 +449,14 @@ class _ToolBudget:
             raise ReportHostPortError("source_extraction_incomplete")
         return min(self.per_call, left)
 
-    def charge_ocr(self) -> None:
+    def check(self) -> None:
+        """Raise unless there is both time and an OCR call left (asked BEFORE an image is decoded)."""
+        self.timeout()
         if self.ocr_calls_left <= 0:
             raise ReportHostPortError("source_extraction_incomplete")
+
+    def charge_ocr(self) -> None:
+        self.check()
         self.ocr_calls_left -= 1
 
 
@@ -607,6 +612,8 @@ class BachDocumentReaderPort:
                 width, height = probe.size
                 if width < 1 or height < 1 or width * height > cls._MAX_IMAGE_PIXELS:
                     raise ReportHostPortError("unsupported_source")
+                if getattr(probe, "n_frames", 1) > 1:  # multi-page tiff: only the first frame would be read
+                    raise ReportHostPortError("source_extraction_incomplete")
                 probe.verify()
             with Image.open(BytesIO(data), formats=kinds) as picture:
                 picture.load()
@@ -653,22 +660,82 @@ class BachDocumentReaderPort:
         return buffer.getvalue()
 
     @classmethod
-    def _render_page(cls, path: Path, number: int, budget: _ToolBudget | None = None) -> bytes | None:
-        """PNG of one page (1-based): poppler's pdftoppm, PyMuPDF (AGPL, optional) only when pdftoppm is not installed."""
+    def _page_size(cls, page: Any) -> tuple[int, int, float]:
+        """(width_px, height_px, user_unit) of a page at 200 dpi; refuses zero, non-finite and oversized pages."""
+        box = page.mediabox
+        unit = page.get("/UserUnit", 1.0)
+        unit = unit.get_object() if hasattr(unit, "get_object") else unit
+        width, height, unit = abs(float(box.width)), abs(float(box.height)), float(unit)
+        if not all(math.isfinite(value) and value > 0 for value in (width, height, unit)):
+            raise ReportHostPortError("source_extraction_incomplete")
+        width_px, height_px = width * unit * 200 / 72, height * unit * 200 / 72
+        if width_px * height_px > cls._MAX_IMAGE_PIXELS:
+            raise ReportHostPortError("source_extraction_incomplete")
+        return max(1, math.ceil(width_px)), max(1, math.ceil(height_px)), unit
+
+    @classmethod
+    def _render_page(cls, path: Path, number: int, budget: _ToolBudget | None = None,
+                     size: tuple[int, int, float] = (1700, 2200, 1.0)) -> bytes | None:
+        """PNG of one page (1-based): poppler's pdftoppm, PyMuPDF (AGPL, optional) only when pdftoppm is not installed.
+
+        `size` comes from `_page_size`; pdftoppm gets its long edge as -scale-to, so it can never render more than that.
+        """
         pdftoppm = cls._tool("pdftoppm")
         if pdftoppm:
             return cls._run(
-                [pdftoppm, "-png", "-r", "200", "-singlefile", "-f", str(number), "-l", str(number), str(path), "-"],
+                [pdftoppm, "-png", "-scale-to", str(max(size[0], size[1])), "-singlefile",
+                 "-f", str(number), "-l", str(number), str(path), "-"],
                 None, budget)
         try:
             import fitz
 
-            with fitz.open(str(path)) as document:  # runs in this process: bounded page count, page size checked by the caller
+            with fitz.open(str(path)) as document:  # runs in this process: bounded page count and size
                 if len(document) > cls._MAX_FITZ_PAGES:
                     return None
-                return document[number - 1].get_pixmap(dpi=200).tobytes("png")
+                page = document[number - 1]
+                if page.rect.width * page.rect.height * (200 / 72) ** 2 * size[2] ** 2 > cls._MAX_IMAGE_PIXELS:
+                    return None
+                return page.get_pixmap(dpi=200).tobytes("png")
         except Exception:
             return None
+
+    @classmethod
+    def _image_refs(cls, resources: Any, budget: _ToolBudget) -> list[Any]:
+        """Ids (as pypdf names them) of a page's image XObjects, nested forms included, WITHOUT decoding anything.
+
+        Declared /Width x /Height above the pixel limit, or more images than OCR calls left, refuse the page.
+        """
+        def resolve(value: Any) -> Any:
+            return value.get_object() if hasattr(value, "get_object") else value
+
+        found: list[Any] = []
+        seen: set[int] = set()
+
+        def walk(node: Any, ancestors: list[str]) -> None:
+            node = resolve(node)
+            xobjects = resolve(node.get("/XObject")) if isinstance(node, Mapping) else None
+            if not isinstance(xobjects, Mapping) or len(ancestors) > 4:
+                if len(ancestors) > 4:
+                    raise ReportHostPortError("source_extraction_incomplete")
+                return
+            for name, reference in list(xobjects.items()):
+                obj = resolve(reference)
+                if not isinstance(obj, Mapping):
+                    continue
+                if obj.get("/Subtype") == "/Image":
+                    width, height = resolve(obj.get("/Width")), resolve(obj.get("/Height"))
+                    if (not isinstance(width, int) or not isinstance(height, int) or width < 1 or height < 1
+                            or width * height > cls._MAX_IMAGE_PIXELS):
+                        raise ReportHostPortError("source_extraction_incomplete")
+                    found.append(name if not ancestors else [*ancestors, name])
+                    if len(found) > budget.ocr_calls_left:
+                        raise ReportHostPortError("source_extraction_incomplete")
+                elif id(obj) not in seen:
+                    seen.add(id(obj))
+                    walk(obj, [*ancestors, name])
+
+        walk(resources, [])
+        return found
 
     @classmethod
     def _doc_text(cls, path: Path, budget: _ToolBudget | None = None) -> str | None:
@@ -728,37 +795,35 @@ class BachDocumentReaderPort:
                     annotation = annotation.get_object() if hasattr(annotation, "get_object") else annotation
                     if not isinstance(annotation, Mapping) or annotation.get("/Subtype") != "/Link":
                         raise ReportHostPortError("source_extraction_incomplete")
-                has_image = False
                 resources = page.get("/Resources")
-                resources = resources.get_object() if hasattr(resources, "get_object") else resources
-                if isinstance(resources, Mapping):
-                    xobjects = resources.get("/XObject")
-                    xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
-                    has_image = bool(xobjects and len(xobjects))
+                refs = cls._image_refs(resources, budget)
+                if refs and not cls._tool("tesseract"):  # asked before anything is decoded
+                    raise ReportHostPortError("ocr_unavailable")
                 contents = page.get_contents()
-                if contents is not None and not has_image:
-                    operations = ContentStream(contents, reader).operations
-                    has_image = any(operator in {b"BI", b"Do"} for _operands, operator in operations)
-                images = list(page.images) if has_image else []
+                inline = contents is not None and any(
+                    operator in {b"INLINE IMAGE", b"BI"} for _operands, operator in ContentStream(contents, reader).operations)
                 parts = [(page.extract_text() or "").strip()]
-                for image in images:
-                    found = cls._ocr(cls._image_png(image), "ocr_unavailable", budget)
+                if inline:  # no size known beforehand: never decoded; only a page without text layer can be rendered instead
+                    if parts[0]:
+                        raise ReportHostPortError("source_extraction_incomplete")
+                    refs = []
+                for ref in refs:
+                    budget.check()  # time and OCR calls left, before the image is decoded
+                    found = cls._ocr(cls._image_png(page.images[ref]), "ocr_unavailable", budget)
                     if found:
                         parts.append(found)
                         ocr_added = True
                 parts = [part for part in parts if part]
                 if not parts:
-                    if images:  # images were there but gave no text
+                    if refs:  # images were there but gave no text
                         raise ReportHostPortError("source_extraction_incomplete")
                     render_pages.append(number)
                 pages.append("\n".join(parts))
             for number in render_pages:  # fallback: no text layer and no extractable image (inline or vector scan)
                 if not cls._tool("tesseract"):
                     raise ReportHostPortError("source_extraction_incomplete")
-                box = reader.pages[number - 1].mediabox  # points; pixels at 200 dpi must stay bounded
-                if float(box.width) * float(box.height) * (200 / 72) ** 2 > cls._MAX_IMAGE_PIXELS:
-                    raise ReportHostPortError("source_extraction_incomplete")
-                png = cls._render_page(path, number, budget)
+                size = cls._page_size(reader.pages[number - 1])
+                png = cls._render_page(path, number, budget, size)
                 if png is None:
                     raise ReportHostPortError("ocr_render_unavailable")
                 pages[number - 1] = cls._ocr(png, "source_extraction_incomplete", budget)

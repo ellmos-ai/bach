@@ -878,6 +878,144 @@ def test_document_reader_uses_fitz_only_when_pdftoppm_is_not_installed(tmp_path,
     assert used == ["fitz"]
 
 
+def _declare_image_size(path, width=None, height=None, extra_names=()):
+    """Rewrite the declared /Width x /Height of the page's image XObject (and add more names for the same image)."""
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import NameObject, NumberObject
+
+    writer = PdfWriter(clone_from=PdfReader(str(path)))
+    xobjects = writer.pages[0]["/Resources"]["/XObject"]
+    name, reference = next(iter(xobjects.items()))
+    if width:
+        reference.get_object()[NameObject("/Width")] = NumberObject(width)
+        reference.get_object()[NameObject("/Height")] = NumberObject(height)
+    for extra in extra_names:
+        xobjects[NameObject(extra)] = reference
+    with path.open("wb") as target:
+        writer.write(target)
+    return path
+
+
+def _watch_decoding(monkeypatch):
+    from pypdf import PageObject
+
+    decoded = []
+    monkeypatch.setattr(PageObject, "_get_image", lambda *args, **kwargs: decoded.append(args))
+    return decoded
+
+
+def test_document_reader_refuses_declared_image_size_over_limit_without_decoding(tmp_path, monkeypatch):
+    source = _declare_image_size(_image_pdf(tmp_path / "bomb.pdf", with_text=True), 100_000, 100_000)
+    decoded = _watch_decoding(monkeypatch)
+    calls = _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: b"text")
+
+    assert _refusal(source) == "source_extraction_incomplete"
+    assert decoded == [] and calls == []
+
+
+def test_document_reader_refuses_more_images_than_ocr_calls_left_without_decoding(tmp_path, monkeypatch):
+    import hub._services.document.report_provider_adapter as adapter
+
+    source = _declare_image_size(_image_pdf(tmp_path / "many.pdf"), extra_names=("/Im8", "/Im9"))
+    decoded = _watch_decoding(monkeypatch)
+    calls = _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: b"text")
+    real = adapter._ToolBudget
+    monkeypatch.setattr(adapter, "_ToolBudget", lambda: real(ocr_calls=2))  # the page has three image names
+
+    assert _refusal(source) == "source_extraction_incomplete"
+    assert decoded == [] and calls == []
+
+
+def test_document_reader_does_not_decode_images_when_tesseract_is_missing(tmp_path, monkeypatch):
+    source = _image_pdf(tmp_path / "scan.pdf", with_text=True)
+    decoded = _watch_decoding(monkeypatch)
+    _fake_tools(monkeypatch, set(), lambda args, data: None)
+
+    assert _refusal(source) == "ocr_unavailable"
+    assert decoded == []
+
+
+def _page_stub(width, height, unit=None):
+    class Page:
+        mediabox = SimpleNamespace(width=width, height=height)
+
+        @staticmethod
+        def get(key, default=None):
+            return default if unit is None else unit
+
+    return Page()
+
+
+def test_page_size_uses_absolute_values_user_unit_and_rejects_bad_boxes():
+    size = BachDocumentReaderPort._page_size
+    assert size(_page_stub(-200, -100)) == (556, 278, 1.0)
+    assert size(_page_stub(200, 100, 2.0)) == (1112, 556, 2.0)  # UserUnit scales the page
+    for page in (_page_stub(0, 100), _page_stub(200, float("nan")), _page_stub(float("inf"), 100),
+                 _page_stub(200, 100, 0), _page_stub(200, 100, -1), _page_stub(3000, 3000, 20.0)):
+        with pytest.raises(ReportHostPortError) as error:
+            size(page)
+        assert error.value.reason_code == "source_extraction_incomplete"
+
+
+def test_document_reader_renders_with_scale_to_and_checks_fitz_page_size(tmp_path, monkeypatch):
+    source = _text_and_blank_pdf(tmp_path / "scan.pdf")
+    calls = _fake_tools(
+        monkeypatch, {"pdftoppm", "tesseract"},
+        lambda args, data: _png_bytes() if args[0].endswith("pdftoppm") else b"Text",
+    )
+    _read(source)
+    render = calls[0][0]
+    assert render[render.index("-scale-to") + 1] == "556" and "-r" not in render  # long edge of 200 x 100 pt at 200 dpi
+
+    pixmaps = []
+
+    class Page:
+        rect = SimpleNamespace(width=20000.0, height=20000.0)  # fitz sees a page that is far too large
+
+        @staticmethod
+        def get_pixmap(**kwargs):
+            pixmaps.append(kwargs)
+
+    class Document:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, _index):
+            return Page()
+
+    monkeypatch.setitem(sys.modules, "fitz", SimpleNamespace(open=lambda _path: Document()))
+    _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: b"Text")
+    assert _refusal(source) == "ocr_render_unavailable"
+    assert pixmaps == []
+
+
+def test_ocr_refuses_multi_frame_tiff_without_calling_tesseract(tmp_path, monkeypatch):
+    pytest.importorskip("PIL")
+    from io import BytesIO
+
+    from PIL import Image
+
+    calls = _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: b"text")
+    buffer = BytesIO()
+    first = Image.new("RGB", (8, 8), "white")
+    first.save(buffer, "TIFF", save_all=True, append_images=[Image.new("RGB", (8, 8), "black")])
+
+    with pytest.raises(ReportHostPortError) as error:
+        BachDocumentReaderPort._ocr(buffer.getvalue(), "ocr_unavailable")
+    assert error.value.reason_code == "source_extraction_incomplete"
+
+    tiff = tmp_path / "pages.tif"
+    tiff.write_bytes(buffer.getvalue())
+    assert _refusal(tiff) == "source_extraction_incomplete"
+    assert calls == []
+
+
 def test_document_reader_ocrs_image_files_and_refuses_without_tesseract(tmp_path, monkeypatch):
     source = tmp_path / "scan.png"
     source.write_bytes(_png_bytes())
