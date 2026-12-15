@@ -773,7 +773,6 @@ _GENETIC_PATTERNS = (
     re.compile(r'(?i)(?<!\w)p\.\(?[A-Z][a-z]{2}\d+(?:[A-Z][a-z]{2}|Ter|\*)?\)?'),
     re.compile(r'(?i)(?<!\w)\d{1,2}[pq]\d{1,2}(?:\.\d+)?(?!\w)'),
     re.compile(r'(?i)(?<!\w)(?:45|46|47|48|49|69),\s*(?:XX|XY|X{1,3}Y?)(?:,[A-Z0-9()]+)*'),
-    re.compile(r'(?i)(?<!\w)[A-Z][A-Z0-9]{1,10}\s+(?:c|p)\.\s*\(?[-+]?\d'),
 )
 _PARENT_PROFESSION_PATTERN = re.compile(
     r'(?i)\b(?:der\s+|die\s+)?(?:vater|mutter|eltern|bruder|schwester|'

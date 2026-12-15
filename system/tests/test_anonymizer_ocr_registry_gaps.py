@@ -32,6 +32,8 @@ def test_ocr_contact_lines_domains_and_phone_fragments_are_found(scan):
     assert ocr_email in found["sensitive_lines"]
     assert "0049 … 31" in found["phones"]
     assert ocr_email in found["ocr_emails"]
+    domain = "w w w . k l i n i k . d e"
+    assert domain in run(domain)["domains"]
 
 
 def test_repeated_high_punctuation_ocr_signature_is_masked(scan):
@@ -77,6 +79,7 @@ def test_ages_are_found_at_month_precision(scan):
     assert "3;7 Jahre" in found["ages"]
     assert "43 Monate" in found["ages"]
     assert "3 Jahren und 7 Monaten" in found["ages"]
+    assert not run("Der Termin findet in 3 Monaten statt.")["ages"]
 
 
 def test_hgvs_chromosome_and_karyotype_notation_are_found(scan):
