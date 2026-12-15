@@ -700,23 +700,28 @@ class BachDocumentReaderPort:
             return None
 
     @classmethod
-    def _image_refs(cls, resources: Any, budget: _ToolBudget) -> list[Any]:
-        """Ids (as pypdf names them) of a page's image XObjects, nested forms included, WITHOUT decoding anything.
+    def _image_refs(cls, resources: Any, budget: _ToolBudget, reader: Any = None) -> tuple[list[Any], bool]:
+        """(image ids as pypdf names them, inline image seen) of a page, nested forms included, WITHOUT decoding images.
 
-        Declared /Width x /Height above the pixel limit, or more images than OCR calls left, refuse the page.
+        Declared /Width x /Height above the pixel limit, more images than OCR calls left, or forms nested deeper
+        than four levels refuse the page. Form contents are scanned for inline images (`reader` is needed for that).
         """
+        from pypdf.generic import ContentStream
+
         def resolve(value: Any) -> Any:
             return value.get_object() if hasattr(value, "get_object") else value
 
         found: list[Any] = []
-        seen: set[int] = set()
+        inline = False
+        seen: set[Any] = set()
 
         def walk(node: Any, ancestors: list[str]) -> None:
+            nonlocal inline
+            if len(ancestors) > 4:
+                raise ReportHostPortError("source_extraction_incomplete")
             node = resolve(node)
             xobjects = resolve(node.get("/XObject")) if isinstance(node, Mapping) else None
-            if not isinstance(xobjects, Mapping) or len(ancestors) > 4:
-                if len(ancestors) > 4:
-                    raise ReportHostPortError("source_extraction_incomplete")
+            if not isinstance(xobjects, Mapping):
                 return
             for name, reference in list(xobjects.items()):
                 obj = resolve(reference)
@@ -730,12 +735,20 @@ class BachDocumentReaderPort:
                     found.append(name if not ancestors else [*ancestors, name])
                     if len(found) > budget.ocr_calls_left:
                         raise ReportHostPortError("source_extraction_incomplete")
-                elif id(obj) not in seen:
-                    seen.add(id(obj))
-                    walk(obj, [*ancestors, name])
+                else:  # a form: its own /Resources hold the nested XObjects, its stream may hold inline images
+                    key = getattr(reference, "idnum", id(obj))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    budget.timeout()
+                    if reader is not None and hasattr(obj, "get_data"):
+                        inline = inline or any(
+                            operator in {b"INLINE IMAGE", b"BI"}
+                            for _operands, operator in ContentStream(obj, reader).operations)
+                    walk(obj.get("/Resources"), [*ancestors, name])
 
         walk(resources, [])
-        return found
+        return found, inline
 
     @classmethod
     def _doc_text(cls, path: Path, budget: _ToolBudget | None = None) -> str | None:
@@ -793,15 +806,18 @@ class BachDocumentReaderPort:
                 annotations = annotations.get_object() if hasattr(annotations, "get_object") else annotations
                 for annotation in annotations or ():
                     annotation = annotation.get_object() if hasattr(annotation, "get_object") else annotation
-                    if not isinstance(annotation, Mapping) or annotation.get("/Subtype") != "/Link":
+                    # A link with an appearance stream is drawn by viewers: refuse it like any other annotation.
+                    if (not isinstance(annotation, Mapping) or annotation.get("/Subtype") != "/Link"
+                            or annotation.get("/AP")):
                         raise ReportHostPortError("source_extraction_incomplete")
+                budget.timeout()  # deadline before the page is parsed
                 resources = page.get("/Resources")
-                refs = cls._image_refs(resources, budget)
+                refs, inline = cls._image_refs(resources, budget, reader)
                 if refs and not cls._tool("tesseract"):  # asked before anything is decoded
                     raise ReportHostPortError("ocr_unavailable")
                 contents = page.get_contents()
-                inline = contents is not None and any(
-                    operator in {b"INLINE IMAGE", b"BI"} for _operands, operator in ContentStream(contents, reader).operations)
+                inline = inline or (contents is not None and any(
+                    operator in {b"INLINE IMAGE", b"BI"} for _operands, operator in ContentStream(contents, reader).operations))
                 parts = [(page.extract_text() or "").strip()]
                 if inline:  # no size known beforehand: never decoded; only a page without text layer can be rendered instead
                     if parts[0]:

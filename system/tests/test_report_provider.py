@@ -1016,6 +1016,134 @@ def test_ocr_refuses_multi_frame_tiff_without_calling_tesseract(tmp_path, monkey
     assert calls == []
 
 
+def _real_pdf(path, kind, depth=1):
+    """Small real PDFs (no mocks): a text page whose image / inline image sits in a Form XObject, or a Link with /AP."""
+    pytest.importorskip("PIL")
+    from io import BytesIO
+
+    from PIL import Image
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import (ArrayObject, DecodedStreamObject, DictionaryObject, FloatObject, NameObject,
+                               NumberObject)
+
+    Image.init()
+    buffer = BytesIO()
+    Image.new("RGB", (40, 40), "white").save(buffer, "PDF")
+    image_object = next(iter(PdfReader(BytesIO(buffer.getvalue())).pages[0]["/Resources"]["/XObject"].values()))
+    writer = PdfWriter()
+    name_of = NameObject
+
+    def form(resources, operations):
+        stream = DecodedStreamObject()
+        stream.update({
+            name_of("/Type"): name_of("/XObject"), name_of("/Subtype"): name_of("/Form"),
+            name_of("/BBox"): ArrayObject([FloatObject(0), FloatObject(0), FloatObject(200), FloatObject(100)]),
+            name_of("/Resources"): resources,
+        })
+        stream.set_data(operations)
+        return writer._add_object(stream)
+
+    def xobjects(**entries):
+        return DictionaryObject({name_of("/XObject"): DictionaryObject({name_of("/" + k): v for k, v in entries.items()})})
+
+    def text_page(resources_extra, operations):
+        page = writer.add_blank_page(200, 100)
+        font = DictionaryObject({name_of("/Type"): name_of("/Font"), name_of("/Subtype"): name_of("/Type1"),
+                                 name_of("/BaseFont"): name_of("/Helvetica")})
+        resources = DictionaryObject({name_of("/Font"): DictionaryObject({name_of("/F1"): writer._add_object(font)})})
+        resources.update(resources_extra)
+        page[name_of("/Resources")] = resources
+        content = DecodedStreamObject()
+        content.set_data(b"BT /F1 12 Tf 10 50 Td (Probe Text) Tj ET " + operations)
+        page[name_of("/Contents")] = writer._add_object(content)
+        return page
+
+    image = writer._add_object(image_object.get_object())
+    draw = b"q 40 0 0 40 0 0 cm /Im0 Do Q"
+    if kind == "form_image":
+        inner = form(xobjects(Im0=image), draw)
+        for level in range(depth - 1):  # forms nested `depth` levels deep
+            inner = form(xobjects(Fm0=inner), b"/Fm0 Do")
+        text_page(xobjects(Fm0=inner), b"/Fm0 Do")
+    elif kind == "form_inline":
+        inner = form(DictionaryObject(), b"q 40 0 0 40 0 0 cm BI /W 2 /H 2 /CS /G /BPC 8 ID " + bytes([0, 255, 255, 0])
+                     + b" EI Q")
+        text_page(xobjects(Fm0=inner), b"/Fm0 Do")
+    elif kind == "link_ap":
+        page = text_page(DictionaryObject(), b"")
+        appearance = form(xobjects(Im0=image), draw)
+        link = DictionaryObject({
+            name_of("/Type"): name_of("/Annot"), name_of("/Subtype"): name_of("/Link"),
+            name_of("/Rect"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(200), NumberObject(100)]),
+            name_of("/AP"): DictionaryObject({name_of("/N"): appearance}),
+        })
+        page[name_of("/Annots")] = ArrayObject([writer._add_object(link)])
+    with path.open("wb") as target:
+        writer.write(target)
+    return path
+
+
+def test_document_reader_finds_images_inside_form_xobjects(tmp_path, monkeypatch):
+    source = _real_pdf(tmp_path / "form_image.pdf", "form_image")
+
+    _fake_tools(monkeypatch, set(), lambda args, data: None)  # no tesseract: the image cannot be read -> refuse
+    assert _refusal(source) == "ocr_unavailable"
+
+    _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: "Formtext\n".encode())
+    assert _read(source)["content"] == "Probe Text\nFormtext"
+
+
+def test_document_reader_refuses_forms_nested_deeper_than_four_levels(tmp_path, monkeypatch):
+    _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: b"text")
+    assert _read(_real_pdf(tmp_path / "deep4.pdf", "form_image", depth=4))["content"].endswith("text")
+    assert _refusal(_real_pdf(tmp_path / "deep7.pdf", "form_image", depth=7)) == "source_extraction_incomplete"
+
+
+def test_document_reader_refuses_inline_image_inside_a_form_on_a_text_page(tmp_path, monkeypatch):
+    source = _real_pdf(tmp_path / "form_inline.pdf", "form_inline")
+    for present in (set(), {"tesseract", "pdftoppm"}):
+        _fake_tools(monkeypatch, present, lambda args, data: b"text")
+        assert _refusal(source) == "source_extraction_incomplete"
+
+
+def test_document_reader_refuses_link_annotation_with_appearance_stream(tmp_path, monkeypatch):
+    source = _real_pdf(tmp_path / "link_ap.pdf", "link_ap")
+    _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: b"text")
+    assert _refusal(source) == "source_extraction_incomplete"
+
+
+def _real_tesseract_ready():
+    import shutil
+    import subprocess
+
+    exe = shutil.which("tesseract")
+    if not exe:
+        return False
+    try:
+        languages = subprocess.run([exe, "--list-langs"], capture_output=True, timeout=30).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return b"deu" in languages and b"eng" in languages
+
+
+def test_document_reader_reads_generated_images_with_real_tesseract(tmp_path):
+    if not _real_tesseract_ready():
+        pytest.skip("tesseract with deu+eng is not installed")
+    PIL = pytest.importorskip("PIL")
+    from PIL import Image, ImageDraw, ImageFont
+
+    Image.init()
+    picture = Image.new("RGB", (900, 160), "white")
+    ImageDraw.Draw(picture).text((20, 40), "SYNTHETIC SCAN 2026", fill="black", font=ImageFont.load_default(size=64))
+    png = tmp_path / "scan.png"
+    picture.save(png)
+    pdf = tmp_path / "scan.pdf"
+    picture.save(pdf, "PDF")
+
+    assert "SYNTHETIC SCAN" in _read(png)["content"]
+    assert "SYNTHETIC SCAN" in _read(pdf)["content"]
+
+
 def test_document_reader_ocrs_image_files_and_refuses_without_tesseract(tmp_path, monkeypatch):
     source = tmp_path / "scan.png"
     source.write_bytes(_png_bytes())
