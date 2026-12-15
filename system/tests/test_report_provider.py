@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import secrets
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -526,7 +527,8 @@ def test_document_reader_supports_legacy_doc_only_after_complete_generic_extract
     assert service.seen == ".doc"
 
 
-def test_document_reader_rejects_legacy_doc_extraction_marker(tmp_path):
+def test_document_reader_rejects_legacy_doc_extraction_marker(tmp_path, monkeypatch):
+    _fake_tools(monkeypatch, {"antiword"}, lambda args, data: None)  # converter present but unable to read the file
     source = tmp_path / "synthetic.doc"
     source.write_bytes(b"synthetic legacy Word fixture")
     revision = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -557,8 +559,10 @@ def test_document_reader_supports_complete_text_only_pdf(tmp_path):
     }
 
 
-def test_document_reader_rejects_partial_pdf_with_blank_page(tmp_path):
+def test_document_reader_rejects_partial_pdf_with_blank_page(tmp_path, monkeypatch):
     from io import BytesIO
+
+    _fake_tools(monkeypatch, set(), lambda args, data: None)  # no tesseract: a page without text cannot be attested
 
     from pypdf import PdfReader, PdfWriter
 
@@ -574,6 +578,138 @@ def test_document_reader_rejects_partial_pdf_with_blank_page(tmp_path):
     with pytest.raises(ReportHostPortError) as error:
         BachDocumentReaderPort().extract(source, expected_revision=revision, run_id="run-test")
     assert error.value.reason_code == "source_extraction_incomplete"
+
+
+def _fake_tools(monkeypatch, present, answer):
+    """Pretend only the tools in `present` are on PATH; `answer(args, data)` stands in for every subprocess call."""
+    calls = []
+
+    def run(args, data=None):
+        calls.append((list(args), data))
+        return answer(list(args), data)
+
+    monkeypatch.setattr(
+        BachDocumentReaderPort, "_tool", staticmethod(lambda name: "/fake/" + name if name in present else None)
+    )
+    monkeypatch.setattr(BachDocumentReaderPort, "_run", staticmethod(run))
+    return calls
+
+
+def _read(source, reader=None):
+    revision = hashlib.sha256(source.read_bytes()).hexdigest()
+    return (reader or BachDocumentReaderPort()).extract(source, expected_revision=revision, run_id="run-test")
+
+
+def _refusal(source, reader=None):
+    with pytest.raises(ReportHostPortError) as error:
+        _read(source, reader)
+    return error.value.reason_code
+
+
+def _text_and_blank_pdf(path):
+    from io import BytesIO
+
+    from pypdf import PdfReader, PdfWriter
+
+    writer = PdfWriter()
+    writer.add_page(PdfReader(BytesIO(_MINIMAL_TEXT_PDF)).pages[0])
+    writer.add_blank_page(width=200, height=100)
+    with path.open("wb") as target:
+        writer.write(target)
+    return path
+
+
+def test_document_reader_accepts_text_pdf_with_link_annotation(tmp_path):
+    from io import BytesIO
+
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.annotations import Link
+
+    writer = PdfWriter()
+    writer.add_page(PdfReader(BytesIO(_MINIMAL_TEXT_PDF)).pages[0])
+    writer.add_annotation(page_number=0, annotation=Link(rect=(0, 0, 10, 10), url="https://example.invalid"))
+    source = tmp_path / "linked.pdf"
+    with source.open("wb") as target:
+        writer.write(target)
+
+    assert _read(source)["content"] == "Probe Dokument Text"
+
+
+def test_document_reader_ocrs_pages_without_text_over_stdin(tmp_path, monkeypatch):
+    source = _text_and_blank_pdf(tmp_path / "scan.pdf")
+
+    def answer(args, data):
+        return b"PNG-BYTES" if args[0].endswith("pdftoppm") else "Erkannter Text\n".encode()
+
+    calls = _fake_tools(monkeypatch, {"pdftoppm", "tesseract"}, answer)
+
+    assert _read(source)["content"] == "Probe Dokument Text\nErkannter Text"
+    render, ocr = calls
+    assert render[0][:1] == ["/fake/pdftoppm"] and "-f" in render[0] and render[0][render[0].index("-f") + 1:][:3] == ["2", "-l", "2"] and render[0][-1] == "-"
+    assert ocr == (["/fake/tesseract", "stdin", "stdout", "-l", "deu"], b"PNG-BYTES")
+
+
+def test_document_reader_refuses_scan_when_ocr_or_renderer_is_missing(tmp_path, monkeypatch):
+    source = _text_and_blank_pdf(tmp_path / "scan.pdf")
+    _fake_tools(monkeypatch, set(), lambda args, data: None)
+    assert _refusal(source) == "source_extraction_incomplete"
+
+    monkeypatch.setitem(sys.modules, "fitz", None)  # optional PyMuPDF absent as well
+    _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: b"text")
+    assert _refusal(source) == "ocr_render_unavailable"
+
+    _fake_tools(monkeypatch, {"pdftoppm", "tesseract"}, lambda args, data: b"PNG" if "pdftoppm" in args[0] else b" \n")
+    assert _refusal(source) == "source_extraction_incomplete"  # OCR found nothing: still incomplete
+
+
+def test_document_reader_ocrs_image_files_and_refuses_without_tesseract(tmp_path, monkeypatch):
+    source = tmp_path / "scan.png"
+    source.write_bytes(b"synthetic image bytes")
+
+    calls = _fake_tools(monkeypatch, {"tesseract"}, lambda args, data: "Bildtext\n".encode())
+    assert _read(source) == {
+        "content": "Bildtext",
+        "media_type": "text/plain",
+        "source_revision": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "complete": True,
+    }
+    assert calls == [(["/fake/tesseract", "stdin", "stdout", "-l", "deu"], b"synthetic image bytes")]
+
+    _fake_tools(monkeypatch, set(), lambda args, data: None)
+    assert _refusal(source) == "ocr_unavailable"
+
+
+def test_document_reader_reads_legacy_doc_with_antiword_then_textutil(tmp_path, monkeypatch):
+    source = tmp_path / "synthetic.doc"
+    source.write_bytes(b"synthetic legacy Word fixture")
+
+    calls = _fake_tools(monkeypatch, {"antiword", "textutil"}, lambda args, data: b"Text via antiword\n")
+    assert _read(source)["content"] == "Text via antiword"
+    assert calls[0][0][0] == "/fake/antiword"
+
+    calls = _fake_tools(monkeypatch, {"textutil"}, lambda args, data: b"Text via textutil\n")
+    assert _read(source)["content"] == "Text via textutil"
+    assert calls[0][0][:-1] == ["/fake/textutil", "-convert", "txt", "-stdout"]
+
+
+def test_document_reader_refuses_legacy_doc_without_converter(tmp_path, monkeypatch):
+    source = tmp_path / "synthetic.doc"
+    source.write_bytes(b"synthetic legacy Word fixture")
+
+    class NoConverter:
+        def _extract_text_from_file(self, _path):
+            return "[.doc-Extraktion fehlgeschlagen - antiword/LibreOffice/textract nicht verfuegbar]"
+
+    _fake_tools(monkeypatch, set(), lambda args, data: None)
+    assert _refusal(source, BachDocumentReaderPort(NoConverter())) == "doc_converter_unavailable"
+
+
+def test_new_reader_refusal_codes_are_public_neutral_codes():
+    from hub._services.document.report_provider_contract import is_neutral_reason_code
+
+    for code in ("ocr_unavailable", "ocr_render_unavailable", "doc_converter_unavailable"):
+        assert is_neutral_reason_code(code)
+        assert ReportHostPortError(code).reason_code == code
 
 
 def test_document_reader_rejects_unknown_format_and_changed_revision(tmp_path):

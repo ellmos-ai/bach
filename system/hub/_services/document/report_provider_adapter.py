@@ -18,6 +18,8 @@ import math
 import os
 import re
 import secrets
+import shutil
+import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -442,7 +444,10 @@ class BachDocumentReaderPort:
     are not exposed through this port.
     """
 
-    _EXTENSIONS = frozenset({".txt", ".md", ".doc", ".docx", ".pdf", ".xlsx", ".eml", ".msg"})
+    _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff"})
+    _EXTENSIONS = frozenset({".txt", ".md", ".doc", ".docx", ".pdf", ".xlsx", ".eml", ".msg"}) | _IMAGE_EXTENSIONS
+    _TOOL_TIMEOUT = 120
+    _DOC_MARKER = "[.doc-Extraktion fehlgeschlagen"
     _ERROR_PREFIXES = (
         "[FEHLER bei ", "[DOCX-Fehler:", "[python-docx nicht installiert]",
         "[openpyxl nicht installiert]", "[Nicht unterstuetztes Format:",
@@ -493,18 +498,29 @@ class BachDocumentReaderPort:
             with tempfile.TemporaryDirectory(prefix="bach-report-read-") as directory:
                 copy = Path(directory) / ("source" + source_path.suffix.lower())
                 copy.write_bytes(original)
-                pdf_text = self._validate_pdf(copy) if copy.suffix == ".pdf" else None
-                service = self._service
-                if service is None:
-                    from hub._services.document.document_pipeline import DocumentPipeline
+                pdf_text, ocr_used = self._validate_pdf(copy) if copy.suffix == ".pdf" else (None, False)
+                text = None
+                if copy.suffix in self._IMAGE_EXTENSIONS:
+                    text = self._ocr(original, "ocr_unavailable")
+                elif ocr_used:
+                    text = pdf_text  # pages were read by OCR; the generic pipeline has no equivalent to compare
+                elif copy.suffix == ".doc":
+                    text = self._doc_text(copy)
+                if text is None:
+                    service = self._service
+                    if service is None:
+                        from hub._services.document.document_pipeline import DocumentPipeline
 
-                    service = DocumentPipeline()
-                extractor = _require_port_method(service, "_extract_text_from_file")
-                text = extractor(copy)
+                        service = DocumentPipeline()
+                    extractor = _require_port_method(service, "_extract_text_from_file")
+                    text = extractor(copy)
+                    if (copy.suffix == ".doc" and isinstance(text, str) and text.startswith(self._DOC_MARKER)
+                            and not (self._tool("antiword") or self._tool("textutil"))):
+                        raise ReportHostPortError("doc_converter_unavailable")
             if (not isinstance(text, str) or not text or len(text.encode("utf-8")) > 8_000_000
                     or text.startswith(self._ERROR_PREFIXES)):
                 raise ReportHostPortError("source_extraction_incomplete")
-            if pdf_text is not None and text.strip() != pdf_text:
+            if pdf_text is not None and not ocr_used and text.strip() != pdf_text:
                 raise ReportHostPortError("source_extraction_incomplete")
             if source_path.suffix.lower() == ".msg" and (
                     self._ATTACHMENT_LINE.search(text) or self._ATTACHMENT_ERROR.search(text)
@@ -527,14 +543,66 @@ class BachDocumentReaderPort:
             raise ReportHostPortError("source_extraction_unavailable") from None
 
     @staticmethod
-    def _validate_pdf(path: Path) -> str:
-        """Require complete text-only page extraction before generic PDF reading.
+    def _tool(name: str) -> str | None:
+        return shutil.which(name)
 
-        The generic pipeline has OCR and partial-page fallbacks. This adapter
-        admits only PDFs whose every page has text and whose visible payload
-        has no image/form/annotation/embedded-file content that this reader
-        cannot attest. It then requires the pipeline result to match the same
-        page text exactly.
+    @classmethod
+    def _run(cls, args: list[str], data: bytes | None = None) -> bytes | None:
+        """Run an external converter without a shell; stdout on success, None on any failure (never its output)."""
+        try:
+            done = subprocess.run(args, input=data, capture_output=True, timeout=cls._TOOL_TIMEOUT, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return done.stdout if done.returncode == 0 else None
+
+    @classmethod
+    def _ocr(cls, image: bytes, missing: str) -> str:
+        """OCR image bytes with tesseract over stdin/stdout (no temp files); `missing` is the reason if tesseract is absent."""
+        tesseract = cls._tool("tesseract")
+        if not tesseract:
+            raise ReportHostPortError(missing)
+        out = cls._run([tesseract, "stdin", "stdout", "-l", "deu"], image)
+        text = out.decode("utf-8", "replace").strip() if out else ""
+        if not text:
+            raise ReportHostPortError("source_extraction_incomplete")
+        return text
+
+    @classmethod
+    def _render_page(cls, path: Path, number: int) -> bytes | None:
+        """PNG of one page (1-based): poppler's pdftoppm first, PyMuPDF only if it happens to be installed (AGPL, optional)."""
+        pdftoppm = cls._tool("pdftoppm")
+        if pdftoppm:
+            png = cls._run([pdftoppm, "-png", "-r", "200", "-singlefile", "-f", str(number), "-l", str(number), str(path), "-"])
+            if png:
+                return png
+        try:
+            import fitz
+
+            with fitz.open(str(path)) as document:
+                return document[number - 1].get_pixmap(dpi=200).tobytes("png")
+        except Exception:
+            return None
+
+    @classmethod
+    def _doc_text(cls, path: Path) -> str | None:
+        """Legacy .doc text via antiword, else macOS textutil; None lets the generic pipeline try its other converters."""
+        for args in (["antiword", str(path)], ["textutil", "-convert", "txt", "-stdout", str(path)]):
+            tool = cls._tool(args[0])
+            out = cls._run([tool, *args[1:]]) if tool else None
+            if out and out.strip():
+                return out.decode("utf-8", "replace").strip()
+        return None
+
+    @classmethod
+    def _validate_pdf(cls, path: Path) -> tuple[str, bool]:
+        """Require complete page extraction before generic PDF reading; returns (text, any_page_read_by_ocr).
+
+        The generic pipeline has partial-page fallbacks. This adapter admits only
+        PDFs where every page is either plain text or, when tesseract and a page
+        renderer are available, read completely by OCR (pages without text, or
+        carrying images/forms that the text layer cannot attest). A PDF with
+        form, embedded-file or non-link annotation content is refused. Text-only
+        PDFs must still match the pipeline result exactly.
         """
         try:
             from pypdf import PdfReader
@@ -555,27 +623,39 @@ class BachDocumentReaderPort:
                 raise ReportHostPortError("source_extraction_incomplete")
 
             pages: list[str] = []
-            for page in reader.pages:
+            ocr_pages: list[int] = []
+            for number, page in enumerate(reader.pages, start=1):
+                # Link annotations (hyperref) carry no content; any other annotation does.
                 annotations = page.get("/Annots")
-                if annotations and len(annotations):
-                    raise ReportHostPortError("source_extraction_incomplete")
+                annotations = annotations.get_object() if hasattr(annotations, "get_object") else annotations
+                for annotation in annotations or ():
+                    annotation = annotation.get_object() if hasattr(annotation, "get_object") else annotation
+                    if not isinstance(annotation, Mapping) or annotation.get("/Subtype") != "/Link":
+                        raise ReportHostPortError("source_extraction_incomplete")
+                has_image = False
                 resources = page.get("/Resources")
                 resources = resources.get_object() if hasattr(resources, "get_object") else resources
                 if isinstance(resources, Mapping):
                     xobjects = resources.get("/XObject")
                     xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
-                    if xobjects and len(xobjects):
-                        raise ReportHostPortError("source_extraction_incomplete")
+                    has_image = bool(xobjects and len(xobjects))
                 contents = page.get_contents()
-                if contents is not None:
+                if contents is not None and not has_image:
                     operations = ContentStream(contents, reader).operations
-                    if any(operator in {b"BI", b"Do"} for _operands, operator in operations):
-                        raise ReportHostPortError("source_extraction_incomplete")
+                    has_image = any(operator in {b"BI", b"Do"} for _operands, operator in operations)
                 page_text = (page.extract_text() or "").strip()
-                if not page_text:
-                    raise ReportHostPortError("source_extraction_incomplete")
+                if has_image or not page_text:
+                    ocr_pages.append(number)
                 pages.append(page_text)
-            return "\n".join(pages)
+            if ocr_pages:
+                if not cls._tool("tesseract"):
+                    raise ReportHostPortError("source_extraction_incomplete")
+                for number in ocr_pages:
+                    png = cls._render_page(path, number)
+                    if png is None:
+                        raise ReportHostPortError("ocr_render_unavailable")
+                    pages[number - 1] = cls._ocr(png, "source_extraction_incomplete")
+            return "\n".join(pages), bool(ocr_pages)
         except ReportHostPortError:
             raise
         except ImportError:
