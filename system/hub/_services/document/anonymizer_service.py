@@ -68,6 +68,7 @@ except ImportError:
 # Word-Dokumente
 try:
     from docx import Document
+    from docx.text.paragraph import Paragraph as DocxParagraph
     DOCX_AVAILABLE = True
 except ImportError:
     DOCX_AVAILABLE = False
@@ -164,6 +165,9 @@ class AnonymProfile:
     # erhaelt und spaetere Anonymisierungen mit demselben Schluessel
     # konsistent bleiben.
     whitelist: List[str] = field(default_factory=list)
+    # Ephemeral identities from the pre-scan. These are used only by the
+    # strict output gate and are deliberately not persisted in the key file.
+    identity_terms: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -688,6 +692,11 @@ ID_PATTERNS = (
     re.compile(r'(?<![A-Za-z0-9])[A-Z]\d{9}(?![A-Za-z0-9])'),
     re.compile(r'(?<!\d)\d{2} ?\d{6} ?[A-Z] ?\d{3}(?!\d)'),
 )
+OCR_IBAN_PATTERN = re.compile(
+    r'(?<![A-Z0-9])(?P<value>D[ \t\r\n]*E[ \t\r\n]*[0-9OIL]{2}'
+    r'(?:[ \t\r\n-]*[A-Z0-9OIL]){11,30})(?![A-Z0-9])',
+    re.IGNORECASE,
+)
 # Was die Sperre in der Akte zusaetzlich als Muster sucht (Treffer, die kein Tarnwert sind, sperren).
 CASE_NUMBER_PATTERNS = (PHONE_PATTERN, *ID_PATTERNS)
 
@@ -776,6 +785,7 @@ _PERSONAL_DATE_VALUE_PATTERN = re.compile(
 )
 _AGE_VALUE_PATTERN = re.compile(
     r'(?i)(?<!\w)(?:'
+    r'\d{1,2}\s*Jahren?\s+\d{1,2}\s*Monaten?|'
     r'\d{1,2}\s*[;,]\s*\d{1,2}(?:\s*Jahren?)?|'
     r'\d{1,2}\s*Jahren?\s+und\s+\d{1,2}\s*Monaten?|'
     r'\d{1,2}\s*Jahren?|'
@@ -783,7 +793,7 @@ _AGE_VALUE_PATTERN = re.compile(
     r')(?!\w)'
 )
 _AGE_CONTEXT_PATTERN = re.compile(
-    r'(?i)(?:\b(?:im\s+alter\s+von|alter|lebensalter)\b|\bmit)'
+    r'(?i)\b(?:im\s+alter\s+von|alter|lebensalter)\b'
 )
 _AGE_TRAILING_CONTEXT_PATTERN = re.compile(r'(?i)\balt\b')
 _GENETIC_PATTERNS = (
@@ -796,42 +806,55 @@ _GENETIC_PATTERNS = (
     re.compile(r'(?i)(?<!\w)(?:45|46|47|48|49|69),\s*(?:XX|XY|X{1,3}Y?)(?:,[A-Z0-9()]+)*'),
 )
 _PARENT_PROFESSION_PATTERN = re.compile(
-    r'(?i)\b(?:der\s+|die\s+)?(?:vater|mutter|eltern|bruder|schwester|'
-    r'angehörige|angehoerige)\b[^.!?;\n]{0,60}?\b(?:arbeitet|arbeitete)\s+als\s+'
-    r'(?P<value>[A-ZÄÖÜ][\wäöüß-]*(?:\s+(?!(?:in|im|bei|mit|und|oder|für|fuer|von|als|der|die|das)\b)'
-    r'[A-ZÄÖÜ][\wäöüß-]*)?)'
+    r'(?i:\b(?:der\s+|die\s+)?(?:vater|mutter|eltern|bruder|schwester|'
+    r'angehörige|angehoerige)\b[^.!?;\n]{0,60}?\b(?:arbeitet|arbeitete)\s+als\s+)'
+    r'(?P<value>[A-ZÄÖÜ][\wäöüß-]*)'
 )
 _PARENT_PROFESSION_SIMPLE_PATTERN = re.compile(
-    r'(?i)\b(?:der\s+|die\s+)?(?:vater|mutter|eltern|bruder|schwester|'
+    r'(?i:\b(?:der\s+|die\s+)?(?:vater|mutter|eltern|bruder|schwester|'
     r'angehörige|angehoerige)\b[^.!?;\n]{0,40}?\b(?:ist|war)\s+'
-    r'(?:(?:von\s+beruf)\s+)?(?P<value>[A-ZÄÖÜ][\wäöüß-]*(?:\s+'
-    r'(?!(?:in|im|bei|mit|und|oder|für|fuer|von|als|der|die|das)\b)[A-ZÄÖÜ][\wäöüß-]*)?)'
+    r'(?:(?:von\s+beruf)\s+)?'
+    r'(?P<value>[A-ZÄÖÜ][\wäöüß-]*)'
 )
 _PARENT_PROFESSION_LABEL_PATTERN = re.compile(
-    r'(?i)\bberuf\s+(?:der\s+|des\s+)?(?:mutter|vater|eltern|angehörigen|angehoerigen)\s*[:=]\s*'
-    r'(?P<value>[A-ZÄÖÜ][\wäöüß-]*(?:\s+'
-    r'(?!(?:in|im|bei|mit|und|oder|für|fuer|von|als|der|die|das)\b)[A-ZÄÖÜ][\wäöüß-]*)?)'
+    r'(?i:\bberuf\s+(?:der\s+|des\s+)?(?:mutter|vater|eltern|angehörigen|angehoerigen)\s*[:=]\s*)'
+    r'(?P<value>[A-ZÄÖÜ][\wäöüß-]*)'
 )
 _PARENT_PROFESSION_PATTERNS = (
     _PARENT_PROFESSION_PATTERN,
     _PARENT_PROFESSION_SIMPLE_PATTERN,
     _PARENT_PROFESSION_LABEL_PATTERN,
 )
-_FAMILY_HEALTH_COLON_PATTERN = re.compile(r'(?i):\s*(?P<value>[^,.;!?\n]+)')
-_FAMILY_HEALTH_RELATIVE_PREFIX_PATTERN = re.compile(
-    r'(?i)^\s*(?:(?:der|die)\s+)?(?:mutter|vater|bruder|schwester|geschwister|'
-    r'großmutter|grossmutter|großvater|grossvater|tante|onkel|ehefrau|ehemann)'
-    r'(?:\s+(?:mütterlicherseits|muetterlicherseits|väterlicherseits|vaeterlicherseits))?\s*$'
+_FAMILY_RELATIVE = (
+    r'(?:mutter|vater|bruder|schwester|geschwister|großmutter|grossmutter|'
+    r'großvater|grossvater|tante|onkel|ehefrau|ehemann|angehörige|angehoerige)'
 )
-_FAMILY_HEALTH_CONTEXT_LABEL_PATTERN = re.compile(
-    r'(?i)\b(?:familienanamnese|krankheitsgeschichte|diagnose|anamnese|gesundheit)\b'
+_FAMILY_SUBJECT_PATTERN = re.compile(
+    r'(?i)\b(?:(?:der|die|das)\s+)?' + _FAMILY_RELATIVE +
+    r'(?:\s+(?:mütterlicherseits|muetterlicherseits|väterlicherseits|vaeterlicherseits))?\b'
 )
-_FAMILY_HEALTH_VALUE_PATTERNS = (
-    re.compile(r'(?i)\b(?:leidet|litt|leiden|erkrankt|erkrankte|erkrankten)\s+an\s+(?P<value>[^,.;!?\n]+)'),
-    re.compile(r'(?i)\b(?:diagnose|diagnostiziert)\s*[:=]\s*(?P<value>[^,.;!?\n]+)'),
-    _FAMILY_HEALTH_COLON_PATTERN,
-    re.compile(r'(?i)\b(?:wurde|war)\s+(?P<value>[^,.;!?\n]+?)\s+diagnostiziert\b'),
-    re.compile(r'\bhat\s+(?P<value>[A-ZÄÖÜ]{2,}(?:-[A-ZÄÖÜ0-9]+)*)\b'),
+_FAMILY_HEALTH_TRIGGER_PATTERNS = (
+    re.compile(r'(?i)\b(?:leidet|litt|leiden|erkrankt|erkrankte|erkrankten)\s+(?:an|unter)\s+(?P<value>.+)$'),
+    re.compile(r'(?i)\bhat\s+(?P<value>[A-ZÄÖÜ][\wäöüß-]*.*)$'),
+    re.compile(r'(?i)\b(?:wurde|war)\s+(?P<value>.+?)\s+diagnostiziert\b(?P<tail>.*)$'),
+)
+_FAMILY_DIAGNOSIS_BY_RELATIVE_PATTERN = re.compile(
+    r'(?i)\bdiagnose\s+(?:beim|bei der|bei dem|des|der)\s+' + _FAMILY_RELATIVE +
+    r'\s*[:=]\s*(?P<value>.+)$'
+)
+_FAMILY_REVERSE_DIAGNOSIS_PATTERN = re.compile(
+    r'(?i)(?P<value>\b(?:ADHS|ADS|Autismus|Epilepsie|Asthma|Diabetes|Depression|'
+    r'Chorea(?:\s+Huntington)?|Huntington|Schizophrenie|Migräne|Krebs|'
+    r'bipolare\s+Störung|erb(?:liche|licher)\s+\w+krankheit)\b.*)\s+beim?\s+' + _FAMILY_RELATIVE + r'\b'
+)
+_FAMILY_HEALTH_MARKERS = (
+    'ADHS', 'ADS', 'Autismus', 'Epilepsie', 'Asthma', 'Diabetes', 'Depression',
+    'Chorea Huntington', 'Huntington', 'Schizophrenie', 'Migräne', 'Krebs',
+    'bipolare Störung', 'erblichen Stoffwechselerkrankung', 'Stoffwechselerkrankung',
+    'Herzfehler', 'Herzerkrankung', 'Suchterkrankung', 'Angststörung', 'Zwangsstörung',
+)
+_FAMILY_NON_HEALTH_CODE = re.compile(
+    r'(?i)^\s*(?:§|SGB\b|BGB\b|ICD(?:\s*[-:]?\s*\d{1,2})?\b|ICF\b|F\d{1,2}\.\d+\b)'
 )
 
 
@@ -842,13 +865,18 @@ def _append_unique(target: List[str], value: str) -> None:
 
 
 def _whitelist_patterns(whitelist: Iterable[str]) -> List["re.Pattern"]:
-    """Compile exact whitelist values with token boundaries, never substrings."""
+    """Compile bounded whitelist values, allowing honorific variants."""
     patterns = []
     for value in whitelist:
         value = value.strip()
         if not value:
             continue
-        escaped = re.escape(value)
+        bare_value = re.sub(
+            r"(?i)^(?:frau|herr|fr\.|hr\.|dr\.(?:\s+(?:med|rer\.?\s*nat|phil|jur|dent)\.)?|prof\.(?:\s+dr\.)?)\s+",
+            "", value,
+        )
+        title_prefix = r"(?:(?:Frau|Herr|Fr\.|Hr\.|Dr\.(?:\s+(?:med|rer\.?\s*nat|phil|jur|dent)\.)?|Prof\.(?:\s+Dr\.)?)\s+)?"
+        escaped = re.escape(bare_value)
         escaped = escaped.replace(r"\ ", r"\s+")
         if "@" in value:
             left, right = r"(?<![\w.%+-])", r"(?![\w.-])"
@@ -856,7 +884,7 @@ def _whitelist_patterns(whitelist: Iterable[str]) -> List["re.Pattern"]:
             left, right = r"(?<![\w.-])", r"(?![\w.-])"
         else:
             left, right = r"(?<!\w)", r"(?!\w)"
-        patterns.append(re.compile(left + escaped + right, re.IGNORECASE))
+        patterns.append(re.compile(left + title_prefix + escaped + right, re.IGNORECASE))
     return patterns
 
 
@@ -938,23 +966,31 @@ def _valid_personal_date(value: str) -> bool:
 
 
 def _family_health_value_match(clause: str):
-    """Return the diagnosis span in an explicitly contextual family-health clause."""
-    for pattern in _FAMILY_HEALTH_VALUE_PATTERNS:
+    """Return an illness-value span only when an actual relative is implicated."""
+    if not _FAMILY_SUBJECT_PATTERN.search(clause):
+        match = _FAMILY_REVERSE_DIAGNOSIS_PATTERN.search(clause)
+        return match if match and not _FAMILY_NON_HEALTH_CODE.match(match.group("value")) else None
+
+    for pattern in (*_FAMILY_HEALTH_TRIGGER_PATTERNS, _FAMILY_DIAGNOSIS_BY_RELATIVE_PATTERN):
         match = pattern.search(clause)
         if not match:
             continue
         value = match.group("value").strip()
-        prefix = clause[:match.start("value")]
-        if (pattern is _FAMILY_HEALTH_COLON_PATTERN
-                and not _FAMILY_HEALTH_RELATIVE_PREFIX_PATTERN.fullmatch(prefix.rstrip(": "))
-                and not _FAMILY_HEALTH_CONTEXT_LABEL_PATTERN.search(prefix)):
-            continue
-        if (re.fullmatch(r"\[[A-Z0-9_ -]{1,80}_ANON\]", value, re.IGNORECASE)
+        if (_FAMILY_NON_HEALTH_CODE.match(value)
+                or re.fullmatch(r"\[[A-Z0-9_ -]{1,80}_ANON\]", value, re.IGNORECASE)
                 or _AGE_VALUE_PATTERN.fullmatch(value)
-                or re.search(r"(?i)\b(?:geburtsdatum|geburtstag|datum|adresse|anschrift|telefon|zeitraum|kontakt)\b", prefix)):
+                or re.search(r"(?i)\b(?:geburtsdatum|geburtstag|datum|adresse|anschrift|telefon|zeitraum|kontakt)\b",
+                             clause[:match.start("value")])):
             continue
-        if (value and re.search(r"[A-Za-zÄÖÜäöüß]", value)
-                and not re.fullmatch(r"[\d\s./:-]+", value)):
+        if re.search(r"[A-Za-zÄÖÜäöüß]", value) and not re.fullmatch(r"[\d\s./:-]+", value):
+            return match
+
+    # Closed fallback list covers ordinary capitalization (for example
+    # "Der Onkel hat Epilepsie") and unstructured "ADHS beim Vater" notes.
+    for marker in sorted(_FAMILY_HEALTH_MARKERS, key=len, reverse=True):
+        pattern = re.compile(r"(?i)(?P<value>" + re.escape(marker) + r".*)$")
+        match = pattern.search(clause)
+        if match and not _FAMILY_NON_HEALTH_CODE.match(match.group("value")):
             return match
     return None
 
@@ -984,7 +1020,7 @@ def _coarse_age_range(value: str) -> str:
     """Reduce month-precision ages to a reversible, coarse one-year band."""
     match = re.search(r'(?i)(\d{1,2})\s*[;,]\s*\d{1,2}(?:\s*Jahren?)?', value)
     if not match:
-        match = re.search(r'(?i)(\d{1,2})\s*Jahren?\s+und\s+\d{1,2}\s*Monaten?', value)
+        match = re.search(r'(?i)(\d{1,2})\s*Jahren?\s+(?:und\s+)?\d{1,2}\s*Monaten?', value)
     if match:
         years = int(match.group(1))
     else:
@@ -1013,9 +1049,15 @@ def _contextual_sensitive_values(text: str, whitelist: Iterable[str] = ()) -> Di
         value = match.group(0)
         preceding = text[max(0, match.start() - 40):match.start()]
         following = text[match.end():min(len(text), match.end() + 12)]
-        has_leading_age_context = bool(re.search(
-            r'(?i)\b(?:im\s+alter\s+von|alter|lebensalter|mit)\s*[:=]?\s*$', preceding
-        ))
+        context_match = re.search(
+            r'(?i)\b(?P<context>im\s+alter\s+von|alter|lebensalter|mit)\s*[:=]?\s*$', preceding
+        )
+        has_leading_age_context = bool(context_match)
+        if context_match and context_match.group("context").casefold() == "mit":
+            has_explicit_age_unit = bool(re.fullmatch(
+                r'(?i)\d{1,2}\s*(?:Jahren?\s+\d{1,2}\s*Monaten?|Jahren?|Monaten?)', value
+            ))
+            has_leading_age_context = has_explicit_age_unit
         if has_leading_age_context or _AGE_TRAILING_CONTEXT_PATTERN.search(following):
             _append_unique(found["ages"], value)
 
@@ -1125,7 +1167,7 @@ def _contextual_sensitive_values(text: str, whitelist: Iterable[str] = ()) -> Di
 # dort bleibt nur die erste Ort-Angabe erfasst, siehe workflow_foerderbericht.md.
 STREET_PATTERN = re.compile(
     r'(?:'
-    r'(?:[A-ZÄÖÜ][a-zäöüß]+(?:str\.|straße|weg|gasse|platz|allee|ring|damm|ufer|berg|tal|hof|feld|wiese|grund|rain|steig|pfad))'  # Straßenname
+    r'(?:[A-ZÄÖÜ][a-zäöüß]{0,59}(?:str\.|straße|weg|gasse|platz|allee|ring|damm|ufer|berg|tal|hof|feld|wiese|grund|rain|steig|pfad))'  # Straßenname
     r'[ \t]*'
     r'\d{1,4}\s?[a-zA-Z]?'  # Hausnummer + opt. Zusatz
     r'(?:[ \t]*,[ \t]*\d{5}[ \t]+[A-ZÄÖÜ][a-zäöüß]+(?:[ \t\-][A-ZÄÖÜ][a-zäöüß]+)?)?'  # optional ", PLZ Ort"
@@ -1136,7 +1178,7 @@ STREET_PATTERN = re.compile(
 # Institutionsnamen (Schulen, Kliniken, Einrichtungen) + Ortsnamen
 # Erkennt z.B. "Wiesentalschule Maulburg", "Pestalozzischule Loerrach", "Rehaklinik Bad Saeckingen"
 INSTITUTION_PATTERN = re.compile(
-    r'(?:[A-ZÄÖÜ][a-zäöüß]+(?:schule|klinik|heim|werkstatt|zentrum|praxis|kindergarten|kita|hort|internat|wohnheim|wohngruppe|tagesstaette|foerderzentrum))'
+    r'(?:[A-ZÄÖÜ][a-zäöüß]+(?:schule|klinik|heim|werkstatt|zentrum|praxis|dienst|kindergarten|kita|hort|internat|wohnheim|wohngruppe|tagesstaette|foerderzentrum))'
     r'(?:\s+[A-ZÄÖÜ][a-zäöüß]+){0,2}',  # Optionale Ortsnamen, keine nachfolgenden Verben
     re.UNICODE
 )
@@ -1145,6 +1187,27 @@ _GENERIC_INSTITUTION_LABELS = {
     "kinderklinik", "klinik", "kindergarten", "kita", "hort", "heim",
     "werkstatt", "zentrum", "praxis", "internat", "wohnheim", "wohngruppe",
 }
+
+
+def _is_generic_institution(value: str) -> bool:
+    word = value.casefold().strip()
+    return (word in _GENERIC_INSTITUTION_LABELS
+            or word.endswith(("praxis", "zentrum", "dienst")))
+
+
+def _institution_name_end(value: str) -> str:
+    """Trim common nouns accidentally swallowed after an institution anchor."""
+    words = value.split()
+    if not words:
+        return ""
+    anchor, tail = words[0], words[1:]
+    if not tail:
+        return "" if _is_generic_institution(anchor) else anchor
+    if tail[0].casefold() == "bad" and len(tail) > 1:
+        return " ".join((anchor, *tail[:2]))
+    if _is_common_german_word(tail[0]):
+        return "" if _is_generic_institution(anchor) else anchor
+    return " ".join((anchor, tail[0]))
 
 # Personennamen in Tabellenzeilen (Teilnehmerlisten, Gruppen-Protokolle):
 # Faengt Zeilen wie "Timon Ackerknecht | Teilt seine technische Expertise..."
@@ -1270,6 +1333,7 @@ _NER_COMMON_WORDS = {
     # Fachbegriffe aus Foerderberichten (PB-15): sonst werden sie zu "Person00X" und das Cloud-Modell
     # bekommt kaum Fachinhalt
     "fortschritte", "feinmotorik", "grobmotorik", "motorik", "sozialverhalten",
+    "ziele", "lesen", "schreiben", "üben", "grundschule", "jugendamt",
 }
 # Endungen/Kopfwoerter typischer Gattungsbegriffe aus Foerderberichten. Bewusst
 # KEIN "-lich"/"-ig" (Nachnamen wie Ehrlich, Hennig).
@@ -1318,11 +1382,35 @@ def _is_common_german_word(name: str, text: str = "") -> bool:
     w = words[0].strip(".,;:!?()[]{}\"'-").lower()
     if w in _NER_COMMON_WORDS:
         return True
+    if w in _GENERIC_INSTITUTION_LABELS or re.fullmatch(r"(?:SGB|BGB)\s*(?:[IVX]+)?", name, re.IGNORECASE):
+        return True
     if any(w.endswith(h) and len(w) > len(h) for h in _NER_COMMON_HEADS):
         return True
     if len(w) > 6 and w.endswith(_NER_COMMON_SUFFIXES):
         return _has_noun_context(words[0].strip(".,;:!?()[]{}\"'-"), text)
     return False
+
+
+def _is_non_person_ner_candidate(name: str, text: str = "") -> bool:
+    """Reject law codes and generic German labels even if a model says PERSON."""
+    if re.search(r"(?i)(?:§|\bSGB\b|\bBGB\b)", name):
+        return True
+    words = name.split()
+    return bool(words) and all(_is_common_german_word(word, text) for word in words)
+
+
+def _strip_whitelisted_spans(name: str, whitelist: Iterable[str]) -> str:
+    spans = _whitelist_spans(name, whitelist)
+    if not spans:
+        return name
+    pieces = []
+    cursor = 0
+    for start, end in sorted(spans):
+        if start > cursor:
+            pieces.append(name[cursor:start])
+        cursor = max(cursor, end)
+    pieces.append(name[cursor:])
+    return " ".join(" ".join(pieces).split())
 
 
 def _strip_leading_role_noun(name: str) -> str:
@@ -1337,7 +1425,7 @@ def _strip_leading_role_noun(name: str) -> str:
     return " ".join(words) if stripped else name
 
 
-def _detect_titled_names(text: str, wl_lower: set) -> set:
+def _detect_titled_names(text: str, whitelist: Iterable[str]) -> set:
     """Namen mit Anrede/Titel ('Frau Beispiel', 'Dr. med. Weber', 'Herr Anna Kaiser').
 
     Liefert Anrede+Nachname sowie, falls ein zweites grossgeschriebenes Wort folgt,
@@ -1352,8 +1440,10 @@ def _detect_titled_names(text: str, wl_lower: set) -> set:
     for m in _TITLED_NAME_RE.finditer(text):
         title = re.sub(r"\s+", " ", m.group("title"))
         n1, n2 = m.group("n1"), m.group("n2")
-        if (n1.lower() in _NER_GENERIC_ROLE_NOUNS or n1.lower() in wl_lower
-                or f"{title} {n1}".lower() in wl_lower):
+        name_end = m.end("n2") if n2 else m.end("n1")
+        if (n1.lower() in _NER_GENERIC_ROLE_NOUNS
+                or any(start < name_end and end > m.start("title")
+                       for start, end in _whitelist_spans(text, whitelist))):
             continue
         start = m.start("title")
         spans = [text[start:m.end("n1")]]
@@ -1372,7 +1462,8 @@ def _detect_titled_names(text: str, wl_lower: set) -> set:
         if any(ch in text[start:m.end("n1")] for ch in "\n\t") or "  " in text[start:m.end("n1")]:
             norm.append(n1)
         for c in spans + norm:
-            if re.sub(r"\s+", " ", c).lower() in wl_lower or n1.lower() in wl_lower:
+            if any(start <= m.start("title") and end >= name_end
+                   for start, end in _whitelist_spans(text, whitelist)):
                 continue
             found.add(c)
     return found
@@ -1439,9 +1530,10 @@ def detect_person_names_ner(text: str, whitelist: Optional[List[str]] = None) ->
     if not text.strip():
         return []
 
-    wl_lower = {w.lower() for w in (whitelist or [])}
+    whitelist_values = whitelist or []
+    wl_lower = {w.lower() for w in whitelist_values}
     # Anrede+Name unabhaengig von spaCy (fail-closed auch ohne NER-Modelle)
-    found = _detect_titled_names(text, wl_lower)
+    found = _detect_titled_names(text, whitelist_values)
     if not SPACY_AVAILABLE:
         return sorted(found)
 
@@ -1462,10 +1554,15 @@ def detect_person_names_ner(text: str, whitelist: Optional[List[str]] = None) ->
                 name = ent.text.strip()
                 if not name or any(ch.isdigit() for ch in name):
                     continue
-                if name.lower() in wl_lower:
+                if name.lower() in wl_lower or any(
+                    start <= ent.start_char and end >= ent.end_char
+                    for start, end in _whitelist_spans(chunk, whitelist_values)
+                ):
                     continue
                 name = _strip_leading_role_noun(name)
-                if not _looks_like_person_name(name) or _is_common_german_word(name, chunk):
+                if (not _looks_like_person_name(name)
+                        or _is_common_german_word(name, chunk)
+                        or _is_non_person_ner_candidate(name, chunk)):
                     continue
                 # Wortgrenzen-Check: folgt direkt (ohne Trennzeichen) ein
                 # Kleinbuchstabe, ist die Entitaet nur der ANFANG eines
@@ -2129,6 +2226,11 @@ class DocumentAnonymizer:
 
         # Konto- und Kennnummern (IBAN, BIC, Steuer-ID, Versichertennummern), R7-F2
         found["ids"] = list(dict.fromkeys(m.group(0) for regex in ID_PATTERNS for m in regex.finditer(text)))
+        for match in OCR_IBAN_PATTERN.finditer(text):
+            value = match.group("value").strip()
+            compact = re.sub(r"[^A-Z0-9]", "", value.upper()).translate(str.maketrans({"O": "0", "I": "1", "L": "1"}))
+            if 15 <= len(compact) <= 34:
+                _append_unique(found["ids"], value)
         for value in _extract_labeled_id_values(text, allowed):
             _append_unique(found["ids"], value)
 
@@ -2140,10 +2242,10 @@ class DocumentAnonymizer:
                 found["addresses"].append(cleaned)
 
         # Institutionsnamen finden (Schulen, Kliniken, etc.)
-        institutions = INSTITUTION_PATTERN.findall(text)
-        for inst in institutions:
-            cleaned = inst.strip()
-            if (cleaned and cleaned.casefold() not in _GENERIC_INSTITUTION_LABELS
+        institutions = INSTITUTION_PATTERN.finditer(text)
+        for match in institutions:
+            cleaned = _institution_name_end(match.group(0).strip())
+            if (cleaned and not _is_generic_institution(cleaned)
                     and cleaned not in found["institutions"]
                     and not _whitelist_spans(cleaned, allowed)):
                 found["institutions"].append(cleaned)
