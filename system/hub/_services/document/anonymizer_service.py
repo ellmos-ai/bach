@@ -615,8 +615,8 @@ _UMLAUT_PLAIN = str.maketrans({"ä": "a", "ö": "o", "ü": "u", "Ä": "A", "Ö":
 
 
 @lru_cache(maxsize=8192)
-def _term_pattern(old: str) -> "re.Pattern":
-    """Fundstellen von `old` mit Wortgrenzen, flexiblen Abständen und Beugungsendung."""
+def _term_pattern(old: str, *, ignore_case: bool = True) -> "re.Pattern":
+    """Fundstellen mit Wortgrenzen, flexiblen Abständen und Beugungsendung."""
     value = old.strip()
     if not value:
         return re.compile(r"(?!)")
@@ -624,7 +624,7 @@ def _term_pattern(old: str) -> "re.Pattern":
     right = r"(?![^\W_])" if re.match(r"\w", value[-1]) else ""
     sfx = f"(?P<sfx>{INFLECTION_SUFFIX})?" if value[-1].isalpha() and len(value) >= 3 else "(?P<sfx>)"
     body = r"[\s_]+".join(re.escape(part) for part in re.split(r"\s+", value))
-    return re.compile(left + body + sfx + right, re.IGNORECASE)
+    return re.compile(left + body + sfx + right, re.IGNORECASE if ignore_case else 0)
 
 
 def _spelling_variants(term: str) -> List[str]:
@@ -655,7 +655,11 @@ def _replace_word_boundary(text: str, old: str, new: str) -> Tuple[str, int]:
     """
     if not old:
         return text, 0
-    pattern = _term_pattern(old)
+    # Keep replacements case-sensitive. The output gate is deliberately
+    # case-insensitive and rejects any spelling that the replacement missed.
+    # This preserves the API contract that an unreviewed case variant blocks
+    # cloud use instead of silently turning into an accepted replacement.
+    pattern = _term_pattern(old, ignore_case=False)
     # Addresses are replaced as whole identities. Replacing a name component
     # inside an allowed address corrupts it and can break the reverse mapping.
     email_spans = [m.span("email") for m in EMAIL_PATTERN.finditer(text)] if "@" not in old else []
@@ -715,6 +719,7 @@ EMAIL_PATTERN = re.compile(
     r'(?P<email>[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})',
     re.IGNORECASE
 )
+_OFFICIAL_EMAIL_DOMAIN_LABELS = frozenset({"amt", "jugendamt", "firma"})
 
 # OCR-Fehler in Briefköpfen/-füßen: getrennte Zeichen und Zeilenumbrüche in
 # E-Mail-Adressen. Die Fundstelle bleibt im Originalformat als Mapping-Key,
@@ -1169,7 +1174,7 @@ def _contextual_sensitive_values(text: str, whitelist: Iterable[str] = ()) -> Di
             and line_counts[line] > 1 and len(nonspace) >= 14 and special_ratio >= 0.12
         )
         protected_spans = _whitelist_spans(line, allowed)
-        official_domains = {"amt", "jugendamt", "firma"}
+        official_domains = _OFFICIAL_EMAIL_DOMAIN_LABELS
         allowed_values = {value.casefold().strip() for value in allowed if value.strip()}
         for pattern in (EMAIL_PATTERN, OCR_EMAIL_PATTERN):
             for match in pattern.finditer(line):
@@ -1201,6 +1206,8 @@ def _contextual_sensitive_values(text: str, whitelist: Iterable[str] = ()) -> Di
                    for start, end in ocr_email_spans):
                 continue
             domain = match.group("domain")
+            if domain.split(".", 1)[0].casefold() in _OFFICIAL_EMAIL_DOMAIN_LABELS:
+                continue
             if any(domain.casefold() == value.casefold() or domain.casefold().endswith("." + value.casefold())
                    for value in allowed):
                 continue
@@ -1220,7 +1227,7 @@ def _contextual_sensitive_values(text: str, whitelist: Iterable[str] = ()) -> Di
             compact.casefold() == item.casefold() or domain == item.casefold()
             for item in allowed
         )
-        official = domain.split(".", 1)[0] in {"amt", "jugendamt", "firma"}
+        official = domain.split(".", 1)[0] in _OFFICIAL_EMAIL_DOMAIN_LABELS
         if "@" in value and distorted and not whitelisted and not official:
             # OCR-spaced addresses are handled by exact-span mapping rather than
             # guessed identity inference, which requires a normal email token.
@@ -1420,12 +1427,16 @@ _NER_COMMON_WORDS = {
     "alltag", "anziehen", "ausziehen", "zuständig", "zustaendig", "situationen",
     "freizeit", "verhalten", "essen", "spielen", "lernen", "schlafen", "waschen",
     "wahrnehmung", "kommunikation", "sprache", "schule", "kindergarten", "beispiele",
-    "anlage", "aktendeckblatt", "arztbrief",
+    "anlage", "aktendeckblatt", "arztbrief", "familie",
     # Fachbegriffe aus Foerderberichten (PB-15): sonst werden sie zu "Person00X" und das Cloud-Modell
     # bekommt kaum Fachinhalt
     "fortschritte", "feinmotorik", "grobmotorik", "motorik", "sozialverhalten",
     "ziele", "lesen", "schreiben", "üben", "grundschule", "jugendamt",
 }
+# These words can also be surnames. Treat them as common-word NER hits only
+# when the document uses them in an ordinary noun context; explicit profile
+# mappings remain authoritative.
+_NER_AMBIGUOUS_COMMON_WORDS = {"bauer", "feld", "fischer", "garten", "richter", "vogel"}
 # Endungen/Kopfwoerter typischer Gattungsbegriffe aus Foerderberichten. Bewusst
 # KEIN "-lich"/"-ig" (Nachnamen wie Ehrlich, Hennig).
 _NER_COMMON_SUFFIXES = ("ung", "ungen", "heit", "keit", "schaft", "tion", "tionen", "ismus", "tät")
@@ -1447,7 +1458,7 @@ _TITLED_NAME_RE = re.compile(
 # Artikel/Praepositionen, die ein Substantiv einleiten. Eine Endung wie "-ung" allein belegt kein
 # Substantiv (Nachname "Hartung"); erst ein Vorkommen MIT solchem Vorwort ("bei der Begruessung").
 _NOUN_CONTEXT_RE = (
-    r"(?:der|die|das|dem|den|des|ein|eine|einer|einen|einem|im|am|zum|zur|beim|vom|ins|"
+    r"(?:der|die|das|dem|den|des|ein|eine|einer|einen|einem|im|am|zum|zur|beim|vom|ins|herr|frau|"
     r"bei|mit|nach|von|durch|fuer|für|ohne|unsere|unser|seine|sein|ihre|ihr|diese|dieser|dieses)"
 )
 
@@ -1473,6 +1484,8 @@ def _is_common_german_word(name: str, text: str = "") -> bool:
     w = words[0].strip(".,;:!?()[]{}\"'-").lower()
     if w in _NER_COMMON_WORDS:
         return True
+    if w in _NER_AMBIGUOUS_COMMON_WORDS:
+        return _has_noun_context(words[0].strip(".,;:!?()[]{}\"'-"), text)
     if w in _GENERIC_INSTITUTION_LABELS or re.fullmatch(r"(?:SGB|BGB)\s*(?:[IVX]+)?", name, re.IGNORECASE):
         return True
     if any(w.endswith(h) and len(w) > len(h) for h in _NER_COMMON_HEADS):
@@ -1485,6 +1498,11 @@ def _is_common_german_word(name: str, text: str = "") -> bool:
 def _is_non_person_ner_candidate(name: str, text: str = "") -> bool:
     """Reject law codes and generic German labels even if a model says PERSON."""
     if re.search(r"(?i)(?:§|\bSGB\b|\bBGB\b)", name):
+        return True
+    titled_single_word = re.fullmatch(
+        r"(?i)(?:Herr|Frau|Hr\.|Fr\.)\s+(?P<word>[A-ZÄÖÜ][a-zäöüß-]+)", name.strip()
+    )
+    if titled_single_word and _is_common_german_word(titled_single_word.group("word"), text):
         return True
     words = name.split()
     return bool(words) and all(_is_common_german_word(word, text) for word in words)
@@ -1716,7 +1734,7 @@ def _find_sensitive_emails(text: str, known_names: Iterable[str], whitelist: Ite
         # Namensvergleich im Lokalteil ("max.mustermann@amt.example") wuerde
         # hier fälschlich eine Person vermuten -- die Adresse bleibt erhalten.
         first_domain_label = domain.split(".")[0]
-        if first_domain_label in {"amt", "jugendamt", "firma"}:
+        if first_domain_label in _OFFICIAL_EMAIL_DOMAIN_LABELS:
             continue
         local_parts = re.findall(r"[a-z]+", normalize(local))
         compact = "".join(local_parts)
@@ -2964,6 +2982,11 @@ class DocumentAnonymizer:
         try:
             text = self.extract_text_from_file_strict(filepath)
         except Exception:
+            if Path(filepath).suffix.lower() in (".doc", ".msg"):
+                # Legacy binary inputs are copied into the output location by
+                # callers before this pre-scan. If extraction fails here, do
+                # not leave that unanonymized copy behind.
+                Path(filepath).unlink(missing_ok=True)
             return False, 0, None
         scanned = self.scan_text_for_sensitive_data(
             text,
@@ -3580,6 +3603,31 @@ class DocumentAnonymizer:
     def _has_unmasked_sensitive_findings(text: str, profile: AnonymProfile) -> bool:
         """Strict output gate: mapped identities and hard identifiers only."""
         normalized_text = unicodedata.normalize("NFC", text)
+        mapped_outputs = [
+            value for mapping in profile.mappings.values() for value in mapping.values() if value
+        ]
+        whitelist = profile.whitelist or []
+
+        def is_safe_email(value: str) -> bool:
+            compact = re.sub(r"\s+", "", value).casefold()
+            domain = compact.rsplit("@", 1)[-1] if "@" in compact else ""
+            if not domain:
+                return False
+            if domain.split(".", 1)[0] in _OFFICIAL_EMAIL_DOMAIN_LABELS:
+                return True
+            for allowed_value in [*mapped_outputs, *whitelist]:
+                allowed = re.sub(r"\s+", "", allowed_value).casefold()
+                if allowed == compact or ("@" not in allowed and allowed == domain):
+                    return True
+            return False
+
+        safe_email_spans = []
+        for pattern in (EMAIL_PATTERN, OCR_EMAIL_PATTERN):
+            for match in pattern.finditer(text) if pattern is not OCR_EMAIL_PATTERN or "@" in text else ():
+                value = match.groupdict().get("email") or match.group(0)
+                if is_safe_email(value):
+                    safe_email_spans.append(match.span("email") if "email" in match.groupdict() else match.span())
+
         identity_terms = {
             term for mapping in profile.mappings.values() for term in mapping if term
         }
@@ -3589,18 +3637,17 @@ class DocumentAnonymizer:
                 continue
             if _is_fully_whitelisted(term, profile.whitelist or []):
                 continue
-            if any(_term_pattern(variant).search(normalized_text)
-                   for variant in (term, *_spelling_variants(term))):
-                return True
-
-        mapped_outputs = [
-            value for mapping in profile.mappings.values() for value in mapping.values() if value
-        ]
-        whitelist = profile.whitelist or []
+            for variant in (term, *_spelling_variants(term)):
+                for match in _term_pattern(variant).finditer(normalized_text):
+                    if any(start <= match.start() and match.end() <= end for start, end in safe_email_spans):
+                        continue
+                    return True
 
         def is_safe_value(value: str, kind: str) -> bool:
             if not value or re.fullmatch(r"\[[A-Z0-9_ -]{1,80}_ANON\]", value.strip(), re.IGNORECASE):
                 return True
+            if kind in ("email", "ocr_email"):
+                return is_safe_email(value)
             allowed = [*mapped_outputs, *whitelist]
             if kind == "phone":
                 normalize = lambda item: re.sub(r"\D", "", item)
@@ -3623,12 +3670,23 @@ class DocumentAnonymizer:
             value = match.group("value").strip().rstrip(".,;:")
             if len(re.findall(r"\d", value)) >= 7:
                 hard_matches.append((value, "phone"))
+        # A labelled identifier regex can span a neighboring placeholder and
+        # ordinary text (for example "IBAN: [KENNUNG_001] heiratete am
+        # [PERSONENDATUM_001]"). Placeholders are already verified outputs;
+        # remove them before looking for residual identifier values.
+        identifier_text = re.sub(
+            r"\[[A-Z0-9_ -]{1,80}_ANON\]", " ", text, flags=re.IGNORECASE
+        )
         for regex in (*ID_PATTERNS, OCR_IBAN_PATTERN):
-            for match in regex.finditer(text):
-                hard_matches.append((match.groupdict().get("value") or match.group(0), "id"))
+            for match in regex.finditer(identifier_text):
+                value = match.groupdict().get("value") or match.group(0)
+                if re.search(r"\d", value):
+                    hard_matches.append((value, "id"))
         for pattern in (SENSITIVE_ID_VALUE_PATTERN, REGISTER_ID_VALUE_PATTERN):
-            for match in pattern.finditer(text):
-                hard_matches.append((match.groupdict().get("value") or match.group(0), "id"))
+            for match in pattern.finditer(identifier_text):
+                value = match.groupdict().get("value") or match.group(0)
+                if re.search(r"\d", value):
+                    hard_matches.append((value, "id"))
 
         return any(not is_safe_value(value, kind) for value, kind in hard_matches)
 

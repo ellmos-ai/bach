@@ -1201,6 +1201,10 @@ Interpersonelle Interaktionen:
             for name in scanned.get("ner_person_names", []):
                 if name not in third_party_names:
                     third_party_names.append(name)
+            known_name_patterns = [
+                re.compile(r"(?<!\w)" + re.escape(name) + r"(?!\w)", re.IGNORECASE)
+                for name in mappings["names"] if name
+            ]
 
             # WICHTIG -- zwei Sicherheitsmassnahmen gegen Dokumentenkorruption,
             # beide empirisch anhand eines echten Falls gefunden:
@@ -1227,6 +1231,23 @@ Interpersonelle Interaktionen:
             # alten Logik zerstoerten den gesamten Bericht bis zur Unlesbarkeit.
             third_party_counter = 0
             for third_name in third_party_names:
+                # Table/NER spans can include an already-known client or parent
+                # name with a generic prefix (for example, "Familie <name>").
+                # Keep the unmatched candidate for the output gate, but never
+                # turn the entire noisy span into a replacement mapping.
+                if any(pattern.search(third_name) for pattern in known_name_patterns):
+                    remainder = third_name
+                    for pattern in known_name_patterns:
+                        remainder = pattern.sub(" ", remainder)
+                    remainder = re.sub(
+                        r"(?i)\b(?:und|oder|sowie|familie|frau|herr|fr\.|hr\.|dr\.|prof\.)\b",
+                        " ", remainder,
+                    )
+                    words = re.findall(r"[A-ZÄÖÜ][a-zäöüß]+(?:-[A-ZÄÖÜ][a-zäöüß]+)?", remainder)
+                    words = [word for word in words if not _anon._is_common_german_word(word, remainder)]
+                    third_name = " ".join(words)
+                    if not third_name or not _anon._looks_like_person_name(third_name):
+                        continue
                 if third_name in wl or third_name in mappings["names"]:
                     continue
                 if not third_name.strip():
@@ -1387,6 +1408,8 @@ Interpersonelle Interaktionen:
 
         data_dir = self._working_dir(session, "data_roh")
         ano_dir = self._working_dir(session, "data_ano")
+        warnings_before = len(session.warnings)
+        session.anonymized = False
 
         # Quelle und Ziel duerfen sich nicht ueberlappen (sonst loescht das Leeren die Originale)
         ensure_disjoint_roots(data_dir, ano_dir)
@@ -1425,7 +1448,7 @@ Interpersonelle Interaktionen:
             if self._anonymize_copy(anonymizer, anonym_profile, session.profile, dest_file, ano_dir) is None:
                 session.warnings.append(f"Nicht anonymisiert, aus data_ano entfernt: {doc.path.name}")
 
-        session.anonymized = True
+        session.anonymized = len(session.warnings) == warnings_before
         return result
 
     def anonymize_to_bundles_from_folder(
@@ -1464,6 +1487,8 @@ Interpersonelle Interaktionen:
             return CollectorResult()
 
         ano_dir = self._working_dir(session, "data_ano")
+        warnings_before = len(session.warnings)
+        session.anonymized = False
 
         # Quelle und Ziel duerfen sich nicht ueberlappen (sonst loescht das Leeren die Originale)
         ensure_disjoint_roots(Path(source_folder), ano_dir)
@@ -1517,7 +1542,7 @@ Interpersonelle Interaktionen:
                 processed += 1
 
         print(f"[DEBUG] {processed} Dateien in data_ano/ verarbeitet")
-        session.anonymized = True
+        session.anonymized = len(session.warnings) == warnings_before
         return result
 
     @staticmethod
@@ -1666,7 +1691,14 @@ Interpersonelle Interaktionen:
             # Wie die Pipeline: Bundle nur aus data_ano/, das in DIESER Session erzeugt wurde.
             if not session.bundle:
                 if not session.anonymized:
+                    warnings_before = len(session.warnings)
                     self.anonymize_to_bundles(session)
+                    if len(session.warnings) > warnings_before:
+                        raise PromptPrivacyError(
+                            "Datenschutz-Sperre: Mindestens ein Dokument ließ sich nicht sicher anonymisieren. "
+                            "Es wurde nichts gesendet. Profil prüfen und erneut erstellen.",
+                            code="identity_terms_in_prompt",
+                        )
                 self.extract_bundle_text(session)
 
         # Bundle extrahieren falls noch nicht geschehen
