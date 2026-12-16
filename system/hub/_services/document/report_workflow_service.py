@@ -1126,7 +1126,7 @@ Interpersonelle Interaktionen:
         # Automatische Erkennung von Telefon, E-Mail, Adressen, Personennamen
         document_scanned = False
         if scan_folder and scan_folder.exists():
-            document_scanned = _anon.ner_ready()[0]  # Scan ohne NER findet keine Namen Dritter
+            ner_available = _anon.ner_ready()[0]  # Scan ohne NER findet keine Namen Dritter
             print(f"[INFO] Scanne Ordner nach sensiblen Daten: {scan_folder}")
             anonymizer = DocumentAnonymizer()
 
@@ -1147,9 +1147,15 @@ Interpersonelle Interaktionen:
                     if doc.category in (DocumentCategory.CORE, DocumentCategory.STUFE2)
                 ]
                 scanned = anonymizer.scan_files_for_sensitive_data(relevant_files, known_names=mappings["names"], manual_terms=mappings["misc"], whitelist=wl)
-            except Exception:
-                # Fallback: ganzer Ordner (alte, breitere Erkennung)
-                scanned = anonymizer.scan_folder_for_sensitive_data(str(scan_folder), known_names=mappings["names"], manual_terms=mappings["misc"], whitelist=wl)
+                # Set only after the strict extractor returned for every selected
+                # file. The cloud gate also requires an available NER model.
+                document_scanned = bool(ner_available and relevant_files)
+            except Exception as exc:
+                session.status = "error"
+                session.error_message = "Vorab-Scan fehlgeschlagen; das Profil wurde nicht freigegeben."
+                raise RuntimeError(session.error_message) from None
+
+            identity.update(_anon.DocumentAnonymizer._scan_identity_terms(scanned, wl))
 
             # Telefonnummern (kein Klartextwert im Log)
             for phone in scanned.get("phones", []):
@@ -1174,6 +1180,10 @@ Interpersonelle Interaktionen:
                 if addr not in wl:
                     fake_addr = _generate_fake_address()
                     mappings["addresses"][addr] = fake_addr
+
+            for institution in scanned.get("institutions", []):
+                if not _anon._is_fully_whitelisted(institution, wl):
+                    mappings.setdefault("institutions", {})[institution] = _anon._generate_fake_institution(institution)
 
             # Kontextuelle Erkennungen (u. a. Personendaten, Alter, Genetik,
             # Angehörigenangaben, OCR-Kontaktzeilen und Domains) werden wie
@@ -1236,8 +1246,10 @@ Interpersonelle Interaktionen:
         # Whitelist nicht, sonst sperrt die Pruefung ohne Wortgrenzen-Sinn ("li.", Amtspersonen).
         identity |= (set(mappings["phones"]) | set(mappings["ids"]) | set(mappings["emails"])
                      | set(mappings["addresses"]) | set(mappings["sensitive"]))
-        wl_lower = {w.lower() for w in wl}
-        identity_terms = sorted(t for t in identity if len(t.strip()) >= 3 and t.lower() not in wl_lower)
+        identity_terms = sorted(
+            t for t in identity
+            if t.strip() and not _anon._is_fully_whitelisted(t, wl)
+        )
 
         # Temporaeres Verzeichnis
         temp_dir = Path(tempfile.mkdtemp(prefix="bach_report_"))

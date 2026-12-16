@@ -5,6 +5,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import openpyxl
 import pytest
@@ -12,6 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from hub._services.document import anonymizer_service as anonymizer
+from hub._services.document import report_workflow_service as workflow_module
 from hub._services.document.report_workflow_service import ReportWorkflowService
 
 
@@ -148,10 +150,11 @@ def test_family_health_open_relation_patterns_keep_the_surrounding_sentence(scan
         assert found["family_health"] == [text]
         profile = service.create_profile("Lena Beispiel", "15.03.2016", scanned_data=found)
         mapping = profile.mappings["sensitive"][text]
+        value_match = anonymizer._family_health_value_match(text)
+        assert value_match
         assert "[FAMILIENANAMNESE_" in mapping
         assert mapping.replace(mapping[mapping.index("[FAMILIENANAMNESE_"):mapping.index("]") + 1], "") == text.replace(
-            next(pattern.search(text).group("value") for pattern in anonymizer._FAMILY_HEALTH_VALUE_PATTERNS
-                 if pattern.search(text)), ""
+            value_match.group("value"), ""
         )
 
 
@@ -577,3 +580,256 @@ def test_anonymizer_module_imports_and_profession_pattern_is_case_sensitive():
     found = [m.group("value") for m in mod._PARENT_PROFESSION_SIMPLE_PATTERN.finditer(
         "Der Vater ist Schreiner. Die Mutter ist sehr engagiert. Der Vater war beim Gespraech anwesend.")]
     assert found == ["Schreiner"]
+
+
+def test_family_health_requires_relative_disease_context_and_ignores_law_codes(scan):
+    _service, run = scan
+    text = (
+        "Anamnese: Die Mutter berichtet über den Entwicklungsstand. "
+        "Gesundheit: Der Vater war beim Gespräch anwesend. "
+        "Diagnose: F84.0, die Mutter begleitet das Kind. "
+        "Die Mutter hat SGB-Leistungen beantragt."
+    )
+    assert run(text)["family_health"] == []
+
+
+def test_parent_profession_ignores_descriptions_and_captures_adjective(scan):
+    _service, run = scan
+    neutral = run("Die Mutter ist sehr engagiert. Der Vater war beim Gespräch anwesend. Die Mutter ist froh.")
+    assert neutral["parent_professions"] == []
+
+    found = run("Der Vater arbeitet als selbstständiger Schreiner.")
+    assert any("selbstständiger Schreiner" in value for value in found["parent_professions"])
+
+
+def test_family_health_masks_complete_diagnosis_enumerations_and_each_relative(tmp_path, scan):
+    service, run = scan
+    original = "Der Onkel leidet an Epilepsie, Asthma und Diabetes. Die Tante hat Epilepsie."
+    found = run(original)
+    assert len(found["family_health"]) == 2
+    profile = service.create_profile("Lena Beispiel", "15.03.2016", scanned_data=found)
+    path = tmp_path / "synthetische-familienanamnese.txt"
+    path.write_text(original, encoding="utf-8")
+
+    success, count = service.anonymize_file(str(path), profile)
+    masked = path.read_text(encoding="utf-8")
+    assert success and count >= 2
+    assert not any(term in masked for term in ("Epilepsie", "Asthma", "Diabetes"))
+    assert "FAMILIENANAMNESE_" in masked
+    assert anonymizer.DocumentDeanonymizer().deanonymize_file(str(path), profile)[0]
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_explicit_relative_diagnosis_may_begin_with_icd_code(scan):
+    _service, run = scan
+    found = run("Diagnose beim Vater: F84.0")
+    assert found["family_health"] == ["Diagnose beim Vater: F84.0"]
+
+
+def test_age_without_unit_or_with_quantity_unit_is_not_an_age(scan):
+    _service, run = scan
+    found = run("Alter: 3 Jahre 7 Monate. Förderung mit 2,5 Stunden pro Woche.")
+    assert "3 Jahre 7 Monate" in found["ages"]
+    assert "2,5" not in found["ages"]
+
+
+def test_unlabeled_truncated_ocr_iban_and_long_street_input_are_bounded(scan):
+    _service, run = scan
+    assert "DE 89 3704 …" in run("DE 89 3704 …")["ids"]
+
+    started = time.monotonic()
+    found = run("A" * 20_000)
+    assert time.monotonic() - started < 4.0
+    assert found["addresses"] == []
+
+
+def test_institution_scan_keeps_generic_words_and_recognizes_unknown_compounds(scan):
+    _service, run = scan
+    found = run(
+        "In der Grundschule Lesen und Schreiben geübt. Ergotherapiepraxis. "
+        "Kinderarztpraxis Sonnenberg."
+    )
+    assert found["institutions"] == ["Kinderarztpraxis Sonnenberg"]
+
+
+def test_fake_ner_common_words_and_legal_norms_are_discarded(monkeypatch, scan):
+    service, _run = scan
+    monkeypatch.setattr(
+        anonymizer, "detect_person_names_ner",
+        lambda _text, whitelist=None: ["Jugendamt", "SGB VIII", "Grundschule", "Ziele"],
+    )
+    found = service.scan_text_for_sensitive_data("Jugendamt, SGB VIII, Grundschule und Ziele.")
+    assert found["ner_person_names"] == []
+    assert service._scan_identity_terms(found) == []
+
+
+def test_professional_title_whitelist_does_not_collapse_to_surname():
+    patterns = anonymizer._whitelist_patterns(["Dr. Weber"])
+    assert any(pattern.fullmatch("Dr. Weber") for pattern in patterns)
+    assert any(pattern.fullmatch("Dr. med. Weber") for pattern in patterns)
+    assert not any(pattern.fullmatch("Frau Weber") for pattern in patterns)
+    assert not any(pattern.fullmatch("Weber") for pattern in patterns)
+
+
+def test_partial_whitelist_keeps_other_name_parts_anonymizable(tmp_path, scan, monkeypatch):
+    service, _run = scan
+    monkeypatch.setattr(
+        anonymizer, "detect_person_names_ner",
+        lambda _text, whitelist=None: ["Frau Sandra Behrend", "Sandra Behrend"],
+    )
+    original = "Frau Sandra Behrend"
+    found = service.scan_text_for_sensitive_data(original, whitelist=["Behrend"])
+    assert {"Frau Sandra", "Sandra"}.issubset(set(found["ner_person_names"]))
+    assert not any("Behrend" in value for value in found["ner_person_names"])
+
+    profile = service.create_profile(
+        "Lena Beispiel", "15.03.2016", whitelist=["Behrend"], scanned_data=found
+    )
+    path = tmp_path / "synthetische-whitelist.txt"
+    path.write_text(original, encoding="utf-8")
+    success, _count = service.anonymize_file(str(path), profile)
+    assert success
+    assert "Sandra" not in path.read_text(encoding="utf-8")
+    assert "Behrend" in path.read_text(encoding="utf-8")
+    assert anonymizer.DocumentDeanonymizer().deanonymize_file(str(path), profile)[0]
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_output_gate_uses_replacement_matching_without_heuristic_rescan(monkeypatch):
+    profile = anonymizer.AnonymProfile(
+        "K_TEST", "Lena Beispiel", "15.03.2016",
+        mappings={"names": {"Müller Beispiel": "Person001"}},
+    )
+    monkeypatch.setattr(
+        anonymizer, "detect_person_names_ner",
+        lambda *_args, **_kwargs: pytest.fail("Das Ausgabe-Gate darf NER nicht aufrufen."),
+    )
+    assert anonymizer.DocumentAnonymizer._has_unmasked_sensitive_findings(
+        "MUELLER\tBeispiel", profile
+    )
+    assert not anonymizer.DocumentAnonymizer._has_unmasked_sensitive_findings(
+        "Die Mutter ist sehr engagiert. Grundschule, ICF d7200, § 35a SGB VIII.",
+        anonymizer.AnonymProfile("K_TEST", "Lena Beispiel", "15.03.2016", mappings={}),
+    )
+
+
+@pytest.mark.parametrize("suffix", [".txt", ".docx"])
+def test_normal_report_passes_gate_and_roundtrips_with_fake_ner(tmp_path, monkeypatch, suffix):
+    monkeypatch.setattr(
+        anonymizer, "detect_person_names_ner",
+        lambda _text, whitelist=None: ["Jugendamt", "SGB VIII", "Grundschule", "Ziele"],
+    )
+    original = (
+        "Berichtszeitraum: 01.04.2025 bis 31.03.2026.\n"
+        "Sonnenschule Musterdorf. In der Grundschule Lesen und Schreiben geübt.\n"
+        "ICF d7200; § 35a SGB VIII; Jugendamt; Ziele.\n"
+        "Die Mutter ist sehr engagiert. Förderung mit 2,5 Stunden pro Woche.\n"
+        "Alter: 3 Jahre 7 Monate. Der Vater arbeitet als selbstständiger Schreiner.\n"
+        "Der Onkel leidet an Epilepsie, Asthma und Diabetes."
+    )
+    service = anonymizer.DocumentAnonymizer()
+    scanned = service.scan_text_for_sensitive_data(
+        original, whitelist=["Sonnenschule Musterdorf"]
+    )
+    profile = service.create_profile(
+        "Lena Beispiel", "15.03.2016", whitelist=["Sonnenschule Musterdorf"], scanned_data=scanned
+    )
+    path = tmp_path / ("synthetischer-normalbericht" + suffix)
+    if suffix == ".txt":
+        path.write_text(original, encoding="utf-8")
+    else:
+        doc = anonymizer.Document()
+        doc.add_paragraph(original)
+        doc.save(path)
+    expected_extracted = original if suffix == ".txt" else service.extract_text_from_file_strict(str(path))
+
+    success, _count, output = service.anonymize_file_with_output(str(path), profile)
+    assert success and output == path
+    if suffix == ".txt":
+        masked = path.read_text(encoding="utf-8")
+    else:
+        masked = service.extract_text_from_file_strict(str(path))
+    assert "Sonnenschule Musterdorf" in masked
+    assert "ICF d7200" in masked and "§ 35a SGB VIII" in masked
+    assert "01.04.2025" in masked and "31.03.2026" in masked
+    assert "sehr engagiert" in masked and "2,5 Stunden" in masked
+    assert not any(term in masked for term in ("Epilepsie", "Asthma", "Diabetes", "selbstständiger Schreiner", "3 Jahre 7 Monate"))
+    assert anonymizer.DocumentDeanonymizer().deanonymize_file(str(path), profile)[0]
+    restored = path.read_text(encoding="utf-8") if suffix == ".txt" else service.extract_text_from_file_strict(str(path))
+    assert restored == expected_extracted
+
+
+def test_docx_strict_scan_and_replacement_include_headers_textboxes_and_hyperlinks(tmp_path, monkeypatch):
+    if not anonymizer.DOCX_AVAILABLE:
+        pytest.skip("python-docx ist nicht verfügbar")
+    monkeypatch.setattr(anonymizer, "detect_person_names_ner", lambda _text, whitelist=None: [])
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.opc.constants import RELATIONSHIP_TYPE
+
+    path = tmp_path / "synthetische-docx-komponenten.docx"
+    doc = anonymizer.Document()
+    doc.sections[0].header.paragraphs[0].text = "Header: header@example.org"
+    doc.sections[0].footer.paragraphs[0].text = "Footer: footer@example.org"
+    doc.add_paragraph("Textbox: textbox@example.org")
+    # Add a synthetic w:txbxContent subtree to exercise text-box extraction.
+    textbox = OxmlElement("w:txbxContent")
+    textbox_paragraph = OxmlElement("w:p")
+    textbox_run = OxmlElement("w:r")
+    textbox_text = OxmlElement("w:t")
+    textbox_text.text = "textbox@example.org"
+    textbox_run.append(textbox_text)
+    textbox_paragraph.append(textbox_run)
+    textbox.append(textbox_paragraph)
+    doc.paragraphs[0]._p.append(textbox)
+
+    hyperlink_paragraph = doc.add_paragraph("Link: ")
+    relation_id = hyperlink_paragraph.part.relate_to(
+        "https://example.test/", RELATIONSHIP_TYPE.HYPERLINK, is_external=True
+    )
+    hyperlink = OxmlElement("w:hyperlink")
+    hyperlink.set(qn("r:id"), relation_id)
+    hyperlink_run = OxmlElement("w:r")
+    hyperlink_text = OxmlElement("w:t")
+    hyperlink_text.text = "link@example.org"
+    hyperlink_run.append(hyperlink_text)
+    hyperlink.append(hyperlink_run)
+    hyperlink_paragraph._p.append(hyperlink)
+    doc.save(path)
+
+    service = anonymizer.DocumentAnonymizer()
+    extracted = service.extract_text_from_file_strict(str(path))
+    assert all(term in extracted for term in ("header@example.org", "footer@example.org", "textbox@example.org", "link@example.org"))
+    profile = anonymizer.AnonymProfile("K_TEST", "Lena Beispiel", "15.03.2016", mappings={})
+    success, _count, output = service.anonymize_file_with_output(str(path), profile)
+    assert success and output == path
+    after = service.extract_text_from_file_strict(str(path))
+    assert not any(term in after for term in ("header@example.org", "footer@example.org", "textbox@example.org", "link@example.org"))
+
+
+def test_workflow_scan_error_fails_closed_without_broad_fallback(tmp_path, monkeypatch):
+    scan_folder = tmp_path / "scan"
+    scan_folder.mkdir()
+    source = scan_folder / "synthetisch.txt"
+    source.write_text("synthetischer Bericht", encoding="utf-8")
+    monkeypatch.setattr(anonymizer, "ner_ready", lambda: (True, ""))
+    monkeypatch.setattr(
+        workflow_module.DocumentCollector, "scan_folder",
+        lambda _self, _path: SimpleNamespace(documents=[SimpleNamespace(
+            path=source, category=workflow_module.DocumentCategory.CORE
+        )]),
+    )
+    monkeypatch.setattr(
+        anonymizer.DocumentAnonymizer, "scan_files_for_sensitive_data",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("synthetic scan error")),
+    )
+    monkeypatch.setattr(
+        anonymizer.DocumentAnonymizer, "scan_folder_for_sensitive_data",
+        lambda *_args, **_kwargs: pytest.fail("Der breite Fallback darf nicht laufen."),
+    )
+    workflow = ReportWorkflowService(base_path=tmp_path / "workflow")
+    session = workflow.start_session()
+    with pytest.raises(RuntimeError, match="Vorab-Scan fehlgeschlagen"):
+        workflow.create_temp_profile(session, "Lena Beispiel", "15.03.2016", scan_folder=scan_folder)
+    assert session.profile is None
+    assert session.status == "error"
