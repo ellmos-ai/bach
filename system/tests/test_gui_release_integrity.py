@@ -98,18 +98,18 @@ def test_gui_consumer_and_kit_pin_bind_same_029_release():
     assert consumer["schema"] == "ellmos.bach.gui-consumer.v1"
     assert consumer["id"] == "ellmos-system-gui"
     assert consumer["status"] == "pinned_release"
-    assert consumer["version"] == "0.2.44"
+    assert consumer["version"] == "0.2.45"
     assert consumer["source"] == {
-        "repository": "ellmos-ai/ellmos-system-gui",
-        "commit": "96d5f0e6088f23df163b7524c31bf659ffc9b4fa",
-        "archive_sha256": "a1223e9a9965c70dd6d2dae7636a54644c1b289948af8c2903e864d1cc0caf09",
+        "repository": "open201miles/201miles-universal-gui",
+        "commit": "a8f5b763893fe2e036a8abeaaba8944890ce57ed",
+        "archive_sha256": "1e9b949451a50d4a3926a28916c1280e83b7e98306c11e5e68d49bc771e04a68",
         "dist_manifest_schema": "ellmos-system-gui.dist.v1",
     }
     assert kit["verified"] is True  # Identity metadata only; installed bytes are verified separately.
     assert kit["version"] == consumer["version"]
     assert kit["pinned_source_commit"] == consumer["source"]["commit"]
     assert kit["release_archive_sha256"] == consumer["source"]["archive_sha256"]
-    assert kit["release_archive"] == "ellmos-system-gui-0.2.44-96d5f0e6088f.zip"
+    assert kit["release_archive"] == "ellmos-system-gui-0.2.45-a8f5b763893f.zip"
     assert kit["dist_manifest_schema"] == "ellmos-system-gui.dist.v1"
     assert kit["expected_page_count"] == 52
     assert "installed" not in kit
