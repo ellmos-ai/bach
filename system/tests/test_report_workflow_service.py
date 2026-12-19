@@ -372,9 +372,11 @@ def test_many_third_party_mappings_do_not_corrupt_ordinary_text(tmp_path):
     result_text = doc_path.read_text(encoding="utf-8")
 
     assert success is True
-    assert result_text == original_text, (
+    # "Herr Richter" ist eine Person und wird ersetzt; alles andere bleibt zeichengleich.
+    assert result_text == original_text.replace("Herr Richter", profile.mappings["names"]["Herr Richter"]), (
         "Gewoehnlicher Text wurde durch Drittpersonen-Mappings veraendert/korrumpiert"
     )
+    assert "Richter" not in result_text
 
 
 def test_ner_ignores_generic_role_nouns_like_klient(tmp_path):

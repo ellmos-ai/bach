@@ -448,22 +448,35 @@ def _assert_no_identity_terms(terms, *parts, birth_date: str = "", case_parts=()
     In den Fallteilen (`case_parts`: Akte, Zusatzanweisungen) zusaetzlich (R7-F2/F3): Namensteile ab
     5 Buchstaben als Wortanfang ("Berghoferhaus") und Telefon-/Konto-/Kennnummern nach Muster.
     `allowed` (Tarnwerte, Whitelist) sperrt nie; so loest die Whitelist einen Falschtreffer ("Ernstfall").
+    Das gilt auch fuer Teile davon: der Ort "Talheim" in der freigegebenen Domain "landkreis-talheim.de".
     Die Meldung nennt bewusst keinen Wert (sie landet in Logs und GUI-Antworten).
     """
     text = "\n".join(p or "" for p in parts)
     case_text = "\n".join(p or "" for p in case_parts)
     keys = sorted({_fold(t) for t in terms if t and t.strip()}, key=len, reverse=True)
     hits = set()
+    # "Die Mutter von Ben leidet an [FAMILIENANAMNESE_001_ANON]" enthaelt den echten Namen und erlaubt nichts.
+    allowed = [a for a in allowed if a and a.strip() and "_ANON]" not in a]
+    allowed_folded = {_fold(a).strip() for value in allowed for a in (value, *value.split())}
+    allowed_values = sorted({_fold(a).strip() for a in allowed}, key=len, reverse=True)
+    allowed_pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, allowed_values)) + r")(?!\w)"
+                                 if allowed_values else r"(?!)")
+
+    def find(pattern, value):
+        value = _fold(value)
+        spans = [m.span() for m in allowed_pattern.finditer(value)]
+        return {m.group(0) for m in pattern.finditer(value)
+                if not any(start <= m.start() and m.end() <= end for start, end in spans)}
+
     if keys:
-        pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, keys)) + r")"
+        pattern = re.compile(r"(?<!\w)(?:" + "|".join(_anon.not_inside_range(k) + re.escape(k) for k in keys) + r")"
                              + _anon.INFLECTION_SUFFIX + r"?(?!\w)")
-        hits = {m.group(0) for m in pattern.finditer(_fold(text))}
+        hits = find(pattern, text)
     stems = [k for k in keys if len(k) >= 5 and k.isalpha()]
     if stems and case_text:
         prefix = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, stems)) + r")\w*")
-        hits |= {m.group(0) for m in prefix.finditer(_fold(case_text))}
+        hits |= find(prefix, case_text)
     hits |= {m.group(0).strip() for regex in _anon.CASE_NUMBER_PATTERNS for m in regex.finditer(case_text)}
-    allowed_folded = {_fold(a).strip() for value in allowed if value for a in (value, *value.split())}
     hits = {h for h in hits if _fold(h).strip() not in allowed_folded}
     dates = _anon.date_pattern(birth_date) if birth_date else None
     if dates:
@@ -550,7 +563,7 @@ class TempAnonymProfile:
         """
         result = {}
         for category in self.mappings.values():
-            for original, tarn in category.items():
+            for tarn, original in _anon.reverse_pairs(category):
                 if tarn not in result or len(original) > len(result[tarn]):
                     result[tarn] = original
         return result
@@ -1146,16 +1159,19 @@ Interpersonelle Interaktionen:
                     doc.path for doc in collector_result.documents
                     if doc.category in (DocumentCategory.CORE, DocumentCategory.STUFE2)
                 ]
-                scanned = anonymizer.scan_files_for_sensitive_data(relevant_files, known_names=mappings["names"], manual_terms=mappings["misc"], whitelist=wl)
-                # Set only after the strict extractor returned for every selected
-                # file. The cloud gate also requires an available NER model.
+                scanned = anonymizer.scan_files_for_sensitive_data(relevant_files, known_names=mappings["names"], manual_terms=mappings["misc"], whitelist=wl, skip_unreadable=True)
+                # Set only after every readable file was scanned; unreadable files never reach
+                # data_ano/ (anonymize_to_bundles). The cloud gate also requires an available NER model.
                 document_scanned = bool(ner_available and relevant_files)
             except Exception as exc:
                 session.status = "error"
                 session.error_message = "Vorab-Scan fehlgeschlagen; das Profil wurde nicht freigegeben."
                 raise RuntimeError(session.error_message) from None
 
-            identity.update(_anon.DocumentAnonymizer._scan_identity_terms(scanned, wl))
+            # Ohne die Namen Dritter (siehe oben): die prueft die Ausgabesperre je Datei in data_ano/.
+            identity.update(_anon.DocumentAnonymizer._scan_identity_terms(
+                {field: values for field, values in scanned.items()
+                 if field not in ("ner_person_names", "table_row_names")}, wl))
 
             # Telefonnummern (kein Klartextwert im Log)
             for phone in scanned.get("phones", []):
@@ -1210,8 +1226,8 @@ Interpersonelle Interaktionen:
             # beide empirisch anhand eines echten Falls gefunden:
             #
             # 1) KEINE "echt klingenden" Tarnnamen aus dem kleinen Vor-/Nachnamen-
-            #    Pool (_generate_tarnname, ~34 Eintraege, mehrere davon normale
-            #    deutsche Woerter wie "Vogel", "Bauer", "Fischer", "Richter").
+            #    Pool (_generate_tarnname, ~34 Eintraege, frueher mit normalen
+            #    deutschen Woertern wie "Vogel", "Bauer", "Fischer", "Richter").
             #    Bei potenziell vielen (>50) NER-erkannten Drittpersonen sind
             #    Kollisionen (mehrere reale Namen -> derselbe Fake-Name) UND
             #    Ueberschneidungen mit gewoehnlichem Fliesstext praktisch
@@ -1408,7 +1424,7 @@ Interpersonelle Interaktionen:
 
         data_dir = self._working_dir(session, "data_roh")
         ano_dir = self._working_dir(session, "data_ano")
-        warnings_before = len(session.warnings)
+        complete = True
         session.anonymized = False
 
         # Quelle und Ziel duerfen sich nicht ueberlappen (sonst loescht das Leeren die Originale)
@@ -1446,9 +1462,9 @@ Interpersonelle Interaktionen:
             # Anonymisieren + Dateinamen anonymisieren; Fehlschlag/Ausnahme entfernt
             # die eigenen Kopien (kein Klartext in data_ano). Ausnahmen laufen weiter nach oben.
             if self._anonymize_copy(anonymizer, anonym_profile, session.profile, dest_file, ano_dir) is None:
-                session.warnings.append(f"Nicht anonymisiert, aus data_ano entfernt: {doc.path.name}")
+                complete &= self._report_left_out(session, anonymizer, doc.path)
 
-        session.anonymized = len(session.warnings) == warnings_before
+        session.anonymized = complete
         return result
 
     def anonymize_to_bundles_from_folder(
@@ -1487,7 +1503,7 @@ Interpersonelle Interaktionen:
             return CollectorResult()
 
         ano_dir = self._working_dir(session, "data_ano")
-        warnings_before = len(session.warnings)
+        complete = True
         session.anonymized = False
 
         # Quelle und Ziel duerfen sich nicht ueberlappen (sonst loescht das Leeren die Originale)
@@ -1525,6 +1541,7 @@ Interpersonelle Interaktionen:
             except Exception as e:
                 print(f"[WARN] Konnte {doc.path.name} nicht kopieren: {e}")
                 session.warnings.append(f"Nicht kopiert: {doc.path.name}")
+                complete = False
                 continue
 
             # Anonymisieren + Dateinamen anonymisieren. Fehlschlag oder Ausnahme:
@@ -1537,13 +1554,28 @@ Interpersonelle Interaktionen:
                 print(f"[WARN] Konnte {dest_file.name} nicht anonymisieren: {e}")
                 final_path = None
             if final_path is None:
-                session.warnings.append(f"Nicht anonymisiert, aus data_ano entfernt: {doc.path.name}")
+                complete &= self._report_left_out(session, anonymizer, doc.path)
             else:
                 processed += 1
 
         print(f"[DEBUG] {processed} Dateien in data_ano/ verarbeitet")
-        session.anonymized = len(session.warnings) == warnings_before
+        session.anonymized = complete
         return result
+
+    @staticmethod
+    def _report_left_out(session: WorkflowSession, anonymizer, source: Path) -> bool:
+        """Meldet eine Datei, aus der nichts in data_ano/ steht. True = nicht lesbar: die uebrige Akte laeuft
+        weiter; False = lesbar, aber nicht sicher anonymisierbar: der Cloud-Prompt bleibt gesperrt.
+
+        Der Dateiname kann Klientendaten enthalten. session.warnings sieht nur der lokale Nutzer bzw. das Geraet
+        der Session, nie der Prompt.
+        """
+        reason = anonymizer.unreadable_reason(source)
+        warning = (f"Nicht lesbar und deshalb ausgelassen: {source.name} ({reason})" if reason
+                   else f"Nicht anonymisiert, aus data_ano entfernt: {source.name}")
+        if warning not in session.warnings:
+            session.warnings.append(warning)
+        return bool(reason)
 
     @staticmethod
     def _copy_claimed(src: Path, dest_file: Path) -> None:
@@ -1691,9 +1723,8 @@ Interpersonelle Interaktionen:
             # Wie die Pipeline: Bundle nur aus data_ano/, das in DIESER Session erzeugt wurde.
             if not session.bundle:
                 if not session.anonymized:
-                    warnings_before = len(session.warnings)
                     self.anonymize_to_bundles(session)
-                    if len(session.warnings) > warnings_before:
+                    if not session.anonymized:
                         raise PromptPrivacyError(
                             "Datenschutz-Sperre: Mindestens ein Dokument ließ sich nicht sicher anonymisieren. "
                             "Es wurde nichts gesendet. Profil prüfen und erneut erstellen.",

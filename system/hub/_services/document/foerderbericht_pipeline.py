@@ -63,7 +63,8 @@ class PipelineResult:
     tarnname: str = ""
     error: str = ""
     duration_s: float = 0.0
-    steps_completed: List[str] = field(default_factory=list)
+    steps_completed: List[str] = field(default_factory=list)  # geht im Chat-Werkzeug an das Modell
+    warnings: List[str] = field(default_factory=list)  # mit Dateinamen, nur fuer die lokale Ausgabe
 
 
 class PipelineError(Exception):
@@ -492,9 +493,12 @@ class FoerderberichtPipeline:
 
             data_ano = self.base_path / "data_ano"
             ano_count = len(list(data_ano.rglob("*"))) if data_ano.exists() else 0
+            result.warnings = list(session.warnings)
             result.steps_completed.append(
                 f"anonymisierung: {ano_count} Dateien, "
                 f"{getattr(anon_result, 'core_count', '?')} CORE"
+                + (f", {len(result.warnings)} ausgelassen (Namen und Gruende lokal in data_bundled/session_info.json)"
+                   if result.warnings else "")
             )
 
             # --- Schritt 4: Text buendeln -> data_bundled ---
@@ -532,6 +536,7 @@ class FoerderberichtPipeline:
                 "original_name": profile.original_name,
                 "mappings": profile.mappings,
                 "fake_geburtsdatum": profile.fake_geburtsdatum,
+                "warnings": result.warnings,
             }
             session_file = data_bundled / "session_info.json"
             session_file.write_text(
@@ -609,6 +614,7 @@ class FoerderberichtPipeline:
                     "Keine Session-Info gefunden. Bitte zuerst prepare_prompt() ausfuehren."
                 )
             session_info = json.loads(session_file.read_text(encoding="utf-8"))
+            result.warnings = result.warnings or session_info.get("warnings", [])
 
             # Session + Profil rekonstruieren
             result.step = "bericht"
@@ -643,12 +649,18 @@ class FoerderberichtPipeline:
             result.output_path = clean_dest
             result.steps_completed.append("bericht: erstellt")
             result.steps_completed.extend(f"bericht: Warnung: {w}" for w in session.warnings)
+            if result.warnings:  # session_info.json verschwindet beim Aufraeumen; Dateinamen nie in die Schritte
+                clean_dest.with_suffix(".hinweise.txt").write_text("\n".join(result.warnings) + "\n", encoding="utf-8")
+                result.steps_completed.append(
+                    f"hinweise: {len(result.warnings)} ausgelassen, Namen und Gruende neben dem Bericht (.hinweise.txt)")
 
             # Cleanup
             if auto_cleanup:
                 result.step = "cleanup"
-                self._cleanup_pipeline(session, workflow)
-                result.steps_completed.append("cleanup: erledigt")
+                # Eine ausgelassene Datei steckt nicht im Bericht; data_roh/ ist vielleicht ihr einziger Ort.
+                self._cleanup_pipeline(session, workflow, keep_raw=bool(result.warnings))
+                result.steps_completed.append(
+                    "cleanup: erledigt" + (", data_roh bleibt wegen ausgelassener Dateien" if result.warnings else ""))
 
             result.success = True
 
@@ -966,10 +978,10 @@ class FoerderberichtPipeline:
     # Cleanup & Migration
     # ─────────────────────────────────────────────────────────────
 
-    def _cleanup_pipeline(self, session=None, workflow=None):
+    def _cleanup_pipeline(self, session=None, workflow=None, keep_raw: bool = False):
         """Zwischenordner leeren nach erfolgreichem Durchlauf."""
         # Aktive Pipeline-Ordner leeren (NICHT output_berichte!)
-        for folder_name in ["data_roh", "data_ano", "data_bundled"]:
+        for folder_name in ["data_ano", "data_bundled"] + ([] if keep_raw else ["data_roh"]):
             folder = self.base_path / folder_name
             self._deep_cleanup(folder)
             folder.mkdir(parents=True, exist_ok=True)

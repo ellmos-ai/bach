@@ -130,7 +130,7 @@ def test_family_health_is_found_and_whitelist_and_report_terms_stay_out(scan):
         whitelist=["Sandra Behrend"],
     )
     assert found["family_health"] == [
-        "Die Mutter leidet an einer erblichen Stoffwechselerkrankung."
+        "Die Mutter leidet an einer erblichen Stoffwechselerkrankung"
     ]
     assert not found["person_dates"]
     assert not found["ages"]
@@ -514,7 +514,7 @@ def test_temp_profile_maps_new_categories_from_all_files_independent_of_order(tm
         "43 Monate",
         "SCN1A c.123 A>G",
         "Der Vater arbeitet als Sozialpädagoge",
-        "Die Mutter leidet an Diabetes.",
+        "Die Mutter leidet an Diabetes",
         "0049 … 31",
         "w w w . klinik . d e",
         "kontakt @ klin1k . d e",

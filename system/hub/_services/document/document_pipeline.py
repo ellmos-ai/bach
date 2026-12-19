@@ -1062,13 +1062,14 @@ class DocumentPipeline:
         import email
         from email import policy
         from email.parser import BytesParser
+        from .anonymizer_service import eml_date
 
         with open(filepath, 'rb') as f:
             msg = BytesParser(policy=policy.default).parse(f)
 
         parts = []
         if msg['Date']:
-            parts.append(f"Datum: {msg['Date']}")
+            parts.append(f"Datum: {eml_date(msg['Date'])}")
         if msg['From']:
             parts.append(f"Von: {msg['From']}")
         if msg['To']:
