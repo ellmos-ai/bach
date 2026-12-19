@@ -569,7 +569,8 @@ class TempAnonymProfile:
             fake_geburtsdatum=self.fake_geburtsdatum,
             mappings=self.mappings,
             created=self.created,
-            whitelist=self.whitelist
+            whitelist=self.whitelist,
+            identity_terms=self.identity_terms,
         )
 
 
@@ -998,7 +999,8 @@ Interpersonelle Interaktionen:
             "phones": {},
             "ids": {},  # Konto- und Kennnummern aus dem Akten-Scan (R7-F2)
             "emails": {},
-            "misc": {}
+            "misc": {},
+            "sensitive": {},
         }
 
         # Hauptname
@@ -1124,7 +1126,7 @@ Interpersonelle Interaktionen:
         # Automatische Erkennung von Telefon, E-Mail, Adressen, Personennamen
         document_scanned = False
         if scan_folder and scan_folder.exists():
-            document_scanned = _anon.ner_ready()[0]  # Scan ohne NER findet keine Namen Dritter
+            ner_available = _anon.ner_ready()[0]  # Scan ohne NER findet keine Namen Dritter
             print(f"[INFO] Scanne Ordner nach sensiblen Daten: {scan_folder}")
             anonymizer = DocumentAnonymizer()
 
@@ -1145,9 +1147,15 @@ Interpersonelle Interaktionen:
                     if doc.category in (DocumentCategory.CORE, DocumentCategory.STUFE2)
                 ]
                 scanned = anonymizer.scan_files_for_sensitive_data(relevant_files, known_names=mappings["names"], manual_terms=mappings["misc"], whitelist=wl)
-            except Exception:
-                # Fallback: ganzer Ordner (alte, breitere Erkennung)
-                scanned = anonymizer.scan_folder_for_sensitive_data(str(scan_folder), known_names=mappings["names"], manual_terms=mappings["misc"], whitelist=wl)
+                # Set only after the strict extractor returned for every selected
+                # file. The cloud gate also requires an available NER model.
+                document_scanned = bool(ner_available and relevant_files)
+            except Exception as exc:
+                session.status = "error"
+                session.error_message = "Vorab-Scan fehlgeschlagen; das Profil wurde nicht freigegeben."
+                raise RuntimeError(session.error_message) from None
+
+            identity.update(_anon.DocumentAnonymizer._scan_identity_terms(scanned, wl))
 
             # Telefonnummern (kein Klartextwert im Log)
             for phone in scanned.get("phones", []):
@@ -1173,6 +1181,16 @@ Interpersonelle Interaktionen:
                     fake_addr = _generate_fake_address()
                     mappings["addresses"][addr] = fake_addr
 
+            for institution in scanned.get("institutions", []):
+                if not _anon._is_fully_whitelisted(institution, wl):
+                    mappings.setdefault("institutions", {})[institution] = _anon._generate_fake_institution(institution)
+
+            # Kontextuelle Erkennungen (u. a. Personendaten, Alter, Genetik,
+            # Angehörigenangaben, OCR-Kontaktzeilen und Domains) werden wie
+            # andere Scanfunde reversibel im Profil abgelegt.
+            DocumentAnonymizer._add_contextual_mappings(mappings, scanned)
+            identity.update(mappings["sensitive"])
+
             # Personennamen von Drittpersonen (z.B. andere Kinder in Gruppen-
             # protokollen) -- werden sonst von KEINER Erkennung erfasst, da nur
             # explizit uebergebene Namen (Klient/Eltern) gemappt werden.
@@ -1183,6 +1201,10 @@ Interpersonelle Interaktionen:
             for name in scanned.get("ner_person_names", []):
                 if name not in third_party_names:
                     third_party_names.append(name)
+            known_name_patterns = [
+                re.compile(r"(?<!\w)" + re.escape(name) + r"(?!\w)", re.IGNORECASE)
+                for name in mappings["names"] if name
+            ]
 
             # WICHTIG -- zwei Sicherheitsmassnahmen gegen Dokumentenkorruption,
             # beide empirisch anhand eines echten Falls gefunden:
@@ -1209,6 +1231,23 @@ Interpersonelle Interaktionen:
             # alten Logik zerstoerten den gesamten Bericht bis zur Unlesbarkeit.
             third_party_counter = 0
             for third_name in third_party_names:
+                # Table/NER spans can include an already-known client or parent
+                # name with a generic prefix (for example, "Familie <name>").
+                # Keep the unmatched candidate for the output gate, but never
+                # turn the entire noisy span into a replacement mapping.
+                if any(pattern.search(third_name) for pattern in known_name_patterns):
+                    remainder = third_name
+                    for pattern in known_name_patterns:
+                        remainder = pattern.sub(" ", remainder)
+                    remainder = re.sub(
+                        r"(?i)\b(?:und|oder|sowie|familie|frau|herr|fr\.|hr\.|dr\.|prof\.)\b",
+                        " ", remainder,
+                    )
+                    words = re.findall(r"[A-ZÄÖÜ][a-zäöüß]+(?:-[A-ZÄÖÜ][a-zäöüß]+)?", remainder)
+                    words = [word for word in words if not _anon._is_common_german_word(word, remainder)]
+                    third_name = " ".join(words)
+                    if not third_name or not _anon._looks_like_person_name(third_name):
+                        continue
                 if third_name in wl or third_name in mappings["names"]:
                     continue
                 if not third_name.strip():
@@ -1226,9 +1265,12 @@ Interpersonelle Interaktionen:
 
         # Regex-Funde (Telefon, Mail, Adressen) sind sichere Kennungen; kurze Woerter (< 3) und
         # Whitelist nicht, sonst sperrt die Pruefung ohne Wortgrenzen-Sinn ("li.", Amtspersonen).
-        identity |= set(mappings["phones"]) | set(mappings["ids"]) | set(mappings["emails"]) | set(mappings["addresses"])
-        wl_lower = {w.lower() for w in wl}
-        identity_terms = sorted(t for t in identity if len(t.strip()) >= 3 and t.lower() not in wl_lower)
+        identity |= (set(mappings["phones"]) | set(mappings["ids"]) | set(mappings["emails"])
+                     | set(mappings["addresses"]) | set(mappings["sensitive"]))
+        identity_terms = sorted(
+            t for t in identity
+            if t.strip() and not _anon._is_fully_whitelisted(t, wl)
+        )
 
         # Temporaeres Verzeichnis
         temp_dir = Path(tempfile.mkdtemp(prefix="bach_report_"))
@@ -1366,6 +1408,8 @@ Interpersonelle Interaktionen:
 
         data_dir = self._working_dir(session, "data_roh")
         ano_dir = self._working_dir(session, "data_ano")
+        warnings_before = len(session.warnings)
+        session.anonymized = False
 
         # Quelle und Ziel duerfen sich nicht ueberlappen (sonst loescht das Leeren die Originale)
         ensure_disjoint_roots(data_dir, ano_dir)
@@ -1404,7 +1448,7 @@ Interpersonelle Interaktionen:
             if self._anonymize_copy(anonymizer, anonym_profile, session.profile, dest_file, ano_dir) is None:
                 session.warnings.append(f"Nicht anonymisiert, aus data_ano entfernt: {doc.path.name}")
 
-        session.anonymized = True
+        session.anonymized = len(session.warnings) == warnings_before
         return result
 
     def anonymize_to_bundles_from_folder(
@@ -1443,6 +1487,8 @@ Interpersonelle Interaktionen:
             return CollectorResult()
 
         ano_dir = self._working_dir(session, "data_ano")
+        warnings_before = len(session.warnings)
+        session.anonymized = False
 
         # Quelle und Ziel duerfen sich nicht ueberlappen (sonst loescht das Leeren die Originale)
         ensure_disjoint_roots(Path(source_folder), ano_dir)
@@ -1496,7 +1542,7 @@ Interpersonelle Interaktionen:
                 processed += 1
 
         print(f"[DEBUG] {processed} Dateien in data_ano/ verarbeitet")
-        session.anonymized = True
+        session.anonymized = len(session.warnings) == warnings_before
         return result
 
     @staticmethod
@@ -1645,7 +1691,14 @@ Interpersonelle Interaktionen:
             # Wie die Pipeline: Bundle nur aus data_ano/, das in DIESER Session erzeugt wurde.
             if not session.bundle:
                 if not session.anonymized:
+                    warnings_before = len(session.warnings)
                     self.anonymize_to_bundles(session)
+                    if len(session.warnings) > warnings_before:
+                        raise PromptPrivacyError(
+                            "Datenschutz-Sperre: Mindestens ein Dokument ließ sich nicht sicher anonymisieren. "
+                            "Es wurde nichts gesendet. Profil prüfen und erneut erstellen.",
+                            code="identity_terms_in_prompt",
+                        )
                 self.extract_bundle_text(session)
 
         # Bundle extrahieren falls noch nicht geschehen

@@ -68,9 +68,13 @@ except ImportError:
 # Word-Dokumente
 try:
     from docx import Document
+    from docx.text.paragraph import Paragraph as DocxParagraph
+    from docx.text.run import Run as DocxRun
     DOCX_AVAILABLE = True
 except ImportError:
     DOCX_AVAILABLE = False
+    DocxParagraph = None
+    DocxRun = None
 
 # PDF-Verarbeitung (PyMuPDF)
 try:
@@ -164,6 +168,9 @@ class AnonymProfile:
     # erhaelt und spaetere Anonymisierungen mit demselben Schluessel
     # konsistent bleiben.
     whitelist: List[str] = field(default_factory=list)
+    # Ephemeral identities from the pre-scan. These are used only by the
+    # strict output gate and are deliberately not persisted in the key file.
+    identity_terms: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -607,13 +614,23 @@ _UMLAUT_AE = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö"
 _UMLAUT_PLAIN = str.maketrans({"ä": "a", "ö": "o", "ü": "u", "Ä": "A", "Ö": "O", "Ü": "U", "ß": "ss"})
 
 
+# Formate, die anonymize_file_with_output an einer Arbeitskopie bearbeitet.
+_WORKING_COPY_SUFFIXES = frozenset(
+    {".docx", ".doc", ".txt", ".md", ".pdf", ".xlsx", ".xls", ".eml", ".msg"}
+)
+
+
 @lru_cache(maxsize=8192)
-def _term_pattern(old: str) -> "re.Pattern":
-    """Fundstellen von `old` als ganzes Wort ("_" zaehlt als Trenner), bei Woertern mit Beugungsendung."""
-    left = r"(?<![^\W_])" if re.match(r"\w", old[0]) else ""
-    right = r"(?![^\W_])" if re.match(r"\w", old[-1]) else ""
-    sfx = f"(?P<sfx>{INFLECTION_SUFFIX})?" if old[-1].isalpha() and len(old) >= 3 else "(?P<sfx>)"
-    return re.compile(left + re.escape(old) + sfx + right)
+def _term_pattern(old: str, *, ignore_case: bool = True) -> "re.Pattern":
+    """Fundstellen mit Wortgrenzen, flexiblen Abständen und Beugungsendung."""
+    value = old.strip()
+    if not value:
+        return re.compile(r"(?!)")
+    left = r"(?<![^\W_])" if re.match(r"\w", value[0]) else ""
+    right = r"(?![^\W_])" if re.match(r"\w", value[-1]) else ""
+    sfx = f"(?P<sfx>{INFLECTION_SUFFIX})?" if value[-1].isalpha() and len(value) >= 3 else "(?P<sfx>)"
+    body = r"[\s_]+".join(re.escape(part) for part in re.split(r"\s+", value))
+    return re.compile(left + body + sfx + right, re.IGNORECASE if ignore_case else 0)
 
 
 def _spelling_variants(term: str) -> List[str]:
@@ -644,7 +661,11 @@ def _replace_word_boundary(text: str, old: str, new: str) -> Tuple[str, int]:
     """
     if not old:
         return text, 0
-    pattern = _term_pattern(old)
+    # Keep replacements case-sensitive. The output gate is deliberately
+    # case-insensitive and rejects any spelling that the replacement missed.
+    # This preserves the API contract that an unreviewed case variant blocks
+    # cloud use instead of silently turning into an accepted replacement.
+    pattern = _term_pattern(old, ignore_case=False)
     # Addresses are replaced as whole identities. Replacing a name component
     # inside an allowed address corrupts it and can break the reverse mapping.
     email_spans = [m.span("email") for m in EMAIL_PATTERN.finditer(text)] if "@" not in old else []
@@ -680,11 +701,19 @@ PHONE_PATTERN = re.compile(
 # Konto- und Kennnummern (R7-F2): IBAN kompakt oder in Vierergruppen, BIC (DE/AT/CH), Steuer-
 # Identifikationsnummer, Krankenversicherten- und Rentenversicherungsnummer. Ersatz: KENNUNG_nn.
 ID_PATTERNS = (
-    re.compile(r'(?<![A-Za-z0-9])[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){3,7}(?: ?[A-Z0-9]{1,3})?(?![A-Za-z0-9])'),
+    # IBANs may be written compactly or grouped with spaces/hyphens. Keep the
+    # groups bounded so a nearby word cannot be swallowed into the identifier.
+    re.compile(r'(?<![A-Za-z0-9])[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,4})?(?![A-Za-z0-9])'),
     re.compile(r'(?<![A-Za-z0-9])[A-Z]{4}(?:DE|AT|CH)[A-Z0-9]{2}(?:[A-Z0-9]{3})?(?![A-Za-z0-9])'),
     re.compile(r'(?<!\d)[1-9]\d(?: ?\d{3}){3}(?!\d)'),
     re.compile(r'(?<![A-Za-z0-9])[A-Z]\d{9}(?![A-Za-z0-9])'),
     re.compile(r'(?<!\d)\d{2} ?\d{6} ?[A-Z] ?\d{3}(?!\d)'),
+)
+OCR_IBAN_PATTERN = re.compile(
+    r'(?<![A-Z0-9])(?P<value>D[ \t\r\n]*E[ \t\r\n]*[0-9OIL]{2}'
+    r'(?:[ \t\r\n-]*[A-Z0-9OIL]){4,30}(?:[ \t]*\.{3}|[ \t]*…)?'
+    r')(?![A-Z0-9])',
+    re.IGNORECASE,
 )
 # Was die Sperre in der Akte zusaetzlich als Muster sucht (Treffer, die kein Tarnwert sind, sperren).
 CASE_NUMBER_PATTERNS = (PHONE_PATTERN, *ID_PATTERNS)
@@ -696,6 +725,521 @@ EMAIL_PATTERN = re.compile(
     r'(?P<email>[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})',
     re.IGNORECASE
 )
+_OFFICIAL_EMAIL_DOMAIN_LABELS = frozenset({"amt", "jugendamt", "firma"})
+
+# OCR-Fehler in Briefköpfen/-füßen: getrennte Zeichen und Zeilenumbrüche in
+# E-Mail-Adressen. Die Fundstelle bleibt im Originalformat als Mapping-Key,
+# damit die De-Anonymisierung exakt zurückersetzen kann.
+OCR_EMAIL_PATTERN = re.compile(
+    r'(?<![A-Z0-9._%+-])'
+    r'(?P<email>(?:[A-Z0-9._%+-][ \t]*){1,64}'
+    r'\s*@\s*(?:[A-Z0-9-][ \t]*){1,63}'
+    r'(?:\s*\.\s*(?:[A-Z0-9-][ \t]*){1,63}){1,4})',
+    re.IGNORECASE
+)
+
+LABELED_PHONE_FRAGMENT_PATTERN = re.compile(
+    r'(?ix)\b(?:tel(?:efon)?(?:\s*(?:nr\.?|nummer))?|fax|mobil|telefax|durchwahl|phone)\.?'
+    r'(?:\s+(?:privat|dienstlich|geschäftlich))?\s*[:#]?\s*'
+    r'(?P<value>[+0-9OIl()./ \t\-…]{3,32})'
+)
+
+_SENSITIVE_ID_LABEL_SOURCE = (
+    r'[i1l]\s*[b8]\s*a\s*n|b\s*[i1l]\s*c|'
+    r'u\s*s\s*t(?:\s*[- ]?\s*id(?:nr)?\.?)?|'
+    r'steuer(?:nummer|\s*[- ]?\s*nr\.?)|'
+    r'blz|bankleitzahl|konto(?:nummer|\s*[- ]?\s*nr\.?)|kto\.?'
+)
+SENSITIVE_ID_LABEL_PATTERN = re.compile(r'(?ix)\b(?:' + _SENSITIVE_ID_LABEL_SOURCE + r')\b')
+SENSITIVE_ID_VALUE_PATTERN = re.compile(
+    r'(?ix)(?P<label>\b(?:' + _SENSITIVE_ID_LABEL_SOURCE + r')\b)'
+    r'(?:\s*[:#=]\s*|\s+)'
+    r'(?P<value>[^\r\n,;|]{2,80}?)'
+    r'(?=\s+\b(?:' + _SENSITIVE_ID_LABEL_SOURCE + r')\b|[,;|]|\r?\n|$)'
+)
+REGISTER_ID_VALUE_PATTERN = re.compile(
+    r'(?ix)(?<![A-Z0-9])(?P<value>(?:HRB|HRA|VR)\s*[:#]?\s*\d{1,8}(?:[-/]\d{1,8})?)(?![A-Z0-9])'
+)
+REGISTER_CONTEXT_LABEL_PATTERN = re.compile(r'(?i)\b(?:handelsregister|vereinsregister|amtsgericht)\b')
+
+SENSITIVE_CONTACT_LABEL_PATTERN = re.compile(
+    r'(?ix)\b(?:tel(?:efon)?(?:\s*(?:nr\.?|nummer))?|fax|mobil|telefax|durchwahl|e\s*[- ]?mail|'
+    r'www|https?\s*[:/]|kontakt|bankverbindung)\b'
+)
+SENSITIVE_PERSON_LABEL_PATTERN = re.compile(
+    r'(?i)\b(?:name|person|anschrift|adresse|geburtsdatum|geburtstag|geboren)\b'
+)
+OCR_DOMAIN_PATTERN = re.compile(
+    r'(?i)(?<![\w@.-])(?P<domain>(?:(?:[A-Z0-9-][ \t]*){1,63}\.[ \t]*){1,6}'
+    r'(?:d[ \t]*e|c[ \t]*o[ \t]*m|n[ \t]*e[ \t]*t|o[ \t]*r[ \t]*g|'
+    r'e[ \t]*u|i[ \t]*n[ \t]*f[ \t]*o|b[ \t]*i[ \t]*z|'
+    r'c[ \t]*l[ \t]*i[ \t]*n[ \t]*i[ \t]*c|h[ \t]*e[ \t]*a[ \t]*l[ \t]*t[ \t]*h|'
+    r'c[ \t]*a[ \t]*r[ \t]*e|o[ \t]*r[ \t]*g\.[ \t]*u[ \t]*k|c[ \t]*o\.[ \t]*u[ \t]*k))(?![\w-])'
+)
+
+_PERSON_RELATION_PATTERN = re.compile(
+    r'(?i)\b(?:mutter|vater|eltern|bruder|schwester|geschwister|'
+    r'großmutter|grossmutter|großvater|grossvater|tante|onkel|'
+    r'ehefrau|ehemann|angehörige|angehoerige|familie|verwandte)\b'
+)
+_PERSON_DATE_CONTEXT_PATTERN = re.compile(
+    r'(?i)\b(?:geboren|geb\.?|geburtsdatum|geburtstag|heirat|heiratete|'
+    r'eheschließung|eheschliessung|trauung|verheiratet|'
+    r'mutter|vater|eltern|bruder|schwester|geschwister|'
+    r'großmutter|grossmutter|großvater|grossvater|tante|onkel|'
+    r'ehefrau|ehemann|angehörige|angehoerige)\b'
+)
+_REPORT_PERIOD_CONTEXT_PATTERN = re.compile(
+    r'(?i)\b(?:berichtszeitraum|leistungszeitraum|förderzeitraum|'
+    r'foerderzeitraum|fallzeitraum|zeitraum)\b'
+)
+_PERSONAL_DATE_VALUE_PATTERN = re.compile(
+    r'(?i)(?<!\d)(?:'
+    r'\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|'
+    r'\d{4}-\d{1,2}-\d{1,2}|'
+    r'\d{1,2}\.\s*(?:jan(?:uar)?|feb(?:ruar)?|märz|maerz|apr(?:il)?|'
+    r'mai|jun(?:i)?|jul(?:i)?|aug(?:ust)?|sep(?:tember)?|okt(?:ober)?|'
+    r'nov(?:ember)?|dez(?:ember)?)\s+\d{4}'
+    r')(?!\d)'
+)
+_AGE_VALUE_PATTERN = re.compile(
+    r'(?i)(?<!\w)(?:'
+    r'\d{1,2}\s*Jahren?\s+\d{1,2}\s*Monaten?|'
+    r'\d{1,2}\s*[;,]\s*\d{1,2}(?:\s*Jahren?)?|'
+    r'\d{1,2}\s*Jahren?\s+und\s+\d{1,2}\s*Monaten?|'
+    r'\d{1,2}\s*Jahren?|'
+    r'\d{1,3}\s*Monaten?'
+    r')(?!\w)'
+)
+_AGE_CONTEXT_PATTERN = re.compile(
+    r'(?i)\b(?:im\s+alter\s+von|alter|lebensalter)\b'
+)
+_AGE_TRAILING_CONTEXT_PATTERN = re.compile(r'(?i)\balt\b')
+_AGE_QUANTITY_CONTEXT_PATTERN = re.compile(
+    r'(?i)\b(?:stunden?|minuten?|einheiten?|sitzungen?)\b'
+)
+_GENETIC_PATTERNS = (
+    # Gen-verankerte HGVS-Angaben müssen vollständig erfasst werden. Das
+    # absichtlich case-sensitive Symbol verhindert Treffer wie "siehe p. 12".
+    re.compile(r'(?<!\w)[A-Z][A-Z0-9]{1,10}\s+(?:c|p)\.\s*\(?\*?[-+]?\d+(?:[+-]\d+)?(?:_\*?[-+]?\d+(?:[+-]\d+)?)?\)?(?:\s*(?:[ACGT]+\s*>\s*[ACGT]+|(?:del|dup|ins|inv)[ACGT]*))?(?!\w)'),
+    re.compile(r'(?i)(?<![A-Z0-9])(?:c|p)\.\s*\(?\*?[-+]?\d+(?:[+-]\d+)?(?:_\*?[-+]?\d+(?:[+-]\d+)?)?(?:[A-Z]{1,3}|\([^)]{2,24}\)|\?|=|>|del|dup|ins|inv)[A-Z0-9>*?=().-]*(?![A-Z0-9])'),
+    re.compile(r'(?i)(?<!\w)p\.\(?[A-Z][a-z]{2}\d+(?:[A-Z][a-z]{2}|Ter|\*)?\)?'),
+    re.compile(r'(?i)(?<!\w)\d{1,2}[pq]\d{1,2}(?:\.\d+)?(?!\w)'),
+    re.compile(r'(?i)(?<!\w)(?:45|46|47|48|49|69),\s*(?:XX|XY|X{1,3}Y?)(?:,[A-Z0-9()]+)*'),
+)
+_PARENT_PROFESSION_PATTERN = re.compile(
+    r'(?i:\b(?:der\s+|die\s+)?(?:vater|mutter|eltern|bruder|schwester|'
+    r'angehörige|angehoerige)\b[^.!?;\n]{0,60}?\b(?:arbeitet|arbeitete)\s+als\s+)'
+    r'(?P<value>(?:[a-zäöüß]+(?:e|er|en|es)\s+){0,2}[A-ZÄÖÜ][\wäöüß-]*(?:\s+[A-ZÄÖÜ][\wäöüß-]*)?)'
+)
+_PARENT_PROFESSION_SIMPLE_PATTERN = re.compile(
+    r'(?i:\b(?:der\s+|die\s+)?(?:vater|mutter|eltern|bruder|schwester|'
+    r'angehörige|angehoerige)\b[^.!?;\n]{0,40}?\b(?:ist|war)\s+'
+    r'(?:(?:von\s+beruf)\s+)?)'
+    r'(?P<value>(?:[a-zäöüß]+(?:e|er|en|es)\s+){0,2}[A-ZÄÖÜ][\wäöüß-]*(?:\s+[A-ZÄÖÜ][\wäöüß-]*)?)'
+)
+_PARENT_PROFESSION_LABEL_PATTERN = re.compile(
+    r'(?i:\bberuf\s+(?:der\s+|des\s+)?(?:mutter|vater|eltern|angehörigen|angehoerigen)\s*[:=]\s*)'
+    r'(?P<value>(?:[a-zäöüß]+(?:e|er|en|es)\s+){0,2}[A-ZÄÖÜ][\wäöüß-]*(?:\s+[A-ZÄÖÜ][\wäöüß-]*)?)'
+)
+_PARENT_PROFESSION_PATTERNS = (
+    _PARENT_PROFESSION_PATTERN,
+    _PARENT_PROFESSION_SIMPLE_PATTERN,
+    _PARENT_PROFESSION_LABEL_PATTERN,
+)
+_FAMILY_RELATIVE = (
+    r'(?:mutter|vater|bruder|schwester|geschwister|großmutter|grossmutter|'
+    r'großvater|grossvater|tante|onkel|ehefrau|ehemann|angehörige|angehoerige)'
+)
+_FAMILY_SUBJECT_PATTERN = re.compile(
+    r'(?i)\b(?:(?:der|die|das)\s+)?' + _FAMILY_RELATIVE +
+    r'(?:\s+(?:mütterlicherseits|muetterlicherseits|väterlicherseits|vaeterlicherseits))?\b'
+)
+_FAMILY_HEALTH_TRIGGER_PATTERNS = (
+    re.compile(r'(?i)\b(?:leidet|litt|leiden|erkrankt|erkrankte|erkrankten)\s+(?:an|unter)\s+(?P<value>.+)$'),
+    re.compile(r'(?i)\bhat\s+(?P<value>[A-ZÄÖÜ][\wäöüß-]*.*)$'),
+    re.compile(r'(?i)\b(?:wurde|war)\s+(?P<value>.+?)\s+diagnostiziert\b(?P<tail>.*)$'),
+)
+_FAMILY_DIAGNOSIS_BY_RELATIVE_PATTERN = re.compile(
+    r'(?i)\bdiagnose\s+(?:beim|bei der|bei dem|des|der)\s+' + _FAMILY_RELATIVE +
+    r'\s*[:=]\s*(?P<value>.+)$'
+)
+_FAMILY_RELATIVE_COLON_PATTERN = re.compile(
+    r'(?i)\b(?:(?:der|die|das)\s+)?' + _FAMILY_RELATIVE +
+    r'(?:\s+(?:mütterlicherseits|muetterlicherseits|väterlicherseits|vaeterlicherseits))?'
+    r'\s*[:=]\s*(?P<value>.+)$'
+)
+_FAMILY_REVERSE_DIAGNOSIS_PATTERN = re.compile(
+    r'(?i)(?P<value>\b(?:ADHS|ADS|Autismus|Epilepsie|Asthma|Diabetes|Depression|'
+    r'Chorea(?:\s+Huntington)?|Huntington|Schizophrenie|Migräne|Krebs|'
+    r'bipolare\s+Störung|erb(?:liche|licher)\s+\w+krankheit)\b.*)\s+beim?\s+' + _FAMILY_RELATIVE + r'\b'
+)
+_FAMILY_HEALTH_MARKERS = (
+    'ADHS', 'ADS', 'Autismus', 'Epilepsie', 'Asthma', 'Diabetes', 'Depression',
+    'Chorea Huntington', 'Huntington', 'Schizophrenie', 'Migräne', 'Krebs',
+    'bipolare Störung', 'erblichen Stoffwechselerkrankung', 'Stoffwechselerkrankung',
+    'Herzfehler', 'Herzerkrankung', 'Suchterkrankung', 'Angststörung', 'Zwangsstörung',
+)
+_FAMILY_NON_HEALTH_CODE = re.compile(
+    r'(?i)^\s*(?:§|SGB\b|BGB\b)'
+)
+_FAMILY_ICD_CODE = re.compile(r'(?i)^\s*(?:ICD(?:\s*[-:]?\s*\d{1,2})?\b|F\d{1,2}\.\d+\b)')
+
+
+def _append_unique(target: List[str], value: str) -> None:
+    value = value.strip()
+    if value and value not in target:
+        target.append(value)
+
+
+def _whitelist_patterns(whitelist: Iterable[str]) -> List["re.Pattern"]:
+    """Compile whitelist values without dropping a supplied professional title."""
+    patterns = []
+    for value in whitelist:
+        value = value.strip()
+        if not value:
+            continue
+        title_prefix = ""
+        name = value
+        salutation = re.match(r"(?i)^(Frau|Herr|Fr\.|Hr\.)\s+", name)
+        if salutation:
+            name = name[salutation.end():]
+            title_prefix = r"(?:(?:Frau|Herr|Fr\.|Hr\.)\s+)?"
+
+        degree = r"(?:med|phil|jur|dent)\.|rer\.\s*nat\."
+        academic = re.match(rf"(?i)^(Prof\.)\s+(Dr\.(?:\s+(?:{degree}))?)\s+", name)
+        doctor = re.match(rf"(?i)^(Dr\.(?:\s+(?:{degree}))?)\s+", name)
+        professor = re.match(r"(?i)^(Prof\.)\s+", name) if not academic else None
+        if academic:
+            name = name[academic.end():]
+            title_prefix += r"(?:(?:Frau|Herr|Fr\.|Hr\.)\s+)?Prof\.\s+Dr\.(?:\s+(?:med|rer\.?\s*nat|phil|jur|dent)\.)?\s+"
+        elif doctor:
+            name = name[doctor.end():]
+            title_prefix += r"(?:(?:Frau|Herr|Fr\.|Hr\.)\s+)?Dr\.(?:\s+(?:med|rer\.?\s*nat|phil|jur|dent)\.)?\s+"
+        elif professor:
+            name = name[professor.end():]
+            title_prefix += r"(?:(?:Frau|Herr|Fr\.|Hr\.)\s+)?Prof\.(?:\s+Dr\.)?\s+"
+
+        if (not title_prefix and _looks_like_person_name(name)
+                and not _is_non_person_ner_candidate(name)):
+            # A bare full-name entry also protects its salutation form. A
+            # professional-title entry keeps its title mandatory above.
+            title_prefix = r"(?:(?:Frau|Herr|Fr\.|Hr\.)\s+)?"
+
+        escaped = r"\s+".join(re.escape(part) for part in re.split(r"\s+", name))
+        if "@" in value:
+            left, right = r"(?<![\w.%+-])", r"(?![\w.-])"
+        elif "." in name and " " not in name:
+            left, right = r"(?<![\w.-])", r"(?![\w.-])"
+        else:
+            left, right = r"(?<!\w)", r"(?!\w)"
+        patterns.append(re.compile(left + title_prefix + escaped + right, re.IGNORECASE))
+    return patterns
+
+
+def _is_fully_whitelisted(value: str, whitelist: Iterable[str]) -> bool:
+    candidate = value.strip().strip("\t\r\n ,;:!?")
+    return bool(candidate and any(pattern.fullmatch(candidate) for pattern in _whitelist_patterns(whitelist)))
+
+
+def _whitelist_spans(text: str, whitelist: Iterable[str]) -> List[Tuple[int, int]]:
+    return [match.span() for pattern in _whitelist_patterns(whitelist) for match in pattern.finditer(text)]
+
+
+def _unprotected_segments(text: str, protected_spans: Iterable[Tuple[int, int]]) -> List[str]:
+    """Split text around protected tokens so only the exact whitelist value survives."""
+    merged = []
+    for start, end in sorted(protected_spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    segments = []
+    cursor = 0
+    for start, end in merged:
+        if start > cursor:
+            segments.append(text[cursor:start])
+        cursor = max(cursor, end)
+    if cursor < len(text):
+        segments.append(text[cursor:])
+    result = []
+    for segment in segments:
+        residual = SENSITIVE_ID_LABEL_PATTERN.sub("", segment)
+        residual = SENSITIVE_CONTACT_LABEL_PATTERN.sub("", residual)
+        residual = SENSITIVE_PERSON_LABEL_PATTERN.sub("", residual)
+        if re.search(r"[\w@]", residual):
+            result.append(segment)
+    return result
+
+
+def _extract_labeled_id_values(text: str, whitelist: Iterable[str] = ()) -> List[str]:
+    """Extract the value after a bank/register label as a separate reversible key."""
+    values = []
+    allowed_patterns = _whitelist_patterns(whitelist)
+    for match in SENSITIVE_ID_VALUE_PATTERN.finditer(text):
+        value = re.sub(r"\s+(?:und|sowie|bzw\.?)\s*$", "", match.group("value"), flags=re.IGNORECASE)
+        value = value.strip(" \t:#=-–").rstrip(" .")
+        if value and not any(pattern.fullmatch(value) for pattern in allowed_patterns):
+            _append_unique(values, value)
+    for match in REGISTER_ID_VALUE_PATTERN.finditer(text):
+        value = match.group("value").strip()
+        if not any(pattern.fullmatch(value) for pattern in allowed_patterns):
+            _append_unique(values, value)
+    return values
+
+
+def _valid_personal_date(value: str) -> bool:
+    """Reject date-shaped fragments that cannot denote a calendar date."""
+    numeric_formats = ("%d.%m.%Y", "%d.%m.%y", "%d/%m/%Y", "%d/%m/%y",
+                       "%d-%m-%Y", "%d-%m-%y", "%Y-%m-%d")
+    for fmt in numeric_formats:
+        try:
+            datetime.strptime(value, fmt)
+            return True
+        except ValueError:
+            pass
+    month_names = {
+        "jan": 1, "januar": 1, "feb": 2, "februar": 2,
+        "märz": 3, "maerz": 3, "apr": 4, "april": 4, "mai": 5,
+        "jun": 6, "juni": 6, "jul": 7, "juli": 7,
+        "aug": 8, "august": 8, "sep": 9, "september": 9,
+        "okt": 10, "oktober": 10, "nov": 11, "november": 11,
+        "dez": 12, "dezember": 12,
+    }
+    match = re.fullmatch(r"(?i)(\d{1,2})\.\s*([a-zäöü]+)\s+(\d{4})", value.strip())
+    if not match:
+        return False
+    month = month_names.get(match.group(2).casefold())
+    if not month:
+        return False
+    try:
+        datetime(int(match.group(3)), month, int(match.group(1)))
+        return True
+    except ValueError:
+        return False
+
+
+def _family_health_value_match(clause: str):
+    """Return an illness-value span only when an actual relative is implicated."""
+    if not _FAMILY_SUBJECT_PATTERN.search(clause):
+        match = _FAMILY_REVERSE_DIAGNOSIS_PATTERN.search(clause)
+        return match if match and not _FAMILY_NON_HEALTH_CODE.match(match.group("value")) else None
+
+    explicit_relative_diagnosis = _FAMILY_DIAGNOSIS_BY_RELATIVE_PATTERN.search(clause)
+    if explicit_relative_diagnosis:
+        value = explicit_relative_diagnosis.group("value").strip()
+        if (not _FAMILY_NON_HEALTH_CODE.match(value)
+                and re.search(r"[A-Za-zÄÖÜäöüß]", value)
+                and not re.fullmatch(r"\[[A-Z0-9_ -]{1,80}_ANON\]", value, re.IGNORECASE)):
+            return explicit_relative_diagnosis
+
+    relative_colon = _FAMILY_RELATIVE_COLON_PATTERN.search(clause)
+    if relative_colon:
+        value = relative_colon.group("value").strip()
+        if (_FAMILY_ICD_CODE.match(value)
+                or any(re.match(r"(?i)\b" + re.escape(marker), value)
+                       for marker in _FAMILY_HEALTH_MARKERS)):
+            return relative_colon
+
+    for pattern in _FAMILY_HEALTH_TRIGGER_PATTERNS:
+        match = pattern.search(clause)
+        if not match:
+            continue
+        prefix = clause[:match.start()]
+        relative_subject = any(
+            not re.search(r"[,;:.!?]", prefix[relative.end():])
+            and len(prefix[relative.end():]) <= 40
+            for relative in _FAMILY_SUBJECT_PATTERN.finditer(prefix)
+        )
+        if not relative_subject:
+            continue
+        value = match.group("value").strip()
+        if (_FAMILY_NON_HEALTH_CODE.match(value)
+                or re.fullmatch(r"\[[A-Z0-9_ -]{1,80}_ANON\]", value, re.IGNORECASE)
+                or _AGE_VALUE_PATTERN.fullmatch(value)
+                or re.search(r"(?i)\b(?:geburtsdatum|geburtstag|datum|adresse|anschrift|telefon|zeitraum|kontakt)\b",
+                             clause[:match.start("value")])):
+            continue
+        if (_FAMILY_ICD_CODE.match(value) or
+                (re.search(r"[A-Za-zÄÖÜäöüß]", value) and not re.fullmatch(r"[\d\s./:-]+", value))):
+            return match
+
+    # Closed fallback list covers ordinary capitalization (for example
+    # "Der Onkel hat Epilepsie") and unstructured "ADHS beim Vater" notes.
+    for marker in sorted(_FAMILY_HEALTH_MARKERS, key=len, reverse=True):
+        pattern = re.compile(r"(?i)(?P<value>\b" + re.escape(marker) + r"\b.*)$")
+        match = pattern.search(clause)
+        if match and not _FAMILY_NON_HEALTH_CODE.match(match.group("value")):
+            return match
+    return None
+
+
+def _is_markdown_table_header_or_separator(line: str) -> bool:
+    """Keep repeated Markdown table structure out of OCR-signature masking."""
+    stripped = line.strip()
+    if not (stripped.startswith("|") and stripped.endswith("|")):
+        return False
+    cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+    if len(cells) < 2:
+        return False
+    if all(re.fullmatch(r":?-{2,}:?", cell) for cell in cells):
+        return True
+    header_terms = {
+        "name", "vorname", "nachname", "geburtsdatum", "datum", "adresse",
+        "anschrift", "telefon", "telefonnummer", "kontakt", "status",
+        "bereich", "thema", "maßnahme", "massnahme", "zeitraum",
+    }
+    normalized = {re.sub(r"[^a-zäöüß]", "", cell.casefold()) for cell in cells}
+    return bool(normalized & header_terms) and all(
+        cell and not re.search(r"\d|@", cell) for cell in cells
+    )
+
+
+def _coarse_age_range(value: str) -> str:
+    """Reduce month-precision ages to a reversible, coarse one-year band."""
+    match = re.search(r'(?i)(\d{1,2})\s*[;,]\s*\d{1,2}(?:\s*Jahren?)?', value)
+    if not match:
+        match = re.search(r'(?i)(\d{1,2})\s*Jahren?\s+(?:und\s+)?\d{1,2}\s*Monaten?', value)
+    if match:
+        years = int(match.group(1))
+    else:
+        months = re.search(r'(?i)(\d{1,3})\s*Monaten?', value)
+        years = int(months.group(1)) // 12 if months else 0
+    return f"{years}–{years + 1} Jahre"
+
+
+def _contextual_sensitive_values(text: str, whitelist: Iterable[str] = ()) -> Dict[str, List[str]]:
+    """Find privacy-sensitive values whose meaning depends on nearby wording."""
+    found = {key: [] for key in (
+        "person_dates", "ages", "genetics", "parent_professions", "family_health",
+        "sensitive_lines",
+    )}
+
+    sentence_boundary = re.compile(r'(?<=[!?;])\s+|(?<!\d)\.\s+(?=[A-ZÄÖÜ])|[\r\n]+')
+    for clause in sentence_boundary.split(text):
+        for match in _PERSONAL_DATE_VALUE_PATTERN.finditer(clause):
+            context = clause[max(0, match.start() - 48):min(len(clause), match.end() + 24)]
+            if (_valid_personal_date(match.group(0))
+                    and _PERSON_DATE_CONTEXT_PATTERN.search(context)
+                    and not _REPORT_PERIOD_CONTEXT_PATTERN.search(context)):
+                _append_unique(found["person_dates"], match.group(0))
+
+    for match in _AGE_VALUE_PATTERN.finditer(text):
+        value = match.group(0)
+        preceding = text[max(0, match.start() - 40):match.start()]
+        following = text[match.end():min(len(text), match.end() + 12)]
+        context_match = re.search(
+            r'(?i)\b(?P<context>im\s+alter\s+von|alter|lebensalter|mit)\s*[:=]?\s*$', preceding
+        )
+        has_leading_age_context = bool(context_match)
+        if context_match and context_match.group("context").casefold() == "mit":
+            has_explicit_age_unit = bool(re.search(r'(?i)\b(?:Jahren?|Monaten?)\b', value))
+            same_clause_tail = re.split(r'[.!?;\n]', text[match.end():], maxsplit=1)[0][:48]
+            has_quantity_context = bool(_AGE_QUANTITY_CONTEXT_PATTERN.search(same_clause_tail))
+            has_leading_age_context = has_explicit_age_unit and not has_quantity_context
+        if has_leading_age_context or _AGE_TRAILING_CONTEXT_PATTERN.search(following):
+            _append_unique(found["ages"], value)
+
+    for pattern in _GENETIC_PATTERNS:
+        for match in pattern.finditer(text):
+            _append_unique(found["genetics"], match.group(0))
+            prefix = text[max(0, match.start() - 20):match.start()]
+            gene = re.search(r'(?i)(?<!\w)([A-Z][A-Z0-9]{1,10})\s+$', prefix)
+            if gene:
+                _append_unique(found["genetics"], gene.group(1) + " " + match.group(0))
+
+    for pattern in _PARENT_PROFESSION_PATTERNS:
+        for match in pattern.finditer(text):
+            _append_unique(found["parent_professions"], match.group(0).strip())
+
+    for clause in re.split(r"(?<=[.!?;])\s+|[\r\n]+", text):
+        if (_PERSON_RELATION_PATTERN.search(clause)
+                and _family_health_value_match(clause)):
+            _append_unique(found["family_health"], clause)
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    line_counts: Dict[str, int] = {}
+    for line in lines:
+        line_counts[line] = line_counts.get(line, 0) + 1
+    sensitive_id_label = SENSITIVE_ID_LABEL_PATTERN
+    contact_marker = SENSITIVE_CONTACT_LABEL_PATTERN
+    allowed = [value.casefold() for value in whitelist if value]
+    for line in lines:
+        has_email = bool(EMAIL_PATTERN.search(line) or ("@" in line and OCR_EMAIL_PATTERN.search(line)))
+        has_phone = bool(PHONE_PATTERN.search(line) or LABELED_PHONE_FRAGMENT_PATTERN.search(line))
+        has_street = bool(_find_street_addresses(line))
+        has_domain = bool(OCR_DOMAIN_PATTERN.search(line))
+        # Registry words alone are ordinary report language. Only concrete
+        # registry codes are scanned as IDs, and those are mapped separately.
+        has_id_label = bool(sensitive_id_label.search(line))
+        signals = sum((has_email, has_phone, has_street, has_domain, has_id_label))
+        nonspace = [char for char in line if not char.isspace()]
+        special_ratio = (sum(not char.isalnum() for char in nonspace) / len(nonspace)) if nonspace else 0
+        repeated_ocr_signature = (
+            not _is_markdown_table_header_or_separator(line)
+            and line_counts[line] > 1 and len(nonspace) >= 14 and special_ratio >= 0.12
+        )
+        protected_spans = _whitelist_spans(line, allowed)
+        official_domains = _OFFICIAL_EMAIL_DOMAIN_LABELS
+        allowed_values = {value.casefold().strip() for value in allowed if value.strip()}
+        for pattern in (EMAIL_PATTERN, OCR_EMAIL_PATTERN):
+            for match in pattern.finditer(line):
+                email = match.groupdict().get("email") or match.group(0)
+                compact = re.sub(r"\s+", "", email).casefold()
+                domain = compact.rsplit("@", 1)[-1] if "@" in compact else ""
+                if (domain.split(".", 1)[0] in official_domains
+                        or compact in allowed_values or domain in allowed_values):
+                    protected_spans.append(match.span("email") if "email" in match.groupdict() else match.span())
+        starts_contact_field = bool(re.match(
+            r'(?i)^\s*(?:kontakt|e\s*[- ]?mail|email|www|https?\s*[:/]|'
+            r'tel(?:efon)?|fax|mobil|telefax|durchwahl)\b', line
+        ))
+        contact_value = has_email or has_phone or has_street or has_domain
+        marked_contact_line = bool(has_id_label or (
+            contact_marker.search(line) and (
+                (has_street and contact_value)
+                or (starts_contact_field and (has_email or has_domain))
+            )
+        )) and (contact_value or has_id_label)
+        multi_signal_line = has_street and signals >= 2 and special_ratio >= 0.08
+        if marked_contact_line or multi_signal_line or repeated_ocr_signature:
+            for segment in _unprotected_segments(line, protected_spans):
+                _append_unique(found["sensitive_lines"], segment)
+        ocr_email_spans = ([match.span("email") for match in OCR_EMAIL_PATTERN.finditer(line)]
+                           if "@" in line else [])
+        for match in OCR_DOMAIN_PATTERN.finditer(line):
+            if any(start <= match.start("domain") and match.end("domain") <= end
+                   for start, end in ocr_email_spans):
+                continue
+            domain = match.group("domain")
+            if domain.split(".", 1)[0].casefold() in _OFFICIAL_EMAIL_DOMAIN_LABELS:
+                continue
+            if any(domain.casefold() == value.casefold() or domain.casefold().endswith("." + value.casefold())
+                   for value in allowed):
+                continue
+            _append_unique(found.setdefault("domains", []), domain)
+
+    for match in LABELED_PHONE_FRAGMENT_PATTERN.finditer(text):
+        value = match.group("value").strip().rstrip(".,;:")
+        if len(re.findall(r"\d", value)) >= 3 or "…" in value:
+            _append_unique(found.setdefault("phones", []), value)
+
+    for match in OCR_EMAIL_PATTERN.finditer(text) if "@" in text else ():
+        value = match.group("email").strip()
+        compact = re.sub(r"\s+", "", value)
+        domain = compact.rsplit("@", 1)[-1].casefold() if "@" in compact else ""
+        distorted = bool(re.search(r"\s|[01]", value))
+        whitelisted = any(
+            compact.casefold() == item.casefold() or domain == item.casefold()
+            for item in allowed
+        )
+        official = domain.split(".", 1)[0] in _OFFICIAL_EMAIL_DOMAIN_LABELS
+        if "@" in value and distorted and not whitelisted and not official:
+            # OCR-spaced addresses are handled by exact-span mapping rather than
+            # guessed identity inference, which requires a normal email token.
+            _append_unique(found.setdefault("ocr_emails", []), value)
+
+    return found
 
 # Straßenadressen: "Musterstr. 5", "Hauptstraße 123a", "Am Waldweg 7 b",
 # optional gefolgt von ", PLZ Ort" (z.B. aus Tabellenzellen "Sonnenstr. 4, 79585 Steinen").
@@ -703,22 +1247,71 @@ EMAIL_PATTERN = re.compile(
 # in einer Zelle ab (OCR-Artefakt bei zusammengefuehrten Tabellenspalten) --
 # dort bleibt nur die erste Ort-Angabe erfasst, siehe workflow_foerderbericht.md.
 STREET_PATTERN = re.compile(
-    r'(?:'
-    r'(?:[A-ZÄÖÜ][a-zäöüß]+(?:str\.|straße|weg|gasse|platz|allee|ring|damm|ufer|berg|tal|hof|feld|wiese|grund|rain|steig|pfad))'  # Straßenname
-    r'\s*'
+    r'(?<!\w)(?:'
+    r'(?:[A-ZÄÖÜ][a-zäöüß]{0,59}(?:str\.|straße|weg|gasse|platz|allee|ring|damm|ufer|berg|tal|hof|feld|wiese|grund|rain|steig|pfad))'  # Straßenname
+    r'[ \t]*'
     r'\d{1,4}\s?[a-zA-Z]?'  # Hausnummer + opt. Zusatz
-    r'(?:\s*,\s*\d{5}\s+[A-ZÄÖÜ][a-zäöüß]+(?:[\s\-][A-ZÄÖÜ][a-zäöüß]+)?)?'  # optional ", PLZ Ort"
+    r'(?:[ \t]*,[ \t]*\d{5}[ \t]+[A-ZÄÖÜ][a-zäöüß]+(?:[ \t\-][A-ZÄÖÜ][a-zäöüß]+)?)?'  # optional ", PLZ Ort"
     r')',
     re.IGNORECASE
 )
 
+
+def _find_street_addresses(text: str) -> List[str]:
+    """Search address-sized windows so a long OCR token cannot trigger quadratic backtracking."""
+    values = []
+    seen = set()
+    window, overlap = 512, 160
+    for line in text.splitlines() or [text]:
+        if len(line) <= window:
+            chunks = (line,)
+        else:
+            step = window - overlap
+            chunks = (line[start:start + window] for start in range(0, len(line), step))
+        for chunk in chunks:
+            for match in STREET_PATTERN.finditer(chunk):
+                value = match.group(0).strip()
+                if value and value not in seen:
+                    seen.add(value)
+                    values.append(value)
+    return values
+
 # Institutionsnamen (Schulen, Kliniken, Einrichtungen) + Ortsnamen
 # Erkennt z.B. "Wiesentalschule Maulburg", "Pestalozzischule Loerrach", "Rehaklinik Bad Saeckingen"
 INSTITUTION_PATTERN = re.compile(
-    r'(?:[A-ZÄÖÜ][a-zäöüß]+(?:schule|klinik|heim|werkstatt|zentrum|praxis|kindergarten|kita|hort|internat|wohnheim|wohngruppe|tagesstaette|foerderzentrum))'
-    r'(?:\s+[A-ZÄÖÜ][a-zäöüß]+(?:\s+[a-zäöüß]+)?)?',  # Optionaler Ortsname
+    r'(?:[A-ZÄÖÜ][a-zäöüß]+(?:schule|klinik|heim|werkstatt|zentrum|praxis|dienst|kindergarten|kita|hort|internat|wohnheim|wohngruppe|tagesstaette|foerderzentrum))'
+    r'(?:\s+[A-ZÄÖÜ][a-zäöüß]+){0,2}',  # Optionale Ortsnamen, keine nachfolgenden Verben
     re.UNICODE
 )
+_GENERIC_INSTITUTION_LABELS = {
+    "grundschule", "hauptschule", "realschule", "gesamtschule", "berufsschule",
+    "kinderklinik", "klinik", "kindergarten", "kita", "hort", "heim",
+    "werkstatt", "zentrum", "praxis", "internat", "wohnheim", "wohngruppe",
+    "arztpraxis", "ergotherapiepraxis", "pflegedienst", "förderzentrum",
+    "sozialpädiatrisches zentrum",
+}
+
+
+def _is_generic_institution(value: str) -> bool:
+    word = value.casefold().strip()
+    return word in _GENERIC_INSTITUTION_LABELS
+
+
+def _institution_name_end(value: str) -> str:
+    """Trim common nouns accidentally swallowed after an institution anchor."""
+    words = value.split()
+    if not words:
+        return ""
+    anchor, tail = words[0], words[1:]
+    if _is_generic_institution(anchor):
+        return ""
+    if not tail:
+        return anchor
+    if tail[0].casefold() == "bad" and len(tail) > 1:
+        return " ".join((anchor, *tail[:2]))
+    if _is_common_german_word(tail[0]):
+        return anchor
+    return " ".join((anchor, tail[0]))
 
 # Personennamen in Tabellenzeilen (Teilnehmerlisten, Gruppen-Protokolle):
 # Faengt Zeilen wie "Timon Ackerknecht | Teilt seine technische Expertise..."
@@ -840,10 +1433,16 @@ _NER_COMMON_WORDS = {
     "alltag", "anziehen", "ausziehen", "zuständig", "zustaendig", "situationen",
     "freizeit", "verhalten", "essen", "spielen", "lernen", "schlafen", "waschen",
     "wahrnehmung", "kommunikation", "sprache", "schule", "kindergarten", "beispiele",
+    "anlage", "aktendeckblatt", "arztbrief", "familie",
     # Fachbegriffe aus Foerderberichten (PB-15): sonst werden sie zu "Person00X" und das Cloud-Modell
     # bekommt kaum Fachinhalt
     "fortschritte", "feinmotorik", "grobmotorik", "motorik", "sozialverhalten",
+    "ziele", "lesen", "schreiben", "üben", "grundschule", "jugendamt",
 }
+# These words can also be surnames. Treat them as common-word NER hits only
+# when the document uses them in an ordinary noun context; explicit profile
+# mappings remain authoritative.
+_NER_AMBIGUOUS_COMMON_WORDS = {"bauer", "feld", "fischer", "garten", "richter", "vogel"}
 # Endungen/Kopfwoerter typischer Gattungsbegriffe aus Foerderberichten. Bewusst
 # KEIN "-lich"/"-ig" (Nachnamen wie Ehrlich, Hennig).
 _NER_COMMON_SUFFIXES = ("ung", "ungen", "heit", "keit", "schaft", "tion", "tionen", "ismus", "tät")
@@ -865,7 +1464,7 @@ _TITLED_NAME_RE = re.compile(
 # Artikel/Praepositionen, die ein Substantiv einleiten. Eine Endung wie "-ung" allein belegt kein
 # Substantiv (Nachname "Hartung"); erst ein Vorkommen MIT solchem Vorwort ("bei der Begruessung").
 _NOUN_CONTEXT_RE = (
-    r"(?:der|die|das|dem|den|des|ein|eine|einer|einen|einem|im|am|zum|zur|beim|vom|ins|"
+    r"(?:der|die|das|dem|den|des|ein|eine|einer|einen|einem|im|am|zum|zur|beim|vom|ins|herr|frau|"
     r"bei|mit|nach|von|durch|fuer|für|ohne|unsere|unser|seine|sein|ihre|ihr|diese|dieser|dieses)"
 )
 
@@ -891,11 +1490,42 @@ def _is_common_german_word(name: str, text: str = "") -> bool:
     w = words[0].strip(".,;:!?()[]{}\"'-").lower()
     if w in _NER_COMMON_WORDS:
         return True
+    if w in _NER_AMBIGUOUS_COMMON_WORDS:
+        return _has_noun_context(words[0].strip(".,;:!?()[]{}\"'-"), text)
+    if w in _GENERIC_INSTITUTION_LABELS or re.fullmatch(r"(?:SGB|BGB)\s*(?:[IVX]+)?", name, re.IGNORECASE):
+        return True
     if any(w.endswith(h) and len(w) > len(h) for h in _NER_COMMON_HEADS):
         return True
     if len(w) > 6 and w.endswith(_NER_COMMON_SUFFIXES):
         return _has_noun_context(words[0].strip(".,;:!?()[]{}\"'-"), text)
     return False
+
+
+def _is_non_person_ner_candidate(name: str, text: str = "") -> bool:
+    """Reject law codes and generic German labels even if a model says PERSON."""
+    if re.search(r"(?i)(?:§|\bSGB\b|\bBGB\b)", name):
+        return True
+    titled_single_word = re.fullmatch(
+        r"(?i)(?:Herr|Frau|Hr\.|Fr\.)\s+(?P<word>[A-ZÄÖÜ][a-zäöüß-]+)", name.strip()
+    )
+    if titled_single_word and _is_common_german_word(titled_single_word.group("word"), text):
+        return True
+    words = name.split()
+    return bool(words) and all(_is_common_german_word(word, text) for word in words)
+
+
+def _strip_whitelisted_spans(name: str, whitelist: Iterable[str]) -> str:
+    spans = _whitelist_spans(name, whitelist)
+    if not spans:
+        return name
+    pieces = []
+    cursor = 0
+    for start, end in sorted(spans):
+        if start > cursor:
+            pieces.append(name[cursor:start])
+        cursor = max(cursor, end)
+    pieces.append(name[cursor:])
+    return " ".join(" ".join(pieces).split())
 
 
 def _strip_leading_role_noun(name: str) -> str:
@@ -910,7 +1540,7 @@ def _strip_leading_role_noun(name: str) -> str:
     return " ".join(words) if stripped else name
 
 
-def _detect_titled_names(text: str, wl_lower: set) -> set:
+def _detect_titled_names(text: str, whitelist: Iterable[str]) -> set:
     """Namen mit Anrede/Titel ('Frau Beispiel', 'Dr. med. Weber', 'Herr Anna Kaiser').
 
     Liefert Anrede+Nachname sowie, falls ein zweites grossgeschriebenes Wort folgt,
@@ -925,27 +1555,29 @@ def _detect_titled_names(text: str, wl_lower: set) -> set:
     for m in _TITLED_NAME_RE.finditer(text):
         title = re.sub(r"\s+", " ", m.group("title"))
         n1, n2 = m.group("n1"), m.group("n2")
-        if (n1.lower() in _NER_GENERIC_ROLE_NOUNS or n1.lower() in wl_lower
-                or f"{title} {n1}".lower() in wl_lower):
+        if n1.lower() in _NER_GENERIC_ROLE_NOUNS:
             continue
         start = m.start("title")
-        spans = [text[start:m.end("n1")]]
-        norm = [f"{title} {n1}"]
+        full_name = text[start:(m.end("n2") if n2 else m.end("n1"))]
+        if _is_fully_whitelisted(full_name, whitelist):
+            continue
+        candidates = [text[start:m.end("n1")], f"{title} {n1}", n1]
         # Nach einer Anrede steht der Nachname auch einzeln in der Liste ("Frau Beispiel
         # kommt." -> "Beispiel"), damit Kurzformen nicht lecken. Echte Gattungsbegriffe
         # ("Frau Alltag", "Frau Hilfeplanzeitraum") bleiben aussen vor: der Titel-Kontext
         # allein ist kein Beleg, `_is_common_german_word` entscheidet.
-        if not n2 and not _is_common_german_word(n1, text):
-            norm.append(n1)
-        if n2 and n2.lower() not in _NER_GENERIC_ROLE_NOUNS and not _is_common_german_word(n2, text):
-            spans.append(text[start:m.end("n2")])
-            norm.append(f"{title} {n1} {n2}")
+        if n2 and n2.lower() not in _NER_GENERIC_ROLE_NOUNS:
+            candidates.extend((text[start:m.end("n2")], f"{title} {n1} {n2}"))
             if n1.lower() in DEUTSCHE_VORNAMEN_M or n1.lower() in DEUTSCHE_VORNAMEN_W:
-                norm.append(n2)
+                candidates.append(n2)
         if any(ch in text[start:m.end("n1")] for ch in "\n\t") or "  " in text[start:m.end("n1")]:
-            norm.append(n1)
-        for c in spans + norm:
-            if re.sub(r"\s+", " ", c).lower() in wl_lower or n1.lower() in wl_lower:
+            candidates.append(n1)
+        for candidate in candidates:
+            # A partial whitelist overlap protects only its own span. Remove
+            # that span from a larger entity and keep the remaining name.
+            c = _strip_whitelisted_spans(candidate, whitelist).strip()
+            if (not c or _is_fully_whitelisted(candidate, whitelist)
+                    or _is_common_german_word(c, text)):
                 continue
             found.add(c)
     return found
@@ -1012,9 +1644,10 @@ def detect_person_names_ner(text: str, whitelist: Optional[List[str]] = None) ->
     if not text.strip():
         return []
 
-    wl_lower = {w.lower() for w in (whitelist or [])}
+    whitelist_values = whitelist or []
+    wl_lower = {w.lower() for w in whitelist_values}
     # Anrede+Name unabhaengig von spaCy (fail-closed auch ohne NER-Modelle)
-    found = _detect_titled_names(text, wl_lower)
+    found = _detect_titled_names(text, whitelist_values)
     if not SPACY_AVAILABLE:
         return sorted(found)
 
@@ -1035,10 +1668,15 @@ def detect_person_names_ner(text: str, whitelist: Optional[List[str]] = None) ->
                 name = ent.text.strip()
                 if not name or any(ch.isdigit() for ch in name):
                     continue
-                if name.lower() in wl_lower:
+                if name.lower() in wl_lower or any(
+                    start <= ent.start_char and end >= ent.end_char
+                    for start, end in _whitelist_spans(chunk, whitelist_values)
+                ):
                     continue
                 name = _strip_leading_role_noun(name)
-                if not _looks_like_person_name(name) or _is_common_german_word(name, chunk):
+                if (not _looks_like_person_name(name)
+                        or _is_common_german_word(name, chunk)
+                        or _is_non_person_ner_candidate(name, chunk)):
                     continue
                 # Wortgrenzen-Check: folgt direkt (ohne Trennzeichen) ein
                 # Kleinbuchstabe, ist die Entitaet nur der ANFANG eines
@@ -1102,7 +1740,7 @@ def _find_sensitive_emails(text: str, known_names: Iterable[str], whitelist: Ite
         # Namensvergleich im Lokalteil ("max.mustermann@amt.example") wuerde
         # hier fälschlich eine Person vermuten -- die Adresse bleibt erhalten.
         first_domain_label = domain.split(".")[0]
-        if first_domain_label in {"amt", "jugendamt", "firma"}:
+        if first_domain_label in _OFFICIAL_EMAIL_DOMAIN_LABELS:
             continue
         local_parts = re.findall(r"[a-z]+", normalize(local))
         compact = "".join(local_parts)
@@ -1634,6 +2272,60 @@ def ensure_disjoint_roots(source: Path, target: Path) -> None:
         raise ValueError("Quell- und Ausgabeordner duerfen weder gleich noch ineinander verschachtelt sein")
 
 
+def _docx_root(container):
+    root = getattr(container, "_element", None)
+    return root if root is not None else getattr(container, "element", None)
+
+
+def _iter_docx_textbox_paragraphs(container):
+    if not DOCX_AVAILABLE:
+        return
+    root = _docx_root(container)
+    if root is None:
+        return
+    for paragraph_xml in root.xpath(".//w:txbxContent//w:p"):
+        yield DocxParagraph(paragraph_xml, container)
+
+
+def _docx_container_text(container) -> List[str]:
+    paragraphs = [_docx_paragraph_text(paragraph) for paragraph in getattr(container, "paragraphs", [])]
+    for table in getattr(container, "tables", []):
+        for row in table.rows:
+            for cell in row.cells:
+                paragraphs.extend(_docx_paragraph_text(p) for p in cell.paragraphs)
+    paragraphs.extend(_docx_paragraph_text(p) for p in _iter_docx_textbox_paragraphs(container))
+    return paragraphs
+
+
+def _docx_paragraph_text(paragraph) -> str:
+    """Read visible text nodes, including hyperlink runs and text boxes."""
+    element = getattr(paragraph, "_p", None)
+    if element is None:
+        return str(getattr(paragraph, "text", "") or "")
+    pieces = []
+    for node in element.iter():
+        # Text boxes are extracted as their own paragraphs by
+        # _iter_docx_textbox_paragraphs(). Exclude their descendants here so
+        # the parent paragraph does not concatenate the same text twice.
+        parent = node.getparent()
+        in_textbox = False
+        while parent is not None and parent is not element:
+            if parent.tag.rsplit("}", 1)[-1] == "txbxContent":
+                in_textbox = True
+                break
+            parent = parent.getparent()
+        if in_textbox:
+            continue
+        local_name = node.tag.rsplit("}", 1)[-1]
+        if local_name == "t":
+            pieces.append(node.text or "")
+        elif local_name == "tab":
+            pieces.append("\t")
+        elif local_name in ("br", "cr"):
+            pieces.append("\n")
+    return "".join(pieces)
+
+
 class DocumentAnonymizer:
     """
     Anonymisiert Dokumente durch konsistente Pseudonymisierung.
@@ -1682,53 +2374,245 @@ class DocumentAnonymizer:
             "addresses": [],
             "institutions": [],
             "table_row_names": [],
-            "ner_person_names": []
+            "ner_person_names": [],
+            "person_dates": [],
+            "ages": [],
+            "genetics": [],
+            "parent_professions": [],
+            "family_health": [],
+            "sensitive_lines": [],
+            "domains": [],
+            "ocr_emails": [],
         }
+        allowed = [*self.global_whitelist.get("names", []),
+                   *self.global_whitelist.get("organizations", []), *(whitelist or [])]
 
         # Telefonnummern finden
         phones = PHONE_PATTERN.findall(text)
         for phone in phones:
-            cleaned = phone.strip()
-            if cleaned and cleaned not in found["phones"]:
-                found["phones"].append(cleaned)
+            _append_unique(found["phones"], phone)
 
         # Konto- und Kennnummern (IBAN, BIC, Steuer-ID, Versichertennummern), R7-F2
         found["ids"] = list(dict.fromkeys(m.group(0) for regex in ID_PATTERNS for m in regex.finditer(text)))
+        for match in OCR_IBAN_PATTERN.finditer(text):
+            value = match.group("value").strip()
+            compact = re.sub(r"[^A-Z0-9]", "", value.upper()).translate(str.maketrans({"O": "0", "I": "1", "L": "1"}))
+            truncated = bool(re.search(r"(?:\.{3}|…)\s*$", value))
+            if 15 <= len(compact) <= 34 or (truncated and len(compact) >= 8):
+                _append_unique(found["ids"], value)
+        for value in _extract_labeled_id_values(text, allowed):
+            _append_unique(found["ids"], value)
 
         # Adressen finden
-        addresses = STREET_PATTERN.findall(text)
+        addresses = _find_street_addresses(text)
         for addr in addresses:
             cleaned = addr.strip()
             if cleaned and cleaned not in found["addresses"]:
                 found["addresses"].append(cleaned)
 
         # Institutionsnamen finden (Schulen, Kliniken, etc.)
-        institutions = INSTITUTION_PATTERN.findall(text)
-        for inst in institutions:
-            cleaned = inst.strip()
-            if cleaned and cleaned not in found["institutions"]:
-                # Nicht auf globaler Whitelist?
-                if not any(w.lower() in cleaned.lower() for w in self.global_whitelist.get("organizations", [])):
-                    found["institutions"].append(cleaned)
+        institutions = INSTITUTION_PATTERN.finditer(text)
+        for match in institutions:
+            cleaned = _institution_name_end(match.group(0).strip())
+            if (cleaned and not _is_generic_institution(cleaned)
+                    and cleaned not in found["institutions"]
+                    and not _is_fully_whitelisted(cleaned, allowed)):
+                found["institutions"].append(cleaned)
 
         # Personennamen in Tabellenzeilen (z.B. Teilnehmerlisten in Gruppenprotokollen)
         table_names = TABLE_ROW_NAME_PATTERN.findall(text)
         for name in table_names:
             cleaned = name.strip()
             if cleaned and cleaned not in found["table_row_names"]:
-                if not any(w.lower() == cleaned.lower() for w in self.global_whitelist.get("names", [])):
+                if not any(pattern.fullmatch(cleaned) for pattern in _whitelist_patterns(allowed)):
                     found["table_row_names"].append(cleaned)
 
         # Generische Personennamen-Erkennung (spaCy NER, DE+EN) -- Hauptmechanismus
         # fuer unbekannte Drittpersonen; faengt auch Namen und Schreibvarianten,
         # die keine Regel/Liste explizit vorgesehen hat.
-        allowed = [*self.global_whitelist.get("names", []), *self.global_whitelist.get("organizations", []), *(whitelist or [])]
-        ner_names = detect_person_names_ner(text, whitelist=allowed)
+        ner_names = []
+        for raw_name in detect_person_names_ner(text, whitelist=allowed):
+            name = _strip_whitelisted_spans(raw_name, allowed).strip()
+            if (not name or _is_fully_whitelisted(raw_name, allowed)
+                    or not _looks_like_person_name(name)
+                    or _is_common_german_word(name, text)
+                    or _is_non_person_ner_candidate(name, text)):
+                continue
+            _append_unique(ner_names, name)
         found["ner_person_names"] = ner_names
         found["emails"] = _find_sensitive_emails(text, [*ner_names, *found["table_row_names"]], allowed,
             manual_terms or [], trusted_names=known_names or [])
 
+        contextual = _contextual_sensitive_values(text, whitelist=allowed)
+        for key in ("person_dates", "ages", "genetics", "parent_professions", "family_health",
+                    "sensitive_lines", "domains", "ocr_emails", "phones"):
+            for value in contextual.get(key, []):
+                _append_unique(found[key], value)
+
         return found
+
+    @staticmethod
+    def _add_contextual_mappings(mappings: Dict[str, Dict[str, str]], scanned_data: Dict[str, List[str]]) -> None:
+        """Store contextual findings under reversible, unique placeholders."""
+        labels = (
+            ("person_dates", "PERSONENDATUM"),
+            ("ages", "ALTER"),
+            ("genetics", "GENETISCHE_ANGABE"),
+            ("parent_professions", "BERUF_ANGEHOERIGE"),
+            ("family_health", "FAMILIENANAMNESE"),
+            ("sensitive_lines", "KONTAKTZEILE"),
+            ("domains", "DOMAIN"),
+            ("ocr_emails", "OCR_EMAIL"),
+        )
+        sensitive = mappings.setdefault("sensitive", {})
+        source_values = {key for category in mappings.values() for key in category if key}
+        all_values = {value for category in mappings.values() for value in category.values()}
+        for field_name, label in labels:
+            for value in scanned_data.get(field_name, []):
+                # An explicit/profile mapping has precedence over an automatic
+                # contextual placeholder for the same source value.
+                if not value or value in source_values or value in all_values:
+                    continue
+                index = 1
+                placeholder = f"[{label}_{index:03d}_ANON]"
+                while any(placeholder in existing for existing in all_values):
+                    index += 1
+                    placeholder = f"[{label}_{index:03d}_ANON]"
+                if field_name == "ages":
+                    replacement = f"{_coarse_age_range(value)} {placeholder}"
+                elif field_name == "parent_professions":
+                    match = next((pattern.search(value) for pattern in _PARENT_PROFESSION_PATTERNS
+                                  if pattern.search(value)), None)
+                    replacement = (value[:match.start("value")] + placeholder + value[match.end("value"):]
+                                   if match else placeholder)
+                elif field_name == "family_health":
+                    match = _family_health_value_match(value)
+                    replacement = (value[:match.start("value")] + placeholder + value[match.end("value"):]
+                                   if match else placeholder)
+                else:
+                    replacement = placeholder
+                sensitive[value] = replacement
+                source_values.add(value)
+                all_values.add(replacement)
+
+    @staticmethod
+    def _scan_identity_terms(
+        scanned_data: Dict[str, List[str]], whitelist: Optional[Iterable[str]] = None,
+        source_text: str = "",
+    ) -> List[str]:
+        """Keep plausible pre-scan candidates for the exact-term output gate."""
+        terms = []
+        for field_name, values in scanned_data.items():
+            for value in values or []:
+                candidate = value.strip()
+                if field_name in ("ner_person_names", "table_row_names"):
+                    candidate = _strip_whitelisted_spans(candidate, whitelist or []).strip()
+                    if (not candidate or not _looks_like_person_name(candidate)
+                            or _is_common_german_word(candidate, source_text)
+                            or _is_non_person_ner_candidate(candidate, source_text)):
+                        continue
+                elif field_name == "institutions" and _is_generic_institution(candidate):
+                    continue
+                if candidate and not _is_fully_whitelisted(candidate, whitelist or []):
+                    _append_unique(terms, candidate)
+        return terms
+
+    @staticmethod
+    def _add_scanned_mappings(
+        mappings: Dict[str, Dict[str, str]], scanned_data: Dict[str, List[str]],
+        excluded_name_parts: Optional[Iterable[str]] = None,
+        whitelist: Optional[Iterable[str]] = None,
+        source_text: str = "",
+    ) -> None:
+        """Merge scanner output into the profile without losing round-trip keys."""
+        existing_keys = {key for category in mappings.values() for key in category}
+        allowed_name_patterns = _whitelist_patterns(whitelist or [])
+        names = mappings.setdefault("names", {})
+        known_name_patterns = [
+            re.compile(r"(?<!\w)" + re.escape(name) + r"(?!\w)", re.IGNORECASE)
+            for name in names if name
+        ]
+        used_values = {value for category in mappings.values() for value in category.values()}
+        for candidate in [*scanned_data.get("table_row_names", []), *scanned_data.get("ner_person_names", [])]:
+            if not candidate:
+                continue
+            name = _strip_whitelisted_spans(candidate, whitelist or []).strip()
+            if not name or _is_fully_whitelisted(candidate, whitelist or []):
+                continue
+            if any(pattern.search(candidate) for pattern in known_name_patterns):
+                # Remove known names from noisy NER spans so report labels
+                # cannot swallow them, while retaining any other person name
+                # the same span may contain.
+                remainder = name
+                for pattern in known_name_patterns:
+                    remainder = pattern.sub(" ", remainder)
+                remainder = re.sub(
+                    r"(?i)\b(?:und|oder|sowie|frau|herr|fr\.|hr\.|dr\.|prof\.)\b",
+                    " ", remainder,
+                )
+                words = re.findall(r"[A-ZÄÖÜ][a-zäöüß]+(?:-[A-ZÄÖÜ][a-zäöüß]+)?", remainder)
+                words = [word for word in words if not _is_common_german_word(word, remainder)]
+                name = " ".join(words)
+                if not name or not _looks_like_person_name(name):
+                    continue
+            if (_is_non_person_ner_candidate(name, source_text)
+                    or _is_common_german_word(name, source_text)
+                    or name in existing_keys
+                    or any(pattern.fullmatch(name.strip()) for pattern in allowed_name_patterns)):
+                continue
+            index = 1
+            placeholder = f"[PERSON_{index:03d}_ANON]"
+            while placeholder in used_values:
+                index += 1
+                placeholder = f"[PERSON_{index:03d}_ANON]"
+            names[name] = placeholder
+            used_values.add(placeholder)
+            existing_keys.add(name)
+
+        for phone in scanned_data.get("phones", []):
+            if phone and phone not in existing_keys:
+                mappings.setdefault("phones", {})
+                mappings["phones"][phone] = _generate_fake_phone(
+                    [*scanned_data.get("phones", []), *mappings["phones"], *mappings["phones"].values()]
+                )
+                existing_keys.add(phone)
+
+        misc = mappings.setdefault("misc", {})
+        used_values = {value for category in mappings.values() for value in category.values()}
+        for value in scanned_data.get("ids", []):
+            if not value or value in existing_keys:
+                continue
+            index = 1
+            placeholder = f"[KENNUNG_{index:03d}_ANON]"
+            while placeholder in used_values:
+                index += 1
+                placeholder = f"[KENNUNG_{index:03d}_ANON]"
+            misc[value] = placeholder
+            used_values.add(placeholder)
+            existing_keys.add(value)
+
+        for email in scanned_data.get("emails", []):
+            if email and email not in existing_keys:
+                mappings.setdefault("emails", {})
+                mappings["emails"][email] = (
+                    _generate_fake_email(email, excluded_name_parts=excluded_name_parts)
+                    if excluded_name_parts else _generate_fake_email(email)
+                )
+                existing_keys.add(email)
+
+        for address in scanned_data.get("addresses", []):
+            if address and address not in existing_keys:
+                mappings.setdefault("addresses", {})
+                mappings["addresses"][address] = _generate_fake_address()
+                existing_keys.add(address)
+
+        for institution in scanned_data.get("institutions", []):
+            if institution and institution not in existing_keys:
+                mappings.setdefault("institutions", {})
+                mappings["institutions"][institution] = _generate_fake_institution(institution)
+                existing_keys.add(institution)
+
+        DocumentAnonymizer._add_contextual_mappings(mappings, scanned_data)
 
     def create_profile(
         self,
@@ -1784,7 +2668,8 @@ class DocumentAnonymizer:
             "addresses": {},
             "phones": {},
             "emails": {},
-            "misc": {}
+            "misc": {},
+            "sensitive": {},
         }
 
         # Hauptname
@@ -1856,32 +2741,7 @@ class DocumentAnonymizer:
 
         # Automatisch gescannte Daten (Telefon, E-Mail, Adressen)
         if scanned_data:
-            # Telefonnummern
-            for phone in scanned_data.get("phones", []):
-                if phone not in mappings["phones"]:
-                    mappings["phones"][phone] = _generate_fake_phone(
-                        [*scanned_data.get("phones", []), *mappings["phones"], *mappings["phones"].values()])
-
-            # Konto- und Kennnummern
-            for value in scanned_data.get("ids", []):
-                mappings["misc"].setdefault(value, "[KENNUNG_ANON]")
-
-            # E-Mail-Adressen
-            for email in scanned_data.get("emails", []):
-                if email not in mappings["emails"]:
-                    mappings["emails"][email] = _generate_fake_email(email, excluded_name_parts=excluded_name_parts)
-
-            # Straßenadressen
-            for addr in scanned_data.get("addresses", []):
-                if addr not in mappings["addresses"]:
-                    mappings["addresses"][addr] = _generate_fake_address()
-
-            # Institutionsnamen (Schulen, Kliniken, etc.)
-            for inst in scanned_data.get("institutions", []):
-                if inst not in mappings.get("institutions", {}):
-                    if "institutions" not in mappings:
-                        mappings["institutions"] = {}
-                    mappings["institutions"][inst] = _generate_fake_institution(inst)
+            self._add_scanned_mappings(mappings, scanned_data, excluded_name_parts, whitelist_set)
 
         return AnonymProfile(
             client_id=client_id,
@@ -1893,28 +2753,35 @@ class DocumentAnonymizer:
         )
 
     def extract_text_from_file(self, filepath: str) -> str:
-        """
-        Extrahiert Text aus einer Datei zum Scannen.
+        """Best-effort-Extraktion für allgemeine Anzeige- und Suchpfade."""
+        try:
+            return self._extract_text_from_file(filepath, strict=False, require_content=False)
+        except Exception as e:
+            print(f"[WARN] Text-Extraktion fehlgeschlagen: {e}")
+            return ""
 
-        Args:
-            filepath: Pfad zur Datei
+    def extract_text_from_file_strict(self, filepath: str, *, require_content: bool = True) -> str:
+        """Strenge Extraktion für Vorabscan und Ausgabegate; Fehler brechen den Lauf ab."""
+        return self._extract_text_from_file(filepath, strict=True, require_content=require_content)
 
-        Returns:
-            Extrahierter Text
-        """
+    def _extract_text_from_file(self, filepath: str, *, strict: bool, require_content: bool) -> str:
         path = Path(filepath)
         suffix = path.suffix.lower()
+        if not path.is_file():
+            raise FileNotFoundError(f"Eingabedatei fehlt: {path.name}")
         text = ""
 
         try:
-            if suffix == ".docx" and DOCX_AVAILABLE:
+            if suffix == ".docx":
+                if not DOCX_AVAILABLE:
+                    raise RuntimeError("python-docx ist nicht verfügbar")
                 doc = Document(str(path))
-                paragraphs = [p.text for p in doc.paragraphs]
-                # Auch Tabellen
-                for table in doc.tables:
-                    for row in table.rows:
-                        for cell in row.cells:
-                            paragraphs.append(cell.text)
+                paragraphs = _docx_container_text(doc)
+                for section in doc.sections:
+                    for part in (section.header, section.first_page_header, section.even_page_header,
+                                 section.footer, section.first_page_footer, section.even_page_footer):
+                        if part:
+                            paragraphs.extend(_docx_container_text(part))
                 text = "\n".join(paragraphs)
 
             elif suffix == ".doc":
@@ -1931,19 +2798,54 @@ class DocumentAnonymizer:
                 except UnicodeDecodeError:
                     text = path.read_text(encoding="latin-1")
 
-            elif suffix == ".pdf" and FITZ_AVAILABLE:
+            elif suffix == ".pdf":
+                if not FITZ_AVAILABLE:
+                    raise RuntimeError("PyMuPDF ist nicht verfügbar")
                 doc = fitz.open(str(path))
-                for page in doc:
-                    text += page.get_text()
-                doc.close()
+                try:
+                    extracted_pages = []
+                    for page in doc:
+                        page_text = page.get_text()
+                        if page.get_images(full=True) and not page_text.strip():
+                            raise ValueError("PDF enthält eine Bildseite ohne Textebene")
+                        extracted_pages.append(page_text)
+                    text = "\n".join(extracted_pages)
+                finally:
+                    doc.close()
 
-            elif suffix in (".xlsx", ".xls") and EXCEL_AVAILABLE:
-                wb = openpyxl.load_workbook(str(path), data_only=True)
+            elif suffix in (".xlsx", ".xls"):
+                if not EXCEL_AVAILABLE:
+                    raise RuntimeError("openpyxl ist nicht verfügbar")
+                # Read formula source as well as ordinary cells. Cached formula
+                # results may be missing or stale and can hide embedded PII.
+                wb = openpyxl.load_workbook(str(path), data_only=False)
+                extracted_lines = []
                 for sheet in wb.worksheets:
                     for row in sheet.iter_rows():
+                        values = []
                         for cell in row:
-                            if cell.value:
-                                text += str(cell.value) + " "
+                            value = cell.value
+                            if isinstance(value, (datetime, date)):
+                                values.append(value.isoformat()[:10])
+                            else:
+                                values.append(str(value).strip() if value is not None else "")
+                        # Jede Zelle bleibt eine eigene Scan-Zeile. So treffen
+                        # Zeilenerkenner und zellweise Ersetzung dieselben Werte.
+                        extracted_lines.extend(value for value in values if value)
+                        # Labels und Werte stehen in Tabellen oft nebeneinander.
+                        # Die synthetische Zeile liefert den Kontext; der Wert
+                        # bleibt zugleich separat als Mapping-Schlüssel erkennbar.
+                        for index, label in enumerate(values[:-1]):
+                            value = values[index + 1]
+                            if not label or not value:
+                                continue
+                            if (SENSITIVE_ID_LABEL_PATTERN.search(label)
+                                    or REGISTER_CONTEXT_LABEL_PATTERN.search(label)
+                                    or SENSITIVE_CONTACT_LABEL_PATTERN.search(label)
+                                    or SENSITIVE_PERSON_LABEL_PATTERN.search(label)
+                                    or _PERSON_DATE_CONTEXT_PATTERN.search(label)):
+                                extracted_lines.append(f"{label.rstrip(' :#=')} : {value}")
+                text = "\n".join(extracted_lines)
                 wb.close()
 
             elif suffix == ".eml":
@@ -1952,9 +2854,22 @@ class DocumentAnonymizer:
 
             elif suffix == ".msg":
                 # Outlook-Binaerformat (optionale extract-msg-Bibliothek)
+                if not MSG_AVAILABLE:
+                    raise RuntimeError("extract-msg ist nicht verfügbar")
                 text = _extract_msg_text(str(path))
+            elif strict:
+                raise ValueError(f"Nicht unterstütztes Dateiformat: {suffix or '(ohne Endung)'}")
         except Exception as e:
+            if strict:
+                raise RuntimeError(f"Strenge Extraktion fehlgeschlagen für {path.name}") from e
             print(f"[WARN] Text-Extraktion fehlgeschlagen fuer {path.name}: {e}")
+
+        if strict and require_content and path.stat().st_size > 0 and not text.strip():
+            # A syntactically valid workbook with no populated cells is a
+            # legitimate empty input. Other non-empty files with no extracted
+            # text remain a strict failure.
+            if suffix not in (".xlsx", ".xls"):
+                raise ValueError(f"Nicht-leere Eingabe ohne extrahierbaren Text: {path.name}")
 
         return text
 
@@ -2003,27 +2918,35 @@ class DocumentAnonymizer:
             "ids": [],
             "emails": [],
             "addresses": [],
+            "institutions": [],
             "table_row_names": [],
-            "ner_person_names": []
+            "ner_person_names": [],
+            "person_dates": [],
+            "ages": [],
+            "genetics": [],
+            "parent_professions": [],
+            "family_health": [],
+            "sensitive_lines": [],
+            "domains": [],
+            "ocr_emails": [],
         }
 
-        supported = {".docx", ".doc", ".txt", ".md", ".pdf", ".xlsx", ".xls", ".eml", ".msg"}
         known_names = tuple(known_names or [])
         manual_terms = tuple(manual_terms or [])
         whitelist = tuple(whitelist or [])
         email_candidates = []
 
-        for filepath in filepaths:
-            filepath = Path(filepath)
-            if filepath.is_file() and filepath.suffix.lower() in supported:
-                text = self.extract_text_from_file(str(filepath))
-                found = self.scan_text_for_sensitive_data(text, known_names=known_names, manual_terms=manual_terms, whitelist=whitelist)
-                email_candidates.extend(EMAIL_PATTERN.findall(text))
+        for filepath in sorted((Path(path) for path in filepaths), key=lambda path: str(path).casefold()):
+            if not filepath.is_file():
+                raise FileNotFoundError(f"Scan-Datei fehlt oder ist keine Datei: {filepath.name}")
+            text = self.extract_text_from_file_strict(str(filepath))
+            found = self.scan_text_for_sensitive_data(text, known_names=known_names, manual_terms=manual_terms, whitelist=whitelist)
+            email_candidates.extend(EMAIL_PATTERN.findall(text))
 
-                for key in combined:
-                    for item in found.get(key, []):
-                        if item not in combined[key]:
-                            combined[key].append(item)
+            for key in combined:
+                for item in found.get(key, []):
+                    if item not in combined[key]:
+                        combined[key].append(item)
 
         # A titled person may be introduced in another file of the same dossier.
         allowed = [*self.global_whitelist.get("names", []), *self.global_whitelist.get("organizations", []), *whitelist]
@@ -2060,36 +2983,73 @@ class DocumentAnonymizer:
         Returns:
             (success, replacement_count, output_path)
         """
-        # Direct/loaded profiles do not necessarily pass through the scanner.
-        # Complete whole-address mappings before the shared replacement helpers
-        # suppress partial name replacements inside addresses.
-        text = self.extract_text_from_file(filepath)
-        existing = {key for category in profile.mappings.values() for key in category}
-        emails = _find_sensitive_emails(text, (), profile.whitelist,
-            profile.mappings.get("misc", ()), trusted_names=profile.mappings.get("names", ()))
-        for email in emails:
-            if email not in existing:
-                profile.mappings.setdefault("emails", {})[email] = _generate_fake_email(email)
+        # Direct and multi-file processing share the same detector so additions
+        # to scan_text_for_sensitive_data cannot silently bypass this path.
+        try:
+            text = self.extract_text_from_file_strict(filepath)
+        except Exception:
+            # Callers copy the input into the output location before this
+            # pre-scan. Whatever the format, an unreadable working copy is
+            # still unanonymized and must not stay behind (None = no output).
+            if Path(filepath).suffix.lower() in _WORKING_COPY_SUFFIXES:
+                Path(filepath).unlink(missing_ok=True)
+            return False, 0, None
+        scanned = self.scan_text_for_sensitive_data(
+            text,
+            known_names=profile.mappings.get("names", {}).keys(),
+            manual_terms=profile.mappings.get("misc", {}).keys(),
+            whitelist=profile.whitelist,
+        )
+        self._add_scanned_mappings(profile.mappings, scanned, whitelist=profile.whitelist, source_text=text)
+        profile.identity_terms = sorted(set(profile.identity_terms or []) | set(
+            self._scan_identity_terms(scanned, profile.whitelist, text)
+        ))
 
         return self._apply_profile_to_file_with_output(filepath, profile)
 
     def _apply_profile_to_file(self, filepath: str, profile: AnonymProfile) -> tuple[bool, int]:
         """Apply existing mappings only; inverse profiles must never be enriched."""
-        success, count, _output = self._apply_profile_to_file_with_output(filepath, profile)
+        success, count, _output = self._apply_profile_to_file_with_output(
+            filepath, profile, verify_anonymized_output=False
+        )
         return success, count
 
     def _apply_profile_to_file_with_output(
-        self, filepath: str, profile: AnonymProfile
+        self, filepath: str, profile: AnonymProfile, *, verify_anonymized_output: bool = True
     ) -> tuple[bool, int, Optional[Path]]:
         """Wie _apply_profile_to_file, mit verbindlichem Ausgabepfad (None = keine Ausgabe)."""
         path = Path(filepath)
         suffix = path.suffix.lower()
+        input_nonempty = path.exists() and path.stat().st_size > 0
         if suffix == ".doc":
-            return self._convert_doc_to_txt(path, profile)
-        if suffix == ".msg":
-            return self._convert_msg_to_txt(path, profile)
-        success, count = self._apply_profile_in_place(path, profile)
-        return success, count, (path if path.exists() else None)
+            success, count, output_path = self._convert_doc_to_txt(path, profile)
+        elif suffix == ".msg":
+            success, count, output_path = self._convert_msg_to_txt(path, profile)
+        else:
+            success, count = self._apply_profile_in_place(path, profile)
+            output_path = path if path.exists() else None
+        if not success or output_path is None:
+            return False, 0, None
+
+        # Reverse mappings intentionally restore the original sensitive values.
+        # They must not be subjected to the anonymization residual gate.
+        if not verify_anonymized_output:
+            return True, count, output_path
+
+        # A shared post-scan gate covers every output format, including
+        # converted legacy files. Any residual finding invalidates the output.
+        try:
+            post_text = self.extract_text_from_file_strict(
+                str(output_path), require_content=input_nonempty
+            )
+        except Exception:
+            post_text = None
+        if post_text is None or self._has_unmasked_sensitive_findings(post_text, profile):
+            output_path.unlink(missing_ok=True)
+            if output_path != path:
+                path.unlink(missing_ok=True)
+            return False, 0, None
+        return True, count, output_path
 
     def _apply_profile_in_place(self, path: Path, profile: AnonymProfile) -> tuple[bool, int]:
         """Formate, die am selben Pfad bleiben (oder fail-closed entfernt werden)."""
@@ -2139,11 +3099,34 @@ class DocumentAnonymizer:
         # Gleiche/verschachtelte Wurzeln VOR jeder Schreibaktion ablehnen (mkdir, Profil, Schluessel)
         ensure_disjoint_roots(src, dest)
 
+        # Erst alle Eingaben gemeinsam scannen und das Profil anreichern.
+        # Dadurch ist die Abdeckung unabhängig von der Verarbeitungsreihenfolge.
+        files = sorted(
+            (f for f in src.rglob("*") if f.is_file() and not f.name.startswith(".")),
+            key=lambda path: str(path.relative_to(src)).casefold(),
+        )
+        supported = {".docx", ".doc", ".txt", ".md", ".pdf", ".xlsx", ".xls", ".eml", ".msg"}
+        scan_files = [path for path in files if path.suffix.lower() in supported]
+        if scan_files:
+            try:
+                scanned = self.scan_files_for_sensitive_data(
+                    scan_files,
+                    known_names=profile.mappings.get("names", {}).keys(),
+                    manual_terms=profile.mappings.get("misc", {}).keys(),
+                    whitelist=profile.whitelist,
+                )
+                self._add_scanned_mappings(profile.mappings, scanned, whitelist=profile.whitelist)
+                profile.identity_terms = sorted(set(profile.identity_terms or []) | set(
+                    self._scan_identity_terms(scanned, profile.whitelist)
+                ))
+            except Exception:
+                # Ohne vollständigen Vorab-Scan darf keine Rohkopie im Ziel
+                # entstehen. Die Meldung enthält bewusst keine Aktenwerte.
+                raise RuntimeError("Vorab-Scan fehlgeschlagen; es wurde keine Ausgabe geschrieben.") from None
+
         dest.mkdir(parents=True, exist_ok=True)
         (dest / "output").mkdir(exist_ok=True)
 
-        # Dateien zaehlen
-        files = [f for f in src.rglob("*") if f.is_file() and not f.name.startswith(".")]
         self._progress = ProgressInfo(total_files=len(files), status="anonymizing")
 
         # Dateien verarbeiten
@@ -2229,52 +3212,52 @@ class DocumentAnonymizer:
         def replace_in_paragraphs(paragraphs):
             nonlocal count
             for paragraph in paragraphs:
-                p_text = paragraph.text
-                if not p_text:
-                    continue
+                def replace_run_group(runs):
+                    nonlocal count
+                    p_text = "".join(run.text or "" for run in runs)
+                    if not p_text:
+                        return
+                    new_p_text = p_text
+                    changed = False
+                    for old, new in sorted_replacements:
+                        new_p_text, n = _replace_word_boundary(new_p_text, old, new)
+                        if n:
+                            count += n
+                            changed = True
+                    if changed and new_p_text != p_text:
+                        for run in runs:
+                            run.text = ""
+                        if runs:
+                            runs[0].text = new_p_text
 
-                # WICHTIG: Immer auf dem VOLLEN, zusammenhaengenden Absatztext
-                # pruefen/ersetzen -- NIEMALS pro Run isoliert. Word splittet
-                # ein einzelnes Wort haeufig auf mehrere interne Runs auf
-                # (Formatierung, Autokorrektur, Bearbeitungshistorie); eine
-                # Wortgrenzen-Pruefung auf Run-Ebene saehe dann faelschlich
-                # eine saubere Grenze, obwohl der naechste Run das Wort nahtlos
-                # fortsetzt (Fragment-Korruption trotz Wortgrenzen-Regex).
-                # Fuer ein Datenschutz-Tool zaehlt Korrektheit mehr als der
-                # Erhalt von Run-Formatierung.
-                new_p_text = p_text
-                changed = False
-                for old, new in sorted_replacements:
-                    new_p_text, n = _replace_word_boundary(new_p_text, old, new)
-                    if n:
-                        count += n
-                        changed = True
+                # Direct paragraph runs are replaced together, so a word split
+                # by formatting remains detectable without crossing links.
+                replace_run_group(list(paragraph.runs))
+                # python-docx exposes hyperlink runs separately from paragraph.runs.
+                # Preserve the relationship while replacing their visible text.
+                for hyperlink in paragraph._p.xpath("./w:hyperlink"):
+                    hyperlink_runs = [DocxRun(run_xml, paragraph)
+                                      for run_xml in hyperlink.xpath("./w:r")]
+                    replace_run_group(hyperlink_runs)
 
-                if changed and new_p_text != p_text:
-                    for run in paragraph.runs:
-                        run.text = ""
-                    if paragraph.runs:
-                        paragraph.runs[0].text = new_p_text
-                    else:
-                        paragraph.add_run(new_p_text)
+        def replace_in_container(container):
+            replace_in_paragraphs(getattr(container, "paragraphs", []))
+            for table in getattr(container, "tables", []):
+                for row in table.rows:
+                    for cell in row.cells:
+                        replace_in_paragraphs(cell.paragraphs)
+            replace_in_paragraphs(list(_iter_docx_textbox_paragraphs(container)))
 
-        # Paragraphen
-        replace_in_paragraphs(doc.paragraphs)
-
-        # Tabellen
-        for table in doc.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    replace_in_paragraphs(cell.paragraphs)
+        replace_in_container(doc)
 
         # Header/Footer
         for section in doc.sections:
             for header in [section.header, section.first_page_header, section.even_page_header]:
                 if header:
-                    replace_in_paragraphs(header.paragraphs)
+                    replace_in_container(header)
             for footer in [section.footer, section.first_page_footer, section.even_page_footer]:
                 if footer:
-                    replace_in_paragraphs(footer.paragraphs)
+                    replace_in_container(footer)
 
         doc.save(str(path))
         return True, count
@@ -2528,15 +3511,20 @@ class DocumentAnonymizer:
             return False, 0
 
         count = 0
+        had_content = False
         sorted_replacements = self._sorted_replacements(profile)
 
-        date_mappings = profile.mappings.get("dates", {})
+        date_mappings = {}
+        for category in ("dates", "sensitive", "misc"):
+            date_mappings.update(profile.mappings.get(category, {}))
 
         # Alle Tabellenblätter durchgehen
         for sheet_name in wb.sheetnames:
             sheet = wb[sheet_name]
             for row in sheet.iter_rows():
                 for cell in row:
+                    if cell.value is not None and str(cell.value).strip():
+                        had_content = True
                     if cell.value and isinstance(cell.value, str):
                         original = cell.value
                         new_value = original
@@ -2551,8 +3539,12 @@ class DocumentAnonymizer:
                         # Objekt, NICHT als Text "TT.MM.JJJJ" -- der str()-Zweig
                         # oben griff hier nie, das echte Datum blieb also in
                         # jeder Datums-formatierten Zelle unanonymisiert.
-                        cell_date_str = cell.value.strftime("%d.%m.%Y")
-                        fake_str = date_mappings.get(cell_date_str)
+                        cell_date_forms = (
+                            cell.value.strftime("%d.%m.%Y"),
+                            cell.value.strftime("%Y-%m-%d"),
+                        )
+                        fake_str = next((date_mappings[value] for value in cell_date_forms
+                                         if value in date_mappings), None)
                         if fake_str:
                             try:
                                 fake_dt = datetime.strptime(fake_str, "%d.%m.%Y")
@@ -2566,11 +3558,150 @@ class DocumentAnonymizer:
                                     cell.value = fake_dt.date()
                                 count += 1
                             except ValueError:
-                                pass
+                                # Kontextuelle Personendaten werden als
+                                # Platzhalter gemappt, nicht als Tarn-Datum.
+                                cell.value = fake_str
+                                count += 1
 
         wb.save(str(path))
         wb.close()
+        # Der Excel-Pfad wird nach dem Schreiben erneut über dieselbe
+        # Extraktion und Erkennung geprüft. Ein Restwert verwirft die Ausgabe.
+        try:
+            post_text = self.extract_text_from_file_strict(str(path))
+        except Exception:
+            path.unlink(missing_ok=True)
+            return False, 0
+        if self._has_unmasked_sensitive_findings(post_text, profile):
+            path.unlink(missing_ok=True)
+            return False, 0
         return True, count
+
+    @staticmethod
+    def _mask_profile_replacements_for_scan(text: str, profile: AnonymProfile) -> str:
+        """Hide applied synthetic values from residual detection only."""
+        source_values = {
+            key.casefold() for mapping in profile.mappings.values() for key in mapping if key
+        }
+        replacements = {
+            value for mapping in profile.mappings.values() for key, value in mapping.items()
+            if value and value.casefold() not in source_values
+        }
+        residual_text = text
+        for value in sorted(replacements, key=len, reverse=True):
+            parts = value.split()
+            body = r"[\s_]+".join(re.escape(part) for part in parts) if len(parts) > 1 else re.escape(value)
+            # Underscores separate names in attachment filenames (e.g. Felix_Bergmann).
+            pattern = r"(?<![^\W_])" + body + r"(?![^\W_])"
+            # Keep harmless context around a contextual placeholder. For
+            # example, retaining "3–4 Jahre" prevents the remaining phrase
+            # "der Bruder ist alt" from being misread as a parent profession.
+            placeholder_pattern = r"\[[A-Z0-9_ -]{1,80}_ANON\]"
+            safe_context = (
+                re.sub(placeholder_pattern, "", value, flags=re.IGNORECASE).strip()
+                if re.search(placeholder_pattern, value, flags=re.IGNORECASE) else ""
+            )
+            replacement = safe_context if safe_context else " "
+            residual_text = re.sub(pattern, lambda _match: replacement, residual_text, flags=re.IGNORECASE)
+        return residual_text
+
+    @staticmethod
+    def _has_unmasked_sensitive_findings(text: str, profile: AnonymProfile) -> bool:
+        """Strict output gate: mapped identities and hard identifiers only."""
+        normalized_text = unicodedata.normalize("NFC", text)
+        # A replacement that equals a mapped original (e.g. an identity mapping)
+        # is still the real value and never counts as a safe output.
+        originals = {
+            re.sub(r"\s+", "", key).casefold()
+            for mapping in profile.mappings.values() for key in mapping if key
+        }
+        mapped_outputs = [
+            value for mapping in profile.mappings.values() for value in mapping.values()
+            if value and re.sub(r"\s+", "", value).casefold() not in originals
+        ]
+        whitelist = profile.whitelist or []
+
+        def is_safe_email(value: str) -> bool:
+            compact = re.sub(r"\s+", "", value).casefold()
+            domain = compact.rsplit("@", 1)[-1] if "@" in compact else ""
+            if not domain:
+                return False
+            if domain.split(".", 1)[0] in _OFFICIAL_EMAIL_DOMAIN_LABELS:
+                return True
+            for allowed_value in [*mapped_outputs, *whitelist]:
+                allowed = re.sub(r"\s+", "", allowed_value).casefold()
+                if allowed == compact or ("@" not in allowed and allowed == domain):
+                    return True
+            return False
+
+        safe_email_spans = []
+        for pattern in (EMAIL_PATTERN, OCR_EMAIL_PATTERN):
+            for match in pattern.finditer(text) if pattern is not OCR_EMAIL_PATTERN or "@" in text else ():
+                value = match.groupdict().get("email") or match.group(0)
+                if is_safe_email(value):
+                    safe_email_spans.append(match.span("email") if "email" in match.groupdict() else match.span())
+
+        identity_terms = {
+            term for mapping in profile.mappings.values() for term in mapping if term
+        }
+        identity_terms.update(getattr(profile, "identity_terms", []) or [])
+        for term in identity_terms:
+            if not term or re.fullmatch(r"\[[A-Z0-9_ -]{1,80}_ANON\]", term, re.IGNORECASE):
+                continue
+            if _is_fully_whitelisted(term, profile.whitelist or []):
+                continue
+            for variant in (term, *_spelling_variants(term)):
+                for match in _term_pattern(variant).finditer(normalized_text):
+                    if any(start <= match.start() and match.end() <= end for start, end in safe_email_spans):
+                        continue
+                    return True
+
+        def is_safe_value(value: str, kind: str) -> bool:
+            if not value or re.fullmatch(r"\[[A-Z0-9_ -]{1,80}_ANON\]", value.strip(), re.IGNORECASE):
+                return True
+            if kind in ("email", "ocr_email"):
+                return is_safe_email(value)
+            allowed = [*mapped_outputs, *whitelist]
+            if kind == "phone":
+                normalize = lambda item: re.sub(r"\D", "", item)
+            elif kind in ("email", "ocr_email"):
+                normalize = lambda item: re.sub(r"\s+", "", item).casefold()
+            else:
+                normalize = lambda item: re.sub(r"[^A-Z0-9]", "", item.upper())
+            candidate = normalize(value)
+            return bool(candidate and any(candidate == normalize(item) for item in allowed))
+
+        hard_matches: List[Tuple[str, str]] = []
+        for match in EMAIL_PATTERN.finditer(text):
+            hard_matches.append((match.group("email"), "email"))
+        for match in OCR_EMAIL_PATTERN.finditer(text) if "@" in text else ():
+            hard_matches.append((match.groupdict().get("email") or match.group(0), "ocr_email"))
+        for match in PHONE_PATTERN.finditer(text):
+            if len(re.findall(r"\d", match.group(0))) >= 7:
+                hard_matches.append((match.group(0), "phone"))
+        for match in LABELED_PHONE_FRAGMENT_PATTERN.finditer(text):
+            value = match.group("value").strip().rstrip(".,;:")
+            if len(re.findall(r"\d", value)) >= 7:
+                hard_matches.append((value, "phone"))
+        # A labelled identifier regex can span a neighboring placeholder and
+        # ordinary text (for example "IBAN: [KENNUNG_001] heiratete am
+        # [PERSONENDATUM_001]"). Placeholders are already verified outputs;
+        # remove them before looking for residual identifier values.
+        identifier_text = re.sub(
+            r"\[[A-Z0-9_ -]{1,80}_ANON\]", " ", text, flags=re.IGNORECASE
+        )
+        for regex in (*ID_PATTERNS, OCR_IBAN_PATTERN):
+            for match in regex.finditer(identifier_text):
+                value = match.groupdict().get("value") or match.group(0)
+                if re.search(r"\d", value):
+                    hard_matches.append((value, "id"))
+        for pattern in (SENSITIVE_ID_VALUE_PATTERN, REGISTER_ID_VALUE_PATTERN):
+            for match in pattern.finditer(identifier_text):
+                value = match.groupdict().get("value") or match.group(0)
+                if re.search(r"\d", value):
+                    hard_matches.append((value, "id"))
+
+        return any(not is_safe_value(value, kind) for value, kind in hard_matches)
 
     def _anonymize_filename(self, filepath: Path, profile: AnonymProfile) -> Path:
         """
@@ -2631,6 +3762,7 @@ class DocumentAnonymizer:
             for original_text in category.keys():
                 if len(original_text) >= 2:
                     sensitive_words.append(original_text)
+                    sensitive_words.extend(_spelling_variants(original_text))
 
         # Nach Laenge sortieren (laengste zuerst)
         sensitive_words.sort(key=len, reverse=True)
