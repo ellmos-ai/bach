@@ -101,15 +101,15 @@ def test_gui_consumer_and_kit_pin_bind_same_029_release():
     assert consumer["version"] == "0.2.45"
     assert consumer["source"] == {
         "repository": "open201miles/201miles-universal-gui",
-        "commit": "9a1ad209617407a5ce86434d7eae55c945b8cb2e",
-        "archive_sha256": "394ce542e71a8b2d1b6cee026f63bfeac3a7096c1d68a1c9ba391c1cca33824e",
+        "commit": "7e93d478984aaddee30f54df7db349a805aa327c",
+        "archive_sha256": "cd684d4ffd4e084a45fa52456ed4d3e65e966afb6f2248ed2d1e59994d3c10fc",
         "dist_manifest_schema": "ellmos-system-gui.dist.v1",
     }
     assert kit["verified"] is True  # Identity metadata only; installed bytes are verified separately.
     assert kit["version"] == consumer["version"]
     assert kit["pinned_source_commit"] == consumer["source"]["commit"]
     assert kit["release_archive_sha256"] == consumer["source"]["archive_sha256"]
-    assert kit["release_archive"] == "ellmos-system-gui-0.2.45-9a1ad2096174.zip"
+    assert kit["release_archive"] == "ellmos-system-gui-0.2.45-7e93d478984a.zip"
     assert kit["dist_manifest_schema"] == "ellmos-system-gui.dist.v1"
     assert kit["expected_page_count"] == 52
     assert "installed" not in kit
