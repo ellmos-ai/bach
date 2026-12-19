@@ -1,5 +1,9 @@
 # BACH Changelog
 
+## Unreleased — Förderbericht: Abschluss wartet bis zu 45 Minuten
+
+- `FINISH_MAX_WAIT_DEFAULT` in `system/gui/api/report_provider.py` steigt von 900 auf 2700 Sekunden. Eine erfundene Akte mit 129.000 Zeichen brauchte mit dem lokalen Modell 804 Sekunden, mit einem Korrekturversuch 1273 Sekunden; nach 900 Sekunden meldete der Client „Ausgang unbekannt“, obwohl der Lauf weiterging. Das Warten endet wie bisher, sobald der Lauf abgeschlossen ist. `BACH_REPORT_FINISH_MAX_WAIT_SECONDS` gilt unverändert (30 bis 7200).
+
 ## Unreleased — Berichts-Leser: PDF mit Bildern, Scans, `.doc` ohne antiword
 
 - `BachDocumentReaderPort` (`report_provider_adapter.py`) liest die Textebene eines PDF unverändert und hängt den OCR-Text eingebetteter Bilder an (auch in Form-XObjects). Ein Bild ohne erkennbaren Text (Logo) wird übersprungen. Eine Seite ohne Textebene und ohne extrahierbares Bild wird mit `pdftoppm` (ersatzweise optional PyMuPDF, nur wenn `pdftoppm` fehlt) gerendert und per OCR gelesen. OCR läuft über `tesseract stdin stdout -l deu+eng`, ohne Temp-Dateien. Bilddateien (png, jpg, tif) werden ebenfalls gelesen.
