@@ -301,3 +301,66 @@ def test_queue_time_reduces_foreground_load_budget(foreground, monkeypatch):
         assert seen and 0 < seen[0] < 0.16
         assert result["cleanup_verified"] is True
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("include_enabled", [True, False])
+def test_connector_cold_eligibility_and_warmup_allow_buddha_connector(
+        foreground, monkeypatch, include_enabled):
+    from hub._services.chat import model_sockets
+
+    runtime, backend, _slot, resident, calls, _ = foreground
+    connector_slot = {"id": "buddha_connector", "backend": "ollama", "model": MODEL}
+    if include_enabled:
+        connector_slot["enabled"] = True
+
+    seen_agent_ids = []
+
+    def fake_binding(chat_id, backend_name, model, *, agent_id=None, **_kwargs):
+        seen_agent_ids.append(agent_id)
+        return {
+            "socket_id": f"{backend_name}:{model}",
+            "binding_id": f"{agent_id}->{backend_name}:{model}",
+            "agent_id": agent_id,
+            "backend": backend_name,
+            "model": model,
+            "configuration_version": "v1",
+            "priority": "foreground",
+            "context_tokens": 1024,
+        }
+
+    monkeypatch.setattr(model_sockets, "model_binding_for_call", fake_binding)
+    receipt = asyncio.run(runtime.probe_chat_cold_start(
+        backend, MODEL, chat_id="595767047", slot_reader=lambda: dict(connector_slot)))
+    assert receipt["admitted"] is True
+    assert receipt["capacity_basis"] == "cold_start_monitored"
+    assert runtime.sessions == {}
+    assert "buddha_connector" in seen_agent_ids
+    assert "buddha_chat" not in seen_agent_ids
+
+    runtime.get_session("595767047").system_slot_id = "buddha_connector"
+    result = asyncio.run(runtime.warm_chat_ollama_model(
+        backend, MODEL, chat_id="595767047", slot_reader=lambda: dict(connector_slot)))
+    assert result["state"] == "loaded"
+    assert calls[0][0] == [] and calls[0][1]["think"] is False
+    assert resident["value"] is True
+
+
+@pytest.mark.parametrize("enabled_value", [False, None])
+def test_connector_warmup_rejects_disabled_slot(foreground, enabled_value):
+    runtime, backend, _slot, resident, calls, _ = foreground
+    connector_slot = {
+        "id": "buddha_connector",
+        "backend": "ollama",
+        "model": MODEL,
+        "enabled": enabled_value,
+    }
+    receipt = asyncio.run(runtime.probe_chat_cold_start(
+        backend, MODEL, chat_id="595767047", slot_reader=lambda: dict(connector_slot)))
+    assert receipt.get("admitted") is not True
+    assert receipt.get("state") == "slot_unverified"
+    assert calls == [] and not resident["value"]
+
+    result = asyncio.run(runtime.warm_chat_ollama_model(
+        backend, MODEL, chat_id="595767047", slot_reader=lambda: dict(connector_slot)))
+    assert result["state"] == "capacity_wait"
+    assert calls == [] and not resident["value"]

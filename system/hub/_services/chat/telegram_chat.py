@@ -4784,6 +4784,65 @@ async def _handle_pending_action(chat_id: str, text: str, update: Update) -> boo
 
 # --- Hauptnachrichten-Handler ---
 
+async def _prepare_telegram_model_for_chat(
+    selected_backend,
+    model: str,
+    chat_id: str,
+    update: Update,
+) -> bool:
+    """Run readiness preflight and supervised cold-start warmup before runtime.process."""
+    capacity = await _probe_chat_resource_readiness(selected_backend, model, chat_id=chat_id)
+    load_required = capacity is not None and capacity.get("load_required") is True
+    if capacity is not None and not load_required:
+        await update.message.reply_text(capacity["status"])
+        return False
+    if not load_required:
+        return True
+
+    initial_session = runtime.sessions.get(str(chat_id))
+    warmup_deadline = time.monotonic() + 300.0
+    warmup = await runtime.warm_chat_ollama_model(
+        selected_backend,
+        model,
+        chat_id=chat_id,
+        slot_reader=lambda: _resolve_slot_for_chat(str(chat_id)),
+        deadline=warmup_deadline,
+    )
+    state = warmup.get("state") if isinstance(warmup, dict) else "model_wait"
+    if isinstance(warmup, dict) and type(warmup.get("_deadline")) in (int, float):
+        warmup_deadline = min(warmup_deadline, warmup["_deadline"])
+    if time.monotonic() >= warmup_deadline:
+        state = "warmup_timeout"
+    if state not in {"loaded", "resident"}:
+        await update.message.reply_text(
+            "Buddhas Modellstart hat das Zeitbudget ausgeschöpft. Bitte erneut versuchen."
+            if state == "warmup_timeout"
+            else "Buddha konnte das Modell nicht sicher laden. Bitte erneut versuchen."
+        )
+        return False
+
+    capacity = await _probe_chat_resource_readiness(
+        selected_backend, model, chat_id=chat_id, allow_cold_start=False
+    )
+    current_backend, current_model = _snapshot_chat_backend(chat_id, read_only=True)
+    if (
+        current_backend is not selected_backend
+        or current_model != model
+        or runtime.sessions.get(str(chat_id)) is not initial_session
+    ):
+        await update.message.reply_text("Buddhas Modellbindung hat sich beim Laden geändert.")
+        return False
+    if capacity is not None:
+        await update.message.reply_text(capacity["status"])
+        return False
+    if time.monotonic() >= warmup_deadline:
+        await update.message.reply_text(
+            "Buddhas Modellstart hat das Zeitbudget ausgeschöpft. Bitte erneut versuchen."
+        )
+        return False
+    return True
+
+
 async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _owner_check(update):
         await update.message.reply_text("Zugriff nur für den Owner.")
@@ -4836,13 +4895,17 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 success = False
                 try:
                     set_inferenz_active(True)
-                    answer = await runtime.process(text, chat_id, skip_compute_gate=True)
-                    for i in range(0, len(answer), 4000):
-                        await update.message.reply_text(answer[i:i + 4000])
-                    session = runtime.get_session(chat_id)
-                    if session.voice_output:
-                        await _send_voice_reply(update, answer)
-                    success = True
+                    ready = await _prepare_telegram_model_for_chat(
+                        selected_backend, model, chat_id, update
+                    )
+                    if ready:
+                        answer = await runtime.process(text, chat_id, skip_compute_gate=True)
+                        for i in range(0, len(answer), 4000):
+                            await update.message.reply_text(answer[i:i + 4000])
+                        session = runtime.get_session(chat_id)
+                        if session.voice_output:
+                            await _send_voice_reply(update, answer)
+                        success = True
                 except Exception as e:
                     log.error(f"Chat-Fehler mit Ollama-Fackel: {e}")
                     await update.message.reply_text(f"Fehler: {e}")
@@ -4891,12 +4954,16 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     try:
         if uses_local_compute and _compute_lock_enabled(selected_backend):
             set_inferenz_active(True)
-        answer = await runtime.process(text, chat_id)
-        for i in range(0, len(answer), 4000):
-            await update.message.reply_text(answer[i:i + 4000])
-        session = runtime.get_session(chat_id)
-        if session.voice_output:
-            await _send_voice_reply(update, answer)
+        ready = await _prepare_telegram_model_for_chat(
+            selected_backend, model, chat_id, update
+        )
+        if ready:
+            answer = await runtime.process(text, chat_id)
+            for i in range(0, len(answer), 4000):
+                await update.message.reply_text(answer[i:i + 4000])
+            session = runtime.get_session(chat_id)
+            if session.voice_output:
+                await _send_voice_reply(update, answer)
     except Exception as e:
         log.error(f"Chat-Fehler: {e}")
         await update.message.reply_text(f"Fehler: {e}")
@@ -5363,23 +5430,90 @@ def _control_prompt_response() -> dict:
 
 
 
+def _session_status_priority(chat_id: str, session: Any) -> int | None:
+    """Rank runtime sessions for /api/status; return None for worker sessions."""
+    str_id = str(chat_id or "")
+    if (
+        getattr(session, "worker_slot_reader", None) is not None
+        or getattr(session, "worker_task_binding", None) is not None
+        or getattr(session, "require_task_binding", False) is True
+        or str_id.startswith(("worker-", "idle"))
+        or str_id in ("idle-worker", "buddha_always_on")
+    ):
+        return None
+    slot_id = getattr(session, "system_slot_id", None)
+    if slot_id is not None and slot_id not in ("buddha_chat", "buddha_connector"):
+        return None
+    from hub._services.chat.slots_config import (
+        connector_provider_for_chat,
+        system_slot_chat_id,
+    )
+    sys_id = system_slot_chat_id(str_id)
+    if sys_id is not None and sys_id not in ("buddha_chat", "buddha_connector"):
+        return None
+    if (
+        slot_id == "buddha_chat"
+        or sys_id == "buddha_chat"
+        or str_id in ("gui-web", "api-delegate", "tray-prompt")
+    ):
+        return 0
+    if (
+        slot_id == "buddha_connector"
+        or sys_id == "buddha_connector"
+        or connector_provider_for_chat(str_id) is not None
+    ):
+        return 1
+    return 2
+
+
 def _get_active_session_state():
     try:
-        sessions_copy = list(runtime.sessions.values())
-        if sessions_copy:
-            s = sessions_copy[0]
-            return s.model, s.mode, s.think
+        with _runtime_state_lock:
+            items_copy = list(runtime.sessions.items())
+        best_session = None
+        best_priority = 99
+        for cid, s in items_copy:
+            prio = _session_status_priority(cid, s)
+            if prio is not None and prio < best_priority:
+                best_priority = prio
+                best_session = s
+                if prio == 0:
+                    break
+        if best_session is not None:
+            return best_session.model, best_session.mode, best_session.think
     except Exception:
         pass
+
+    slot_model = ""
+    slot_mode = None
+    slot_think = None
+    try:
+        from hub._services.chat.slots_config import _resolve_path, load_slots_config
+        if _resolve_path().is_file():
+            slots = load_slots_config().get("slots", {})
+            for slot_id in ("buddha_chat", "buddha_connector"):
+                slot = slots.get(slot_id)
+                if isinstance(slot, dict) and slot.get("enabled", True) is True:
+                    slot_model = str(slot.get("model") or "").strip()
+                    if "mode" in slot:
+                        slot_mode = slot["mode"]
+                    if "think" in slot:
+                        slot_think = bool(slot["think"])
+                    if slot_model:
+                        break
+    except Exception:
+        pass
+
     backend_model = ""
     try:
         backend_model = runtime.backend.get_default_model()
     except Exception:
         pass
+    use_slot_defaults = not _global_defaults.get("model") and bool(slot_model)
     return (
-        _global_defaults.get("model") or backend_model or "?",
-        _global_defaults.get("mode", "safe"),
-        _global_defaults.get("think", True),
+        _global_defaults.get("model") or slot_model or backend_model or "?",
+        slot_mode if (use_slot_defaults and slot_mode is not None) else _global_defaults.get("mode", "safe"),
+        slot_think if (use_slot_defaults and slot_think is not None) else _global_defaults.get("think", True),
     )
 
 
@@ -5520,38 +5654,7 @@ def _checked_backend_availability(selected_backend, model: str) -> tuple[bool, s
     return available is True, str(status or "nicht verfügbar")
 
 
-def _chat_resource_readiness(selected_backend, model: str, *, chat_id=None,
-                             allow_cold_start=True) -> dict | None:
-    """Read-only local capacity check; never load a model or queue a turn.
-
-    Backend availability only proves that Ollama has the model. Use the same
-    reserve probe as inference so exact resident model/context credits apply.
-    This is a snapshot: runtime still revalidates all gates before dispatch.
-    """
-    if (not ChatRuntime._uses_local_compute(selected_backend)
-            or str(model).lower().endswith(":cloud")):
-        return None
-    from hub._services.chat.local_resource_reserve import probe
-
-    async def checked_probe():
-        receipt = await probe(selected_backend, model)
-        if (allow_cold_start and chat_id is not None
-                and receipt.get("state") == "waiting_memory_reserve"):
-            eligible = await runtime.probe_chat_cold_start(
-                selected_backend, model, chat_id=chat_id,
-                slot_reader=lambda: _resolve_slot_for_chat(str(chat_id)))
-            if (isinstance(eligible, dict) and eligible.get("admitted") is True
-                    and eligible.get("capacity_basis") == "cold_start_monitored"
-                    and isinstance(eligible.get("cold_start"), dict)):
-                return eligible
-        return receipt
-
-    try:
-        receipt = asyncio.run(asyncio.wait_for(checked_probe(), timeout=5.0))
-        if not isinstance(receipt, dict) or type(receipt.get("admitted")) is not bool:
-            raise ValueError("invalid capacity receipt")
-    except Exception:
-        receipt = {"state": "unknown_resources", "admitted": False, "retryable": True}
+def _format_chat_resource_readiness(receipt: dict) -> dict | None:
     if receipt["admitted"]:
         if receipt.get("capacity_basis") == "cold_start_monitored":
             return {"reserve_state": "cold_start_ready", "readiness_state": "startable",
@@ -5575,6 +5678,55 @@ def _chat_resource_readiness(selected_backend, model: str, *, chat_id=None,
         state = "unknown_resources"
     return {"reserve_state": state, "reason_code": "local_reserve_" + state,
             "retryable": receipt.get("retryable") is True, "status": reasons[state]}
+
+
+async def _probe_chat_resource_readiness(selected_backend, model: str, *, chat_id=None,
+                                         allow_cold_start=True) -> dict | None:
+    """Async read-only local capacity check; safe on an already running event loop."""
+    if (not ChatRuntime._uses_local_compute(selected_backend)
+            or str(model).lower().endswith(":cloud")):
+        return None
+    from hub._services.chat.local_resource_reserve import probe
+
+    async def checked_probe():
+        receipt = await probe(selected_backend, model)
+        if (allow_cold_start and chat_id is not None
+                and receipt.get("state") == "waiting_memory_reserve"):
+            eligible = await runtime.probe_chat_cold_start(
+                selected_backend, model, chat_id=chat_id,
+                slot_reader=lambda: _resolve_slot_for_chat(str(chat_id)))
+            if (isinstance(eligible, dict) and eligible.get("admitted") is True
+                    and eligible.get("capacity_basis") == "cold_start_monitored"
+                    and isinstance(eligible.get("cold_start"), dict)):
+                return eligible
+        return receipt
+
+    try:
+        receipt = await asyncio.wait_for(checked_probe(), timeout=5.0)
+        if not isinstance(receipt, dict) or type(receipt.get("admitted")) is not bool:
+            raise ValueError("invalid capacity receipt")
+    except Exception:
+        receipt = {"state": "unknown_resources", "admitted": False, "retryable": True}
+    return _format_chat_resource_readiness(receipt)
+
+
+def _chat_resource_readiness(selected_backend, model: str, *, chat_id=None,
+                             allow_cold_start=True) -> dict | None:
+    """Read-only local capacity check; never load a model or queue a turn.
+
+    Backend availability only proves that Ollama has the model. Use the same
+    reserve probe as inference so exact resident model/context credits apply.
+    This is a snapshot: runtime still revalidates all gates before dispatch.
+    """
+    if (not ChatRuntime._uses_local_compute(selected_backend)
+            or str(model).lower().endswith(":cloud")):
+        return None
+    try:
+        return asyncio.run(_probe_chat_resource_readiness(
+            selected_backend, model, chat_id=chat_id, allow_cold_start=allow_cold_start))
+    except Exception:
+        return _format_chat_resource_readiness(
+            {"state": "unknown_resources", "admitted": False, "retryable": True})
 
 
 # Reserve states a task worker cannot outwait: it never cold-starts (only Buddha's warmup
