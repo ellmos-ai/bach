@@ -614,6 +614,12 @@ _UMLAUT_AE = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö"
 _UMLAUT_PLAIN = str.maketrans({"ä": "a", "ö": "o", "ü": "u", "Ä": "A", "Ö": "O", "Ü": "U", "ß": "ss"})
 
 
+# Formate, die anonymize_file_with_output an einer Arbeitskopie bearbeitet.
+_WORKING_COPY_SUFFIXES = frozenset(
+    {".docx", ".doc", ".txt", ".md", ".pdf", ".xlsx", ".xls", ".eml", ".msg"}
+)
+
+
 @lru_cache(maxsize=8192)
 def _term_pattern(old: str, *, ignore_case: bool = True) -> "re.Pattern":
     """Fundstellen mit Wortgrenzen, flexiblen Abständen und Beugungsendung."""
@@ -2982,10 +2988,10 @@ class DocumentAnonymizer:
         try:
             text = self.extract_text_from_file_strict(filepath)
         except Exception:
-            if Path(filepath).suffix.lower() in (".doc", ".msg"):
-                # Legacy binary inputs are copied into the output location by
-                # callers before this pre-scan. If extraction fails here, do
-                # not leave that unanonymized copy behind.
+            # Callers copy the input into the output location before this
+            # pre-scan. Whatever the format, an unreadable working copy is
+            # still unanonymized and must not stay behind (None = no output).
+            if Path(filepath).suffix.lower() in _WORKING_COPY_SUFFIXES:
                 Path(filepath).unlink(missing_ok=True)
             return False, 0, None
         scanned = self.scan_text_for_sensitive_data(
@@ -3603,8 +3609,15 @@ class DocumentAnonymizer:
     def _has_unmasked_sensitive_findings(text: str, profile: AnonymProfile) -> bool:
         """Strict output gate: mapped identities and hard identifiers only."""
         normalized_text = unicodedata.normalize("NFC", text)
+        # A replacement that equals a mapped original (e.g. an identity mapping)
+        # is still the real value and never counts as a safe output.
+        originals = {
+            re.sub(r"\s+", "", key).casefold()
+            for mapping in profile.mappings.values() for key in mapping if key
+        }
         mapped_outputs = [
-            value for mapping in profile.mappings.values() for value in mapping.values() if value
+            value for mapping in profile.mappings.values() for value in mapping.values()
+            if value and re.sub(r"\s+", "", value).casefold() not in originals
         ]
         whitelist = profile.whitelist or []
 

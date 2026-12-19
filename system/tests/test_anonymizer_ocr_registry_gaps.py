@@ -458,6 +458,27 @@ def test_shared_postscan_rejects_residuals_for_output_formats(tmp_path, suffix):
     assert not success and output is None and not path.exists()
 
 
+@pytest.mark.parametrize("suffix", [".docx", ".pdf", ".xlsx"])
+def test_unreadable_working_copy_is_removed(tmp_path, suffix):
+    path = tmp_path / ("synthetisch-defekt" + suffix)
+    path.write_bytes(b"Lena Beispiel, kein gueltiges Dokument")
+    profile = anonymizer.AnonymProfile("K_TEST", "Lena Beispiel", "15.03.2016", mappings={})
+
+    success, _count, output = anonymizer.DocumentAnonymizer().anonymize_file_with_output(str(path), profile)
+
+    assert not success and output is None and not path.exists()
+
+
+def test_unsupported_input_is_left_untouched(tmp_path):
+    path = tmp_path / "synthetisch.bin"
+    path.write_bytes(b"synthetisch")
+    profile = anonymizer.AnonymProfile("K_TEST", "Lena Beispiel", "15.03.2016", mappings={})
+
+    success, _count, output = anonymizer.DocumentAnonymizer().anonymize_file_with_output(str(path), profile)
+
+    assert not success and output is None and path.exists()
+
+
 def test_temp_profile_maps_new_categories_from_all_files_independent_of_order(tmp_path, monkeypatch):
     monkeypatch.setattr(anonymizer, "detect_person_names_ner", lambda text, whitelist=None: [])
     monkeypatch.setattr(anonymizer, "ner_ready", lambda: (True, ""))
