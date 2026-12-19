@@ -1835,11 +1835,13 @@ def _bound_worker_prompt(binding, prompt):
     content = {key: snapshot[key] for key in fields if key in snapshot}
     if completion_contract is not None:
         content["completion_contract"] = completion_contract
+    max_result_chars = 3000
     result_limit = snapshot.get("result_max_chars")
     if result_limit is not None:
-        if type(result_limit) is not int or not 1 <= result_limit <= 3000:
+        if type(result_limit) is not int or not 1 <= result_limit <= max_result_chars:
             raise RuntimeError("Task-Ausgabelimit kann nicht bestätigt werden")
         content["result_max_chars"] = result_limit
+        max_result_chars = result_limit
     split_count = snapshot.get("needs_split", 0)
     if split_count is None:
         split_count = 0
@@ -1893,6 +1895,9 @@ def _bound_worker_prompt(binding, prompt):
              "nur ab, wenn die Pflichtarbeit vollständig erledigt und geprüft ist. Bei Teilstand gib "
              "task_manage(action='submit_result', task_id=<ID>, result='<bisheriger Stand>', complete=false) ab: "
              "Der Teilstand wird in der Task gespeichert, sie bleibt offen; Teilstand gehört nicht in Review. "
+             f"Plane für result höchstens {min(2800, max_result_chars)} Zeichen ein. "
+             "Die verbindliche Obergrenze für vollständige Ergebnisse und Teilstände beträgt "
+             f"{max_result_chars} Zeichen. Der Controller ergänzt die bestätigte Laufgeneration automatisch. "
              "Für einfache Tasks ohne vorgegebenen Vertrag genügt ein konkreter Ergebnistext "
              "als ausdrückliche Fertigmeldung. Nenne die tatsächlich erledigte Arbeit und Prüfung; "
              "behaupte keine ungeprüfte Vollständigkeit. Ein Ergebnistext mit offener Pflichtarbeit "

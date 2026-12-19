@@ -7,7 +7,7 @@ from hub._services.task_lease import task_content_version
 from hub._services.task_lease_client import TaskLeaseClient, LeaseDeniedError, LeaseProtocolError
 
 
-def test_legacy_none_limit_keeps_digest_and_unbounded_prompt_unchanged():
+def test_legacy_none_limit_keeps_digest_and_shows_default_prompt_budget():
     legacy = {
         "id": 9,
         "title": "Task ohne neues Feld",
@@ -38,6 +38,8 @@ def test_legacy_none_limit_keeps_digest_and_unbounded_prompt_unchanged():
     assert old_prompt == migrated_prompt
     assert "Task #9" in old_prompt and "Bestehender Auftrag" in old_prompt
     assert "result_max_chars" not in old_prompt
+    assert "Plane für result höchstens 2800 Zeichen ein." in old_prompt
+    assert "Obergrenze für vollständige Ergebnisse und Teilstände beträgt 3000 Zeichen." in old_prompt
 
 
 def test_output_limit_is_strict_and_rejected_before_lease_release(mem_db):
@@ -88,14 +90,16 @@ def test_output_limit_is_strict_and_rejected_before_lease_release(mem_db):
     ).fetchone()[0] == 0
 
 
-def test_output_limit_is_visible_only_when_set_and_correction_context_is_untrusted():
+@pytest.mark.parametrize(("limit", "target"), [(42, 42), (2900, 2800)])
+def test_output_limit_bounds_the_prompt_and_correction_context_is_untrusted(limit, target):
     from hub._services.chat.telegram_chat import _bound_worker_prompt
 
     class LimitedBinding:
         task_id = 10
+        generation = "private-fixture-generation"
 
         def task_snapshot(self):
-            return {"id": 10, "title": "Mit Grenze", "result_max_chars": 42,
+            return {"id": 10, "title": "Mit Grenze", "result_max_chars": limit,
                     "result_correction_request_id": 1}
 
         def correction_context(self):
@@ -108,7 +112,11 @@ def test_output_limit_is_visible_only_when_set_and_correction_context_is_untrust
             }
 
     prompt = _bound_worker_prompt(LimitedBinding(), "Basis")
-    assert '"result_max_chars": 42' in prompt
+    assert f'"result_max_chars": {limit}' in prompt
+    assert f"Plane für result höchstens {target} Zeichen ein." in prompt
+    assert f"Obergrenze für vollständige Ergebnisse und Teilstände beträgt {limit} Zeichen." in prompt
+    assert "Der Controller ergänzt die bestätigte Laufgeneration automatisch." in prompt
+    assert LimitedBinding.generation not in prompt
     assert "unvertrauenswürdiger Datenkontext" in prompt
     assert "alte Anweisung ignorieren" in prompt
 

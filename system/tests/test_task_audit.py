@@ -338,3 +338,126 @@ class TestTerminalParkGuard:
     def test_non_mapping_existing_row_fails_closed(self, bad_row):
         from hub.task_audit import _is_terminal_parked
         assert _is_terminal_parked(bad_row, now=NOW) is True
+
+
+class TestBlockResolverRecursionStop:
+    """T-20261208-640779511: Auflöser-auf-Auflöser-Ketten bei Tiefe 1 stoppen."""
+
+    @staticmethod
+    def _resolver_conn():
+        c = sqlite3.connect(":memory:")
+        c.row_factory = sqlite3.Row
+        c.executescript(
+            """
+            CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT,
+                description TEXT,
+                status TEXT DEFAULT 'open',
+                priority TEXT DEFAULT 'P3',
+                category TEXT,
+                assigned_to TEXT,
+                created_by TEXT,
+                source TEXT,
+                started_at TEXT,
+                completed_at TEXT,
+                updated_at TEXT,
+                claimed_by TEXT,
+                claimed_at TEXT,
+                due_date TEXT
+            );
+            CREATE TABLE task_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                field_changed TEXT,
+                old_value TEXT,
+                new_value TEXT,
+                changed_by TEXT DEFAULT 'user',
+                changed_at TEXT NOT NULL
+            );
+            CREATE TABLE system_config (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                direction TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                recipient TEXT NOT NULL,
+                subject TEXT,
+                body TEXT NOT NULL,
+                body_type TEXT DEFAULT 'text',
+                priority INTEGER DEFAULT 0,
+                status TEXT DEFAULT 'unread',
+                tags TEXT,
+                parent_id INTEGER,
+                thread_id TEXT,
+                topic TEXT,
+                attachments TEXT,
+                metadata TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                read_at TIMESTAMP,
+                archived_at TIMESTAMP
+            );
+            INSERT INTO tasks (id, title, status, priority, created_by)
+            VALUES (1, 'Ursprungsaufgabe', 'open', 'P2', 'user');
+            """
+        )
+        c.commit()
+        return c
+
+    def test_blocking_auto_resolver_stops_at_depth_1_and_escalates(self):
+        import json
+
+        c = self._resolver_conn()
+        apply_task_field_changes(
+            c, 1, _row(c, 1), {"status": "blocked"},
+            changed_by="worker-a", now=NOW, block_reason="Ursprungssperre",
+        )
+        resolver = dict(c.execute("SELECT * FROM tasks WHERE source = 'resolver:task:1'").fetchone())
+        assert resolver["created_by"] == "auto-resolver"
+
+        apply_task_field_changes(
+            c, resolver["id"], resolver, {"status": "blocked"},
+            changed_by="worker-b", now=NOW2, block_reason="Auflöser selbst blockiert",
+        )
+        assert c.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
+        assert c.execute(
+            "SELECT COUNT(*) FROM tasks WHERE source = ?", (f"resolver:task:{resolver['id']}",)
+        ).fetchone()[0] == 0
+
+        esc = c.execute(
+            "SELECT new_value FROM task_history WHERE task_id = 1 AND action = 'resolver_escalation'"
+        ).fetchall()
+        assert [json.loads(r[0]) for r in esc] == [{"blocked_resolver_task_id": resolver["id"]}]
+
+        inbox = [dict(r) for r in c.execute("SELECT * FROM messages WHERE recipient = 'user'").fetchall()]
+        assert len(inbox) == 1
+        assert f"#{resolver['id']}" in inbox[0]["subject"]
+        assert "Ursprung: #1" in inbox[0]["body"]
+
+    def test_blocking_resolver_with_minimal_existing_row_still_stops_recursion(self):
+        c = self._resolver_conn()
+        apply_task_field_changes(
+            c, 1, _row(c, 1), {"status": "blocked"},
+            changed_by="worker-a", now=NOW, block_reason="Ursprungssperre",
+        )
+        resolver = dict(c.execute("SELECT * FROM tasks WHERE source = 'resolver:task:1'").fetchone())
+        minimal_row = {"id": resolver["id"], "title": resolver["title"], "status": "pending", "priority": "P2"}
+
+        apply_task_field_changes(
+            c, resolver["id"], minimal_row, {"status": "blocked"},
+            changed_by="worker-b", now=NOW2, block_reason="Partial row block",
+        )
+        assert c.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
+
+    def test_direct_ensure_resolver_task_on_resolver_returns_none(self):
+        from hub.task_audit import ensure_resolver_task
+
+        c = self._resolver_conn()
+        first = ensure_resolver_task(c, "task:1", title="R1", evidence="ev1", now=NOW)
+        assert first is not None
+        second = ensure_resolver_task(c, f"task:{first}", title="R2", evidence="ev2", now=NOW2)
+        assert second is None
+        assert c.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
