@@ -709,6 +709,7 @@ class _TaskProxy(_DBBackedProxy):
 
     def _row_to_task(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         task_data = dict(row)
+        task_data.pop("claim_history_incarnation", None)
         task_data["partner"] = task_data.get("assigned_to") or task_data.get("delegated_to") or ""
         task_data["is_blocked_by_dep"] = self._is_blocked_by_dependency(
             conn,
