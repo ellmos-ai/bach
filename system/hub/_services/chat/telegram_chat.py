@@ -1612,8 +1612,7 @@ def _prepare_bound_task_scope(binding, slot):
         allowed_repositories = worker_selection_policy(slot)["allowed_repositories"]
         if is_verified_result_only_task(binding.task_snapshot(), slot, allowed_repositories):
             binding.assert_active()
-            record = getattr(binding._client, "_record_result_only_preflight", None)
-            if not callable(record) or record(binding, slot, allowed_repositories) is not True:
+            if not binding.record_result_only_preflight(slot, allowed_repositories):
                 raise RuntimeError("result_only_preflight_unavailable")
             binding.assert_active()
             return

@@ -110,7 +110,7 @@ def _completion_reserve_tools(tools, binding):
         narrowed = copy.deepcopy(tool)
         action = narrowed.get("function", {}).get("parameters", {}).get("properties", {}).get("action")
         if isinstance(action, dict):
-            action["enum"] = actions
+            action["enum"] = [name for name in actions if name in action.get("enum", actions)]
         result.append(narrowed)
     return result
 
@@ -2575,7 +2575,7 @@ class ChatRuntime(_ModuleChatRuntime):
         """Build the request schema from the already-refreshed bound session."""
         if enabled is not True or session.allow_tools is not True:
             return []
-        tools = self._granted_worker_tools(session, backend)
+        tools = self._granted_worker_tools(session, backend, completion_reserve=completion_reserve)
         if completion_reserve:
             return _deterministic_tools(_completion_reserve_tools(tools, session.worker_task_binding))
         grants = _effective_tool_grants(session)
@@ -2583,7 +2583,7 @@ class ChatRuntime(_ModuleChatRuntime):
             return _deterministic_tools(on_demand_tools(tools, getattr(session, "requested_tool_groups", ())))
         return _deterministic_tools(tools)
 
-    def _granted_worker_tools(self, session, backend) -> list[dict]:
+    def _granted_worker_tools(self, session, backend, *, completion_reserve=False) -> list[dict]:
         """Every tool the bound session's live mode and allowed_tools grant."""
         default_model = getattr(backend, "get_default_model", None)
         if not callable(default_model):
@@ -2596,7 +2596,7 @@ class ChatRuntime(_ModuleChatRuntime):
             allowed_tools=_effective_tool_grants(session),
             agent_operations=self.agent_operations,
         )
-        tools = provider.get_tools(session.mode)
+        tools = provider.get_tools(session.mode, result_only_submission=completion_reserve)
         if _effective_tool_grants(session) is None:
             # Without explicit grants every write is refused (require_write_grant);
             # offering those tools anyway made Buddha file 199 "Rest:" tasks (PB-1).

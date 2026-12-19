@@ -1576,6 +1576,45 @@ def _review_task_tools(tools, binding):
     return tools
 
 
+def _result_only_task_tools(tools, task, *, submission_only):
+    """Advertise the result-only lane using the existing task_manage tool."""
+    task_id = task["id"]
+    limit = task.get("result_max_chars")
+    if limit is None:
+        limit = 3000
+    actions = ["submit_result"] if submission_only else ["submit_result", "detail", "list"]
+    submit_fields = ["action", "task_id", "result", "complete"]
+    schema = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": actions},
+            "task_id": {"type": "integer", "enum": [task_id]},
+            "result": {"type": "string", "minLength": 1, "maxLength": limit, "pattern": r"\S",
+                       "description": "Für submit_result: der fachliche Ergebnistext, bei Bedarf als Markdown."},
+            "complete": {"type": "boolean",
+                         "description": "Für submit_result: true reicht das fertige Ergebnis zur Review ein; "
+                                        "false gibt einen Teilstand zurück."},
+        },
+        "required": submit_fields if submission_only else ["action"],
+        "additionalProperties": False,
+    }
+    if not submission_only:
+        schema["oneOf"] = [
+            {"properties": {"action": {"enum": ["submit_result"]}}, "required": submit_fields},
+            {"properties": {"action": {"enum": ["detail"]}}, "required": ["task_id"],
+             "not": {"anyOf": [{"required": ["result"]}, {"required": ["complete"]}]}},
+            {"properties": {"action": {"enum": ["list"]}},
+             "not": {"anyOf": [{"required": [field]} for field in submit_fields[1:]]}},
+        ]
+    return [
+        {**tool, "function": {**tool["function"], "parameters": schema,
+                             "description": f"Ergebnis für die gebundene Task {task_id} einreichen. "
+                                            "Bei submit_result task_id, result und das Boolean-Feld complete angeben."}}
+        if tool["function"]["name"] == "task_manage" else tool
+        for tool in tools
+    ]
+
+
 def _tool_policy_denial(reason: str, text: str) -> ToolErrorText:
     """Return an explicit finite policy denial; never infer from text."""
     return ToolErrorText(text, code="tool_policy_denied", reason=reason)
@@ -3232,7 +3271,7 @@ class BachToolProvider:
         self._allowed_tools = None if effective is None else frozenset(effective)
         self._agent_operations = agent_operations
 
-    def get_tools(self, mode) -> list[dict]:
+    def get_tools(self, mode, *, result_only_submission=False) -> list[dict]:
         if self._guard is not None:
             try:
                 self._guard()
@@ -3240,14 +3279,20 @@ class BachToolProvider:
                 return []
         if self._require_task_binding and self._worker_task_binding is None:
             return []
-        if self._worker_task_binding is not None:
+        binding = self._worker_task_binding
+        result_task = None
+        if binding is not None:
             try:
-                self._worker_task_binding.assert_active()
+                binding.assert_active()
+                if isinstance(binding, WorkerLeaseBinding):
+                    result_task = binding.result_only_submission_task()
             except Exception:
                 return []
         m = self._mode(mode)
-        tools = tools_for_mode(m, bound_worker=self._worker_task_binding is not None)
-        tools = _review_task_tools(tools, self._worker_task_binding)
+        tools = tools_for_mode(m, bound_worker=binding is not None)
+        tools = _review_task_tools(tools, binding)
+        if result_task is not None:
+            tools = _result_only_task_tools(tools, result_task, submission_only=result_only_submission)
         if self._allowed_tools is None:
             return tools
         filtered = [tool for tool in tools if tool["function"]["name"] in self._allowed_tools]
