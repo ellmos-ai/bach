@@ -468,10 +468,16 @@ def _assert_no_identity_terms(terms, *parts, birth_date: str = "", case_parts=()
         return {m.group(0) for m in pattern.finditer(value)
                 if not any(start <= m.start() and m.end() <= end for start, end in spans)}
 
-    if keys:
-        pattern = re.compile(r"(?<!\w)(?:" + "|".join(_anon.not_inside_range(k) + re.escape(k) for k in keys) + r")"
-                             + _anon.INFLECTION_SUFFIX + r"?(?!\w)")
-        hits = find(pattern, text)
+    # Namen mit zwei Buchstaben zuletzt und ohne die Stellen, an denen sie nur ein Wort sind ("an", "li.").
+    short = [t.strip() for t in terms if t and len(t.strip()) <= 2]
+    reduced = text
+    for term in short:
+        reduced = _anon._without_short_words(reduced, term)
+    for group, value in (([k for k in keys if len(k) > 2], text), ([k for k in keys if len(k) <= 2], reduced)):
+        if group:
+            hits |= find(re.compile(
+                r"(?<!\w)(?:" + "|".join(_anon.not_inside_range(k) + re.escape(k) for k in group) + r")"
+                + _anon.INFLECTION_SUFFIX + r"?(?!\w)"), value)
     stems = [k for k in keys if len(k) >= 5 and k.isalpha()]
     if stems and case_text:
         prefix = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, stems)) + r")\w*")

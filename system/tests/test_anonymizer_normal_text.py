@@ -295,13 +295,34 @@ def test_lowercase_everyday_word_does_not_discard_the_file(direct, workflow, tex
     assert session.warnings == []
 
 
+@pytest.mark.parametrize("name, text, kept", [
+    ("An Nguyen", "An geht an die Tafel. Frau Nguyen holt An ab.", "geht an die Tafel"),
+    ("Li Wagner", "Li nutzt die li. Hand. Familie Wagner kommt.", "die li. Hand"),
+    ("Jo Da Silva", "Das ist Jos Heft. Als er da war, las Jo das Buch. Frau Da Silva kommt.", "das Buch"),
+])
+def test_two_letter_client_name_does_not_block_the_case(workflow, name, text, kept):
+    service, session = workflow({"Protokoll_2025.txt": text}, name=name, parents=())
+    _prompt(service, session)
+    masked = session.bundle.core_text + session.bundle.stufe2_text
+    assert kept in masked and not set(name.split()) & set(masked.replace(".", " ").split())
+    assert session.warnings == [] and text in service._deanonymize_text(masked, session.profile)
+
+
+@pytest.mark.parametrize("leftover", ["bo li kam", "herr li kam", "Li kam", "LI kam", "li@praxis.example"])
+def test_two_letter_name_still_stops_the_prompt(leftover):
+    with pytest.raises(rws.PromptPrivacyError):
+        rws._assert_no_identity_terms(["Bo Li", "Bo", "Li"], "Gestern: " + leftover)
+    rws._assert_no_identity_terms(["Bo Li", "Bo", "Li"], "Die li. Hand ist li. schwächer.")
+
+
 @pytest.mark.parametrize("leftover", [
+    "herr li kam", "Li kam", "li@praxis.example",
     "frau kurz kam", "familie kurz kam", "KURZ kam", "Kurz kam", "kurz@praxis.example", "sandra kam",
     "jonas leonhardt kam", "leonhardt kam",
 ])
 def test_names_still_stop_the_file_gate(leftover):
     profile = anonymizer.AnonymProfile("K_TEST", "Paul Hartmann", "15.03.2016", mappings={"names": {
-        "Jonas Leonhardt": "Paul Hartmann", "Jonas": "Paul", "Leonhardt": "Hartmann",
+        "Jonas Leonhardt": "Paul Hartmann", "Jonas": "Paul", "Leonhardt": "Hartmann", "Li": "Mila",
         "Kurz": "[PERSON_001_ANON]", "Frau Kurz": "[PERSON_002_ANON]", "Sandra": "Person003",
     }})
     gate = anonymizer.DocumentAnonymizer._has_unmasked_sensitive_findings

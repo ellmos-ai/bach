@@ -680,6 +680,10 @@ def not_inside_range(term: str) -> str:
     return r"(?<!\d[–,;.-])(?<!\d bis )" if re.match(r"(?i)\d{1,3}\s*(?:Jahr|Monat)", term) else ""
 
 
+# Wörter, die aussehen wie ein gebeugter Name mit zwei Buchstaben ("Al" + "s", "Da" + "s", "De" + "n").
+_SHORT_WORDS = r"(?<![^\W_])(?i:als|ans|bin|bis|das|den|des|din|ein|eis|hin|ihn|ins|man|obs|ums|uns|von|was|wen)(?![^\W_])"
+
+
 @lru_cache(maxsize=8192)
 def _term_pattern(old: str, *, ignore_case: bool = True) -> "re.Pattern":
     """Fundstellen mit Wortgrenzen, flexiblen Abständen und Beugungsendung."""
@@ -689,6 +693,8 @@ def _term_pattern(old: str, *, ignore_case: bool = True) -> "re.Pattern":
     left = not_inside_range(value) + (r"(?<![^\W_])" if re.match(r"\w", value[0]) else "")
     right = r"(?![^\W_])" if re.match(r"\w", value[-1]) else ""
     sfx = f"(?P<sfx>{INFLECTION_SUFFIX})?" if value[-1].isalpha() and len(value) >= 3 else "(?P<sfx>)"
+    if len(value) == 2 and value.isalpha():
+        left, sfx = left + f"(?!{_SHORT_WORDS})", "(?P<sfx>s)?"
     body = r"([\s_]+)".join(re.escape(part) for part in re.split(r"\s+", value))
     return re.compile(left + body + sfx + right, re.IGNORECASE if ignore_case else 0)
 
@@ -2231,30 +2237,43 @@ def _extract_msg_text(filepath: str) -> str:
     return "\n".join(lines)
 
 
-def _is_everyday_word(match: "re.Match", term: str, profile: "AnonymProfile") -> bool:
-    """True, wenn ein klein geschriebener Treffer ein Alltagswort und nicht der Name eines Dritten ist.
-
-    "Frau Kurz hat kurz angerufen": Namen von Dritten werden in ihrer Schreibweise ersetzt, "kurz" bleibt. Das gilt
-    nur für einzelne, freistehende Wörter. Vornamen, klein geschriebene Anreden davor ("familie kurz"),
-    Mail-/Dateinamen und alle Namen des Falls (Klient, Eltern) zählen weiter als Fund.
-    """
-    word = match.group(0)
-    if not word.islower() or not term.isalpha():
-        return False
-    replacement = profile.mappings.get("names", {}).get(term, "")
-    if not re.fullmatch(r"\[PERSON_\d+_ANON\]|(?i:person)\d{3,}", replacement):
+def _is_plain_lowercase_word(match: "re.Match", term: str) -> bool:
+    """True, wenn der Treffer ein freistehendes, klein geschriebenes Wort ohne Anrede oder Vornamen davor ist."""
+    if not match.group(0).islower() or not term.isalpha():
         return False
     before, after = match.string[:match.start()], match.string[match.end():]
     if re.search(r"[@_/\\]$|\w[.-]$", before[-2:]) or re.match(r"[@_/\\]|[.-]\w", after[:2]):
         return False
-    first_names = DEUTSCHE_VORNAMEN_M | DEUTSCHE_VORNAMEN_W
     previous = re.search(r"([^\W\d_]+\.?)\s+$", before[-40:])
-    if term.casefold() in first_names or (previous and previous.group(1) in first_names | {
-            "frau", "herr", "herrn", "fr.", "hr.", "dr.", "prof.", "familie", "fam."}):
+    return not previous or previous.group(1) not in DEUTSCHE_VORNAMEN_M | DEUTSCHE_VORNAMEN_W | {
+        "frau", "herr", "herrn", "fr.", "hr.", "dr.", "prof.", "familie", "fam."}
+
+
+def _without_short_words(text: str, term: str) -> str:
+    """Text ohne die Stellen, an denen ein Zwei-Buchstaben-Name nur ein Wort ist ("an der Tafel", "li. Hand")."""
+    return _term_pattern(term).sub(
+        lambda m: " " if _is_plain_lowercase_word(m, term) else m.group(0), re.sub(_SHORT_WORDS, " ", text))
+
+
+def _is_everyday_word(match: "re.Match", term: str, profile: "AnonymProfile") -> bool:
+    """True, wenn ein klein geschriebener Treffer ein Alltagswort und kein Name ist.
+
+    "Frau Kurz hat kurz angerufen": Namen von Dritten werden in ihrer Schreibweise ersetzt, "kurz" bleibt. Das gilt
+    nur für einzelne, freistehende Wörter. Vornamen, klein geschriebene Anreden davor ("familie kurz"),
+    Mail-/Dateinamen und alle Namen des Falls (Klient, Eltern) zählen weiter als Fund. Ausnahme: Namen mit zwei
+    Buchstaben ("An Nguyen", "Li Wagner"), sonst sperrt jedes "an der Tafel" und "li. Hand" den ganzen Fall.
+    """
+    if not _is_plain_lowercase_word(match, term):
+        return False
+    if len(term) <= 2:
+        return True
+    replacement = profile.mappings.get("names", {}).get(term, "")
+    if (not re.fullmatch(r"\[PERSON_\d+_ANON\]|(?i:person)\d{3,}", replacement)
+            or term.casefold() in DEUTSCHE_VORNAMEN_M | DEUTSCHE_VORNAMEN_W):
         return False
     # Ein Wort, das auch das geladene deutsche Modell nicht kennt ("tannhäuser"), ist kein Alltagswort.
     nlp = _spacy_model_cache.get("de_core_news_lg")
-    return nlp is None or nlp.vocab.has_vector(word)
+    return nlp is None or nlp.vocab.has_vector(match.group(0))
 
 
 # Eingesetzte Platzhalter: "[BERUF_ANGEHOERIGE_001_ANON]", im Workflow auch "BEGRIFF_01" und "KENNUNG_01"
