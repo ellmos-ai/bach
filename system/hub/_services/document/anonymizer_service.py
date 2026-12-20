@@ -76,12 +76,12 @@ try:
 except ImportError:
     DOCX_AVAILABLE = False
 
-# PDF-Verarbeitung (PyMuPDF)
+# PDF-Text (pypdf, MIT; PyMuPDF ist nur optional und fehlt in der laufenden Installation)
 try:
-    import fitz
-    FITZ_AVAILABLE = True
+    from pypdf import PdfReader
+    PDF_AVAILABLE = True
 except ImportError:
-    FITZ_AVAILABLE = False
+    PDF_AVAILABLE = False
 
 # Excel-Verarbeitung (openpyxl)
 try:
@@ -2620,6 +2620,23 @@ def _docx_paragraph_text(paragraph) -> str:
 _LINE_END_HYPHEN = re.compile(r"(?<=[a-zäöüß])[-\u00ad] ?\n(?=[a-zäöüß])(?!(?:und|oder|bzw|sowie|bis)\b)")
 
 
+def _extract_pdf_text(path: Path) -> str:
+    """Seitentext und die eingetragenen Werte eines Formulars, die nicht zum Seitentext gehören."""
+    with path.open("rb") as handle:
+        reader = PdfReader(handle)
+        parts = []
+        for page in reader.pages:
+            page_text = page.extract_text() or ""
+            if not page_text.strip() and len(page.images):
+                raise ValueError("PDF enthält eine Bildseite ohne Textebene")
+            parts.append(_LINE_END_HYPHEN.sub("", page_text))
+        for name, field in (reader.get_fields() or {}).items():
+            value = str(field.value or "").lstrip("/").strip()
+            if value and value != "Off":
+                parts.append(f"{name}: {value}")
+    return "\n".join(parts)
+
+
 def _phone_number_as_text(value):
     """Excel speichert 07461 12345 oft als Zahl 746112345: ab neun Stellen wieder als Nummer lesen."""
     if isinstance(value, float) and value.is_integer():
@@ -3078,6 +3095,7 @@ class DocumentAnonymizer:
             ("Bildseite", "enthält eine Bildseite ohne Text, z. B. einen Scan"),
             ("extrahierbaren Text", "enthält keinen lesbaren Text"),
             ("nicht verfügbar", "das Leseprogramm für dieses Format fehlt"),
+            ("not been decrypted", "mit einem Passwort geschützt"),
         ):
             if marker in detail:
                 return reason
@@ -3111,19 +3129,9 @@ class DocumentAnonymizer:
                     text = path.read_text(encoding="latin-1")
 
             elif suffix == ".pdf":
-                if not FITZ_AVAILABLE:
-                    raise RuntimeError("PyMuPDF ist nicht verfügbar")
-                doc = fitz.open(str(path))
-                try:
-                    extracted_pages = []
-                    for page in doc:
-                        page_text = _LINE_END_HYPHEN.sub("", page.get_text())
-                        if page.get_images(full=True) and not page_text.strip():
-                            raise ValueError("PDF enthält eine Bildseite ohne Textebene")
-                        extracted_pages.append(page_text)
-                    text = "\n".join(extracted_pages)
-                finally:
-                    doc.close()
+                if not PDF_AVAILABLE:
+                    raise RuntimeError("pypdf ist nicht verfügbar")
+                text = _extract_pdf_text(path)
 
             elif suffix in (".xlsx", ".xls"):
                 if not EXCEL_AVAILABLE:

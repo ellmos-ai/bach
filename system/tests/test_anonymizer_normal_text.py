@@ -531,22 +531,40 @@ def _noted_workbook(path):
     book.save(path)
 
 
-def _hyphenated_pdf(path):
-    doc = pytest.importorskip("fitz").open()
-    page = doc.new_page()
-    for y, line in ((72, "Ben Wendlinger lacht. Frau Wend-"), (86, "linger berichtete vom Eltern-"), (100, "und Kindgespräch.")):
-        page.insert_text((72, y), line)
-    page.add_text_annot((300, 72), "Petra Wendlinger anrufen")
-    doc.set_metadata({"title": "Bericht Ben Wendlinger"})
-    doc.save(str(path))
-    doc.close()
+def _hyphenated_pdf(path, password=None):
+    """Zwei Silbentrennungen, ein ausgefülltes Formularfeld und Dokumenteigenschaften; ohne PyMuPDF gebaut."""
+    from pypdf import PdfWriter
+    from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, TextStringObject
+    name = NameObject
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=595, height=842)
+    content = DecodedStreamObject()
+    lines = ("Ben Wendlinger lacht. Frau Wend-", "linger berichtete vom Eltern-", "und Kindgespräch.")
+    content.set_data(("BT /F1 11 Tf 72 770 Td 14 TL " + " ".join(f"({line}) Tj T*" for line in lines) + " ET").encode("cp1252"))
+    font = DictionaryObject({name("/Type"): name("/Font"), name("/Subtype"): name("/Type1"),
+                             name("/BaseFont"): name("/Helvetica"), name("/Encoding"): name("/WinAnsiEncoding")})
+    page[name("/Resources")] = DictionaryObject({name("/Font"): DictionaryObject({name("/F1"): font})})
+    page[name("/Contents")] = writer._add_object(content)
+    field = writer._add_object(DictionaryObject({
+        name("/FT"): name("/Tx"), name("/T"): TextStringObject("Mutter"), name("/V"): TextStringObject("Petra Wendlinger")}))
+    writer._root_object[name("/AcroForm")] = DictionaryObject({name("/Fields"): ArrayObject([field])})
+    writer.add_metadata({"/Title": "Bericht Ben Wendlinger"})
+    if password:
+        writer.encrypt(password)
+    writer.write(str(path))
+
+
+def test_pdf_with_a_password_is_named_as_such(tmp_path):
+    _hyphenated_pdf(tmp_path / "Bericht.pdf", password="geheim")
+    assert anonymizer.DocumentAnonymizer().unreadable_reason(tmp_path / "Bericht.pdf") == "mit einem Passwort geschützt"
 
 
 @pytest.mark.parametrize("filename, write, expected", [
     ("Hilfeplan_2025.docx", _nested_word, ["{petra} in der Tabelle", "Frau {last} im Formularfeld",
                                            "Frau {last} eingefügt", "Frau {last} geteilt"]),
     ("Kontakte_2025.xlsx", _noted_workbook, ["{petra} in der Tabelle | 030/"]),
-    ("Arztbericht_2025.pdf", _hyphenated_pdf, ["{ben} lacht. Frau {last} berichtete vom Eltern-\nund Kindgespräch."]),
+    ("Arztbericht_2025.pdf", _hyphenated_pdf, ["{ben} lacht. Frau {last} berichtete vom Eltern-\nund Kindgespräch.",
+                                               "Mutter: {petra}"]),
 ])
 def test_every_place_with_text_reaches_the_prompt_under_its_cover_name(workflow, filename, write, expected):
     service, session = workflow({filename: write})
