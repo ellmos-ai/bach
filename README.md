@@ -4,6 +4,8 @@
 
 > The stream that unites everything.
 
+> **Legacy status:** BACH is frozen as the legacy system mile200 and only receives fixes. New development happens in [open201miles/mile201](https://github.com/open201miles/mile201), the local runtime host of the open201miles ecosystem.
+
 [![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![Version](https://img.shields.io/badge/Version-v3.15.0-orange)](CHANGELOG.md)
