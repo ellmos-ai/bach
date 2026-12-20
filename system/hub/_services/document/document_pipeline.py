@@ -807,12 +807,22 @@ class DocumentPipeline:
         """Extrahiert Text aus Word-Dokument (.docx)."""
         try:
             from docx import Document
+            from docx.oxml.ns import qn
+            from docx.text.paragraph import Paragraph
             doc = Document(filepath)
+            root = doc.element
+            # python-docx übergeht Text in Formularfeldern und nachverfolgten Einfügungen: Hüllen im Speicher auflösen.
+            for wrapper in list(root.iter(*map(qn, ("w:sdt", "w:ins", "w:smartTag", "w:customXml")))):
+                content = wrapper.find(qn("w:sdtContent")) if wrapper.tag == qn("w:sdt") else wrapper
+                for child in list(content if content is not None else ()):
+                    wrapper.addprevious(child)
+                wrapper.getparent().remove(wrapper)
             parts = []
             for para in doc.paragraphs:
                 if para.text.strip():
                     parts.append(para.text.strip())
-            for table in doc.tables:
+
+            def table_lines(table):
                 for row in table.rows:
                     # row.cells liefert eine ueber mehrere Rasterspalten verbundene
                     # Zelle einmal PRO SPALTE (python-docx-Verhalten) -- ohne
@@ -827,10 +837,17 @@ class DocumentPipeline:
                         if key in gesehen:
                             continue
                         gesehen.add(key)
-                        if c.text.strip():
-                            cells.append(c.text.strip())
+                        lines = [c.text.strip(), *(line for inner in c.tables for line in table_lines(inner))]
+                        if any(lines):
+                            cells.append("\n".join(filter(None, lines)))
                     if cells:
-                        parts.append(" | ".join(cells))
+                        yield " | ".join(cells)
+
+            for table in doc.tables:
+                parts.extend(table_lines(table))
+            for box in root.iter(qn("w:txbxContent")):
+                if not any(parent.tag.endswith("}Fallback") for parent in box.iterancestors()):
+                    parts.extend(text for p in box.iter(qn("w:p")) if (text := Paragraph(p, doc).text.strip()))
             return "\n".join(parts)
         except ImportError:
             return "[python-docx nicht installiert]"

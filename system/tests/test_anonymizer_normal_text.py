@@ -6,6 +6,7 @@ Tests ohne spaCy-Modelle laufen; Anrede+Name erkennt weiterhin der echte Code.
 from __future__ import annotations
 
 import sys
+import zipfile
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -495,6 +496,152 @@ def test_real_numbers_are_still_masked(direct, text, number):
     masked, restored, _profile = direct(text)
     assert masked is not None and number not in masked
     assert restored == text
+
+
+# ── Word, Excel, PDF: jede Stelle mit Text, und im Prompt steht der Tarnname ──
+
+def _nested_word(path):
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+    doc = anonymizer.Document()
+    doc.core_properties.author = doc.core_properties.title = "Petra Wendlinger"
+    doc.sections[0].header.paragraphs[0].text = "Akte Ben Wendlinger"
+    inner = doc.add_table(rows=1, cols=2).cell(0, 1).add_table(rows=1, cols=2)
+    inner.cell(0, 0).text, inner.cell(0, 1).text = "Mutter", "Petra Wendlinger in der Tabelle"
+    run = "<w:r><w:t>{}</w:t></w:r>"
+    for wrapped in (
+        "<w:sdt {ns}><w:sdtContent><w:p>" + run.format("Frau Wendlinger im Formularfeld") + "</w:p></w:sdtContent></w:sdt>",
+        "<w:p {ns}><w:ins w:id='1' w:author='Petra Wendlinger'>" + run.format("Frau Wendlinger eingefügt") + "</w:ins></w:p>",
+        "<w:p {ns}><w:del w:id='2' w:author='x'><w:r><w:delText>Frau Wendlinger weg</w:delText></w:r></w:del></w:p>",
+        "<w:p {ns}>" + run.format("Frau Wend") + run.format("linger geteilt") + "</w:p>",
+    ):
+        doc.element.body.insert(0, parse_xml(wrapped.format(ns=nsdecls("w"))))
+    doc.save(str(path))
+
+
+def _noted_workbook(path):
+    from openpyxl.comments import Comment
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "Ben Wendlinger"
+    sheet.oddHeader.center.text = "Akte Wendlinger"
+    sheet.append(["Petra Wendlinger in der Tabelle", "Handy", 746112345])
+    sheet.append(["Mitgliedsnummer", 202400123456])
+    sheet.append(["Verbundene Zellen"])
+    sheet.merge_cells("A3:C3")
+    sheet["A1"].comment = Comment("Frau Wendlinger fragen", "Petra Wendlinger")
+    book.properties.creator = "Petra Wendlinger"
+    book.save(path)
+
+
+def _hyphenated_pdf(path, password=None):
+    """Zwei Silbentrennungen, ein ausgefülltes Formularfeld und Dokumenteigenschaften; ohne PyMuPDF gebaut."""
+    from pypdf import PdfWriter
+    from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, TextStringObject
+    name = NameObject
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=595, height=842)
+    content = DecodedStreamObject()
+    lines = ("Ben Wendlinger lacht. Frau Wend-", "linger berichtete vom Eltern-", "und Kindgespräch.")
+    content.set_data(("BT /F1 11 Tf 72 770 Td 14 TL " + " ".join(f"({line}) Tj T*" for line in lines) + " ET").encode("cp1252"))
+    font = DictionaryObject({name("/Type"): name("/Font"), name("/Subtype"): name("/Type1"),
+                             name("/BaseFont"): name("/Helvetica"), name("/Encoding"): name("/WinAnsiEncoding")})
+    page[name("/Resources")] = DictionaryObject({name("/Font"): DictionaryObject({name("/F1"): font})})
+    page[name("/Contents")] = writer._add_object(content)
+    field = writer._add_object(DictionaryObject({
+        name("/FT"): name("/Tx"), name("/T"): TextStringObject("Mutter"), name("/V"): TextStringObject("Petra Wendlinger")}))
+    writer._root_object[name("/AcroForm")] = DictionaryObject({name("/Fields"): ArrayObject([field])})
+    writer.add_metadata({"/Title": "Bericht Ben Wendlinger"})
+    if password:
+        writer.encrypt(password)
+    writer.write(str(path))
+
+
+@pytest.mark.parametrize("with_fitz", [False, True])
+def test_pdf_with_a_password_is_named_as_such(tmp_path, monkeypatch, with_fitz):
+    if with_fitz:
+        pytest.importorskip("fitz")
+    monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", with_fitz)
+    _hyphenated_pdf(tmp_path / "Bericht.pdf", password="geheim")
+    assert anonymizer.DocumentAnonymizer().unreadable_reason(tmp_path / "Bericht.pdf") == "mit einem Passwort geschützt"
+
+
+@pytest.mark.parametrize("filename, write, expected", [
+    ("Hilfeplan_2025.docx", _nested_word, ["{petra} in der Tabelle", "Frau {last} im Formularfeld",
+                                           "Frau {last} eingefügt", "Frau {last} geteilt"]),
+    ("Kontakte_2025.xlsx", _noted_workbook, ["{petra} in der Tabelle | Handy | 030/", "Mitgliedsnummer | 202400123456"]),
+    ("Arztbericht_2025.pdf", _hyphenated_pdf, ["{ben} lacht. Frau {last} berichtete vom Eltern-\nund Kindgespräch.",
+                                               "Mutter: {petra}"]),
+])
+def test_every_place_with_text_reaches_the_prompt_under_its_cover_name(workflow, monkeypatch, filename, write, expected):
+    monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", False)  # wie in der laufenden Installation
+    service, session = workflow({filename: write})
+    service.anonymize_to_bundles(session)
+    names = session.profile.mappings["names"]
+    ben, petra = names[CLIENT[0]], names["Petra Wendlinger"]
+    prompt = _prompt(service, session)
+    for text in expected:
+        assert text.format(ben=ben, petra=petra, last=ben.split()[-1]) in prompt
+
+    [output] = [p for p in service._working_dir(session, "data_ano").rglob("*") if p.is_file()]
+    if output.suffix == ".txt":
+        assert output.name == "Arztbericht_2025.pdf.txt"
+        content = [output.read_bytes()]
+    else:
+        with zipfile.ZipFile(output) as archive:
+            content = [archive.read(name) for name in archive.namelist()]
+    assert not [part for part in content if b"linger" in part or b"Petra" in part or b"746112345" in part]
+
+
+def test_pdf_reads_the_same_with_the_optional_library(tmp_path, monkeypatch):
+    pytest.importorskip("fitz")
+    _hyphenated_pdf(tmp_path / "Bericht.pdf")
+    page = ["Ben Wendlinger lacht. Frau Wendlinger berichtete vom Eltern-", "und Kindgespräch."]
+    read = lambda: [line for line in anonymizer._extract_pdf_text(tmp_path / "Bericht.pdf").splitlines() if line]
+    monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", True)
+    assert read() == page
+    monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", False)
+    assert read() == [*page, "Mutter: Petra Wendlinger"]
+
+
+def test_table_cells_of_a_pdf_stay_apart():
+    class Page:
+        def extract_text(self, extraction_mode="plain"):
+            return "Mobilität      Schulweg\nFrau Muster  kam." if extraction_mode == "layout" else "Mobilität Schulweg\nFrau Muster kam."
+    assert anonymizer._pypdf_page_text(Page()) == "Mobilität\nSchulweg\nFrau Muster kam."
+
+
+def test_numbers_are_phone_numbers_only_under_or_beside_such_a_label():
+    sheet = openpyxl.Workbook().active
+    for row in (["Name", "Telefon", "Mitgliedsnummer"], ["Petra", 746112345, 123456789], [], ["Konto", 202400123456],
+                ["Mobil:", 4917612345678], [100000000], ["Mobilität", 100000000], ["Fax", 12345], ["Betrag", True]):
+        sheet.append(row)
+    assert anonymizer._numeric_phones(sheet) == {"B2": "0746112345", "B5": "+4917612345678"}
+    sheet["B5"] = "030/1234567"  # nach dem Ersetzen: Die Kontrolle danach liest die übrigen Zellen wie vorher
+    sheet["B6"] = 123456789
+    assert anonymizer._numeric_phones(sheet) == {"B2": "0746112345"}
+
+
+def test_the_way_back_keeps_pictures_and_document_properties(tmp_path):
+    doc = anonymizer.Document()
+    doc.core_properties.author = "Praxis Muster"
+    paragraph = doc.add_paragraph("Tim Berger ")
+    paragraph.add_run()._r.append(anonymizer.parse_xml(
+        "<w:drawing xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'/>"))
+    doc.save(str(tmp_path / "Bericht.docx"))
+    profile = anonymizer.AnonymProfile("K_T", "Tim Berger", "01.02.2016", mappings={"names": {"Ben Wendlinger": "Tim Berger"}})
+    assert anonymizer.DocumentDeanonymizer().deanonymize_file(str(tmp_path / "Bericht.docx"), profile)[0]
+    back = anonymizer.Document(str(tmp_path / "Bericht.docx"))
+    assert back.paragraphs[0].text == "Ben Wendlinger "
+    assert back.core_properties.author == "Praxis Muster"
+    assert back.element.body.findall(".//" + anonymizer.docx_qn("w:drawing"))
+
+
+def test_word_file_and_its_pdf_do_not_collide(workflow):
+    service, session = workflow({"Bericht_2025.txt": "Ben lacht.", "Bericht_2025.pdf": _hyphenated_pdf})
+    service.anonymize_to_bundles(session)
+    names = sorted(p.name for p in service._working_dir(session, "data_ano").rglob("*") if p.is_file())
+    assert names == ["Bericht_2025.pdf.txt", "Bericht_2025.txt"]
 
 
 # ── Mail, Domain, Anschrift, Kennung: nur der Wert, nie der Satz ─────────────
