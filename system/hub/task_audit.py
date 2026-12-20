@@ -40,6 +40,7 @@ RESOLVER_CRITERION = ("Abnahmekriterium: Ursprung wieder bearbeitbar oder sauber
                       "und geschlossen.")
 _RESOLVER_CODE = re.compile(r"[a-z][a-z0-9_]{0,47}\Z")
 _RESOLVER_WORKER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,95}\Z")
+_RESOLVER_TASK_SOURCE = re.compile(r"resolver:task:([1-9][0-9]{0,18})\Z")
 
 
 _RETURN_BLOCK_PREFIX = "lease_release: repeated_return:"  # reason the kernel's return rule gives (PB-1)
@@ -50,6 +51,35 @@ def _notify_repeated_abort(conn, key, subject, body):
     post(conn, key, subject, body)
 
 
+def _resolver_task_metadata(
+    conn: sqlite3.Connection,
+    task_id: int,
+    existing_row: Mapping[str, Any],
+) -> tuple[bool, str | None, str | None]:
+    """Return (is_resolver, created_by, source), reading DB if omitted from existing_row."""
+    created_by = existing_row.get("created_by")
+    source = existing_row.get("source")
+    if "created_by" not in existing_row or "source" not in existing_row:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+        select_cols = [c for c in ("created_by", "source") if c in columns]
+        if select_cols:
+            row = conn.execute(
+                f"SELECT {', '.join(select_cols)} FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is not None:
+                row_map = dict(zip(select_cols, row))
+                if "created_by" not in existing_row:
+                    created_by = row_map.get("created_by")
+                if "source" not in existing_row:
+                    source = row_map.get("source")
+    source_str = str(source) if source is not None else None
+    is_resolver = created_by == "auto-resolver" or (
+        source_str is not None and source_str.startswith("resolver:")
+    )
+    return is_resolver, created_by, source_str
+
+
 def ensure_resolver_task(conn: sqlite3.Connection, key: str, *, title: str, evidence: str,
                          priority: Optional[str] = None, now: Optional[str] = None) -> Optional[int]:
     """Create the one open resolver task for a block; an open one is never duplicated."""
@@ -58,6 +88,9 @@ def ensure_resolver_task(conn: sqlite3.Connection, key: str, *, title: str, evid
     columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
     if "source" not in columns:
         return None  # Without the source key no duplicate check is possible.
+    if key.startswith("task:") and key[5:].isdigit() and _resolver_task_metadata(conn, int(key[5:]), {})[0]:
+        log.info("resolver_recursion_prevented origin=%s", key)
+        return None
     if conn.execute(
             "SELECT 1 FROM tasks WHERE source = ? AND status NOT IN ('done', 'completed', 'cancelled')",
             (source,)).fetchone():
@@ -88,6 +121,32 @@ def _ensure_block_resolver(conn, task_id, existing_row, *, reason, changed_by, n
     try:
         conn.execute("SAVEPOINT block_resolver")
         try:
+            is_resolver, _created_by, resolver_source = _resolver_task_metadata(conn, task_id, existing_row)
+            if is_resolver:
+                log.info("resolver_recursion_stopped origin=task:%s source=%s", task_id, resolver_source or "-")
+                origin_match = _RESOLVER_TASK_SOURCE.fullmatch(resolver_source or "")
+                if origin_match is not None:
+                    origin_id = int(origin_match.group(1))
+                    if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (origin_id,)).fetchone():
+                        conn.execute(
+                            """INSERT INTO task_history
+                               (task_id, action, field_changed, old_value, new_value, changed_by, changed_at)
+                               VALUES (?, 'resolver_escalation', 'status', NULL, ?, 'auto-resolver', ?)""",
+                            (origin_id, json.dumps({"blocked_resolver_task_id": task_id}), now),
+                        )
+                origin_hint = f" (Ursprung: #{origin_match.group(1)})" if origin_match is not None else ""
+                _notify_repeated_abort(
+                    conn,
+                    f"resolver_blocked:task:{task_id}",
+                    f"Auflöser-Aufgabe #{task_id} blockiert",
+                    f"Auflöser-Aufgabe #{task_id} „{title[:120]}“{origin_hint} wurde blockiert "
+                    f"({now}, durch {changed_by}).\n"
+                    f"Rekursionsschutz aktiv: Es wird kein weiterer Auflöser angelegt.\n"
+                    f"Grund: {str(reason)[:300] if reason else 'nicht angegeben'}\n"
+                    f"Verlauf: /tasks?task={task_id}",
+                )
+                conn.execute("RELEASE SAVEPOINT block_resolver")
+                return None
             resolver = ensure_resolver_task(conn, f"task:{task_id}",
                 title=f"Sperre von #{task_id} auflösen: {title[:80]}", evidence=evidence,
                 priority=existing_row.get("priority"), now=now)

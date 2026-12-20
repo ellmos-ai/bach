@@ -195,6 +195,7 @@ class WorkerLeaseBinding:
         self._model_execution_pending = None
         self._model_execution_candidate = None
         self._scope_captured_result_id = None
+        self._result_only_preflight_version = None
         self._renew_exhausted = False
         self._decomposition_receipt = None
         self._repository_inheritance_state = None
@@ -850,6 +851,28 @@ class WorkerLeaseBinding:
     def task_snapshot(self):
         with self._lock:
             return copy.deepcopy(self._snapshot)
+
+    def record_result_only_preflight(self, slot, allowed_repositories):
+        """Bind the native controller's preflight witness to this lease and task version."""
+        with self._lock:
+            self.assert_active()
+            record = getattr(self._client, "_record_result_only_preflight", None)
+            if not callable(record) or record(self, slot, allowed_repositories) is not True:
+                return False
+            self._result_only_preflight_version = self._snapshot["task_version"]
+            return True
+
+    def result_only_submission_task(self):
+        """Return the task for schema projection while its preflight still applies."""
+        with self._lock:
+            if (self._review_grant is not None or self._result_only_preflight_version is None
+                    or self._result_only_preflight_version != self._snapshot["task_version"]):
+                return None
+            self.assert_active()
+            from .worker_repo_registry import is_verified_result_only_task
+            if not is_verified_result_only_task(self._snapshot, self._selection_profile, []):
+                return None
+            return {"id": self.task_id, "result_max_chars": self._snapshot.get("result_max_chars")}
 
     def budget_task_version_evidence(self):
         """Return the live binding version and its confirmed same-lease ACK chain."""

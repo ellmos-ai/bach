@@ -3007,7 +3007,7 @@ def _public_task_snapshot(row):
     from hub._services.task_lease import task_content_version
     result = dict(row)
     version = task_content_version(result)
-    for secret in ("claim_id", "claim_request_id", "claim_task_version"):
+    for secret in ("claim_id", "claim_request_id", "claim_task_version", "claim_history_incarnation"):
         result.pop(secret, None)
     result["task_version"] = version
     # Explicit nullable readback survives databases that have not yet materialized

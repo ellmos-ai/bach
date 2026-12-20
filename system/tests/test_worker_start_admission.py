@@ -152,12 +152,14 @@ def test_bound_task_scope_precedes_model_for_every_worker_type(
     assert started == [(leased_binding.task_id, False)]
 
 
-def test_result_only_task_with_confirmed_no_repository_does_not_create_worktree(
+def test_result_only_preflight_offers_bound_submission_schema_without_worktree(
     mem_db, monkeypatch, tmp_path,
 ):
     from hub import worker_git
     from hub._services.chat import telegram_chat as control, worker_repo_registry
+    from hub._services.chat.chat_runtime import ChatRuntime
     from hub._services.chat.worker_lease_binding import WorkerLeaseBinding
+    from hub._services.llm.model_backend import OllamaBackend
     from hub._services.task_lease_client import TaskLeaseClient
 
     home = tmp_path.resolve() / "home"
@@ -194,10 +196,53 @@ def test_result_only_task_with_confirmed_no_repository_does_not_create_worktree(
 
     binding = acquire_next(profile)
     assert binding is not None and binding.task_id == task_id
+    backend = OllamaBackend()
+    runtime = ChatRuntime(backend)
+    session = ChatSession()
+    session.worker_task_binding = binding
+    session.allowed_tools = {"task_manage"}
+    session.allow_tools = True
+    session.mode = "safe"
+
+    def schema(*, completion_reserve=False):
+        tools = runtime._bound_worker_tools_for_request(
+            session, backend, enabled=True, completion_reserve=completion_reserve)
+        assert [tool["function"]["name"] for tool in tools] == ["task_manage"]
+        return tools[0]["function"]["parameters"]
+
     try:
+        original = schema()
+        assert original["required"] == ["action"]
+        assert "update" in original["properties"]["action"]["enum"]
         control._prepare_bound_task_scope(binding, profile)
+        offered = schema()
+        submit_fields = ["action", "task_id", "result", "complete"]
+        assert offered["properties"]["task_id"] == {"type": "integer", "enum": [task_id]}
+        assert offered["properties"]["complete"]["type"] == "boolean"
+        assert "default" not in offered["properties"]["complete"]
+        assert offered["properties"]["result"]["minLength"] == 1
+        assert offered["properties"]["result"]["pattern"] == r"\S"
+        assert offered["additionalProperties"] is False
+        by_action = {option["properties"]["action"]["enum"][0]: option for option in offered["oneOf"]}
+        assert set(by_action) == {"submit_result", "detail", "list"}
+        assert by_action["submit_result"]["required"] == submit_fields
+        assert by_action["detail"]["required"] == ["task_id"]
+        assert by_action["list"].get("required") is None
+
+        reserve = schema(completion_reserve=True)
+        assert reserve["properties"]["action"]["enum"] == ["submit_result"]
+        assert reserve["required"] == submit_fields
+        assert "oneOf" not in reserve
+
+        session.allowed_tools = set()
+        assert runtime._bound_worker_tools_for_request(session, backend, enabled=True) == []
+        session.allowed_tools = {"task_manage"}
+        session.worker_task_binding = None
+        assert schema() == original
     finally:
         binding.return_lease()
+    session.worker_task_binding = binding
+    assert runtime._bound_worker_tools_for_request(session, backend, enabled=True) == []
 
 
 def test_a11_cas_pinned_task_reaches_native_claim_with_own_worker_without_inference(
@@ -1731,11 +1776,21 @@ def test_local_start_admission_fails_open_on_unresolvable_worker(admission, monk
 
 
 @pytest.mark.parametrize("partial_return", [False, True])
-def test_once_run_without_submission_gets_exactly_one_reminder(admission, leased_binding, monkeypatch, partial_return):
+def test_once_run_without_submission_gets_exactly_one_reminder(
+    admission, leased_binding, monkeypatch, partial_return, tmp_path,
+):
     """T-20261205-605772858: one reminder turn in the same lease; a partial return (closed binding) gets none."""
     from hub import worker_git
     from hub._services.chat import worker_write_guard
+    from hub._services.docs.maintenance_dispatch import DocumentationDispatcher
+
     control, worker = admission
+    dispatcher = DocumentationDispatcher(tmp_path, tmp_path / "state.json", None, None, None)
+    description = dispatcher._analysis_description("workers", "a" * 40, ["system/docs/help/workers.txt"])
+    leased_binding.execute_task_manage({
+        "action": "update", "task_id": leased_binding.task_id,
+        "description": description, "result_max_chars": 2000,
+    })
     update_slot(worker["id"], {"task_id": leased_binding.task_id, "allowed_tools": ["task_manage"], "allow_tools": True})
     session = ChatSession()
     prompts = []
@@ -1766,6 +1821,11 @@ def test_once_run_without_submission_gets_exactly_one_reminder(admission, leased
     else:
         assert len(prompts) == 2 and prompts[1].startswith(control._DELIVERY_NUDGE_PROMPT)
         assert control._DELIVERY_NUDGE_PROMPT not in prompts[0]
+    for prompt in prompts:
+        assert "[BACH-DOCS-LOOP-v1]" in prompt
+        assert "Plane für result höchstens 2000 Zeichen ein." in prompt
+        assert "Obergrenze für vollständige Ergebnisse und Teilstände beträgt 2000 Zeichen." in prompt
+        assert "Der Controller ergänzt die bestätigte Laufgeneration automatisch." in prompt
 
 
 def _cold_reserve(monkeypatch, control, *, cold_admitted, cold_calls):
