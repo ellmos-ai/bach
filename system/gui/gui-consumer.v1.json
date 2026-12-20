@@ -1,12 +1,12 @@
 {
   "schema": "ellmos.bach.gui-consumer.v1",
   "id": "ellmos-system-gui",
-  "version": "0.2.44",
+  "version": "0.2.45",
   "status": "pinned_release",
   "source": {
-    "repository": "ellmos-ai/ellmos-system-gui",
-    "commit": "96d5f0e6088f23df163b7524c31bf659ffc9b4fa",
-    "archive_sha256": "a1223e9a9965c70dd6d2dae7636a54644c1b289948af8c2903e864d1cc0caf09",
+    "repository": "open201miles/201miles-universal-gui",
+    "commit": "bf29149bf161addf3c7ee4bd0d3b1199e9ece26c",
+    "archive_sha256": "10b3e9ef5ec6e52695b728799ec5b4555d60b0f1648f17e950cbf20600ab78c9",
     "dist_manifest_schema": "ellmos-system-gui.dist.v1"
   },
   "required_backend_routes": [
@@ -15,7 +15,7 @@
     "/api/gui/capabilities"
   ],
   "installation_evidence": "Verify the served dist-manifest source_commit and every file hash against the pinned release artifact at deployment. A pin alone does not prove a live installation.",
-  "pinned_source_commit": "96d5f0e6088f23df163b7524c31bf659ffc9b4fa",
-  "release_archive": "ellmos-system-gui-0.2.44-96d5f0e6088f.zip",
-  "release_archive_sha256": "a1223e9a9965c70dd6d2dae7636a54644c1b289948af8c2903e864d1cc0caf09"
+  "pinned_source_commit": "bf29149bf161addf3c7ee4bd0d3b1199e9ece26c",
+  "release_archive": "ellmos-system-gui-0.2.45-bf29149bf161.zip",
+  "release_archive_sha256": "10b3e9ef5ec6e52695b728799ec5b4555d60b0f1648f17e950cbf20600ab78c9"
 }
