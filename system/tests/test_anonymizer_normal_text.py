@@ -550,3 +550,155 @@ def test_real_name_inside_a_relatives_phrase_still_blocks_the_prompt():
     with pytest.raises(rws.PromptPrivacyError):
         rws._assert_no_identity_terms(["Ben"], "Bitte ben loben", case_parts=("Bitte ben loben",),
                                       allowed=["Balduin Tarnau", phrase])
+
+
+# --- Ein eingesetzter Ersatz bleibt, wie er ist ---
+
+@pytest.fixture
+def there_and_back(workflow):
+    """Text (oder Dateien) -> (anonymisierte Dateien, zurückübersetzte Dateien) über den ganzen Cloud-Weg."""
+    def run(files, **kwargs):
+        files = files if isinstance(files, dict) else {"Protokoll_2025.txt": files}
+        service, session = workflow(files, **kwargs)
+        service.anonymize_to_bundles(session)
+        ano = service._working_dir(session, "data_ano")
+        masked = {path.name: path.read_text(encoding="utf-8") for path in sorted(ano.rglob("*")) if path.is_file()}
+        prompt = _prompt(service, session)
+        for text in masked.values():  # das Bundle durchläuft die Ersetzung ein zweites Mal
+            assert text.strip().splitlines()[-1] in prompt
+        return masked, {name: service._deanonymize_text(text, session.profile) for name, text in masked.items()}
+    return run
+
+
+@pytest.mark.parametrize("word, text, placeholder", [
+    ("Beruf", "Beruf der Mutter: Altenpflegerin.\n", "[BERUF_ANGEHOERIGE_001_ANON]"),
+    ("Familienanamnese", "Eigenanamnese unauffällig, Familienanamnese: Der Onkel leidet an Epilepsie.\n",
+     "[FAMILIENANAMNESE_001_ANON]"),
+    ("Kennung", "Die Kennung ist neu, IBAN DE12 5001 0517 5407 3249 31.\n", "KENNUNG_"),
+    ("Alter", "Das Alter zählt, Ben ist 8 Jahre alt.\n", "[ALTER_001_ANON]"),
+])
+def test_a_found_name_never_rewrites_a_placeholder(direct, there_and_back, ner, word, text, placeholder):
+    """Die Namenserkennung hält auch Wörter wie "Beruf" für Namen; "BERUF" steht dann im Platzhalter."""
+    ner.append(word)
+    masked, restored, _profile = direct(text)
+    assert placeholder in masked and restored == text
+    masked, restored = there_and_back(text)
+    assert placeholder in masked["Protokoll_2025.txt"] and restored["Protokoll_2025.txt"] == text
+
+
+def test_replacements_run_over_the_original_text_only():
+    swap = [("Waldschule", "Bergschule"), ("Bergschule", "Waldschule")]
+    text = "Erst Waldschule, dann Bergschules Hof."
+    once, count = anonymizer._apply_replacements(text, swap)
+    assert (once, count) == ("Erst Bergschule, dann Waldschules Hof.", 2)
+    assert anonymizer._apply_replacements(once, swap)[0] == text
+    # Der Text um einen Platzhalter stammt aus der Akte und wird weiter ersetzt.
+    phrase = [("Der Vater von Ben hat Gicht", "Der Vater von Ben hat [X_001_ANON]"), ("Ben", "Adalwin")]
+    assert anonymizer._apply_replacements("Der Vater von Ben hat Gicht.", phrase)[0] == (
+        "Der Vater von Adalwin hat [X_001_ANON].")
+
+
+# --- Einrichtungen: eindeutig, jede Schreibweise, auch in Adressen ---
+
+TREES = ("Linden", "Eichen", "Birken", "Ahorn", "Buchen", "Tannen", "Sonnen", "Mond", "Stern", "Regen", "Bach",
+         "Berg", "Wald")
+
+
+def test_every_institution_gets_its_own_cover_name(direct, there_and_back):
+    """Die echten Namen decken alle früheren Ersatzvorsätze ab, der Test hängt also nicht vom Zufall ab."""
+    real = [tree + kind for kind in ("schule", "heim", "klinik") for tree in TREES]
+    text = "".join(f"Ben kennt die {name} gut.\n" for name in real)
+    masked, restored, profile = direct(text)
+    covers = profile.mappings["institutions"]
+    assert restored == text and not any(name in masked for name in real)
+    assert len(set(covers.values())) == len(covers) and not set(covers.values()) & set(covers)
+    masked, restored = there_and_back(text)
+    assert restored["Protokoll_2025.txt"] == text and "Waldschule" not in masked["Protokoll_2025.txt"]
+
+
+@pytest.mark.parametrize("text, gone", [
+    ("68159 MANNHEIM\nDie Familie lebt in Mannheim. Der Mannheimer Arzt kennt Mannheims Schulen.\n", "mannheim"),
+    ("PESTALOZZISCHULE\nSchulbericht\nBen besucht die Pestalozzischule.\n", "pestalozzi"),
+    ("PESTALOZZISCHULE TALHEIM\nBen besucht die Pestalozzischule Talheim.\n", "pestalozzi"),
+    ("Ben besucht die Pestalozzischule, siehe www.pestalozzischule-oberfeld.de im Netz.\n", "pestalozzi"),
+    ("Die Pestalozzischule ist unter sekretariat@pestalozzischule-oberfeld.example erreichbar und antwortet schnell.\n",
+     "pestalozzi"),
+    ("Die Hölderlinschule schrieb von info@hoelderlinschule.example aus.\n", "lderlin"),
+    ("Das Pflegeheim Sankt Anna schrieb von info@pflegeheim-sankt-anna.example aus.\n", "anna"),
+])
+def test_institution_disappears_in_every_spelling(direct, there_and_back, text, gone):
+    masked, restored, _profile = direct(text)
+    assert masked is not None and gone not in masked.casefold() and restored == text
+    masked, restored = there_and_back(text)
+    assert gone not in masked["Protokoll_2025.txt"].casefold() and restored["Protokoll_2025.txt"] == text
+
+
+def test_mail_address_naming_the_institution_is_replaced(there_and_back):
+    mail = ("From: Sekretariat <info@landkreis-oberfeld.example>\nTo: Autismuspraxis <kontakt@autismuspraxis-tal.example>\n"
+            "Subject: Termin\nMIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\n\nBen kommt morgen.\n")
+    masked, _restored = there_and_back({"Email_Schule.eml": mail, "Protokoll_2025.txt": "Ben malte.\n"})
+    (text,) = [text for name, text in masked.items() if name.endswith(".eml")]
+    assert "autismuspraxis" not in text.casefold() and "info@landkreis-oberfeld.example" in text
+
+
+# --- Gewöhnliche Wörter sind weder Anschrift noch Einrichtung ---
+
+@pytest.mark.parametrize("text", [
+    "Im Quartal 2 wurden 12 Termine wahrgenommen.",
+    "Im Handlungsfeld 3 und im Lernfeld 4 zeigte sich Fortschritt, das Wortfeld 2 folgt.",
+    "Auf dem Spielfeld 1 wurde geübt, am Arbeitsplatz 3 gerechnet, Lösungsweg 2 half.",
+    "Der Ausflug ging ins Einkaufszentrum, danach ins Bewegungszentrum.",
+    "Das Sprachzentrum und die Holzwerkstatt haben geöffnet.",
+])
+def test_ordinary_words_are_neither_address_nor_institution(direct, text):
+    masked, _restored, profile = direct(text)
+    assert masked == text and not profile.mappings["addresses"] and not profile.mappings.get("institutions")
+
+
+@pytest.mark.parametrize("text, private", [
+    ("Die Familie wohnt im Rosenfeld 3.", "Rosenfeld 3"),
+    ("Die Familie wohnt im Wiesental 7.", "Wiesental 7"),
+    ("Die Familie wohnt Lindenhof 4a.", "Lindenhof 4a"),
+    ("Die Familie wohnt Am Spielfeld 1, 79585 Talheim.", "Spielfeld 1, 79585 Talheim"),
+    ("Die Familie wohnt in der Gartenstrasse 7.", "Gartenstrasse 7"),
+    ("Ben besucht das Sprachzentrum Talheim.", "Sprachzentrum Talheim"),
+    ("Ben besucht die Holzwerkstatt Sonnenberg.", "Holzwerkstatt Sonnenberg"),
+])
+def test_real_addresses_and_institutions_are_still_replaced(direct, text, private):
+    masked, restored, _profile = direct(text)
+    assert private not in masked and restored == text
+
+
+# --- Was die Sperre findet, findet auch die Ersetzung ---
+
+@pytest.mark.parametrize("text, gone", [
+    ("Frau Sommer leitet die Praxis, info@praxis-sommer.example ist die Adresse.\n", "sommer"),
+    ("WENDLINGER, BEN\nBen Wendlinger kam zum Gespräch.\n", "wendlinger"),
+    ("KOWALSKI, KLASSENLEITUNG\nFrau Kowalski kam zum Gespräch.\n", "kowalski"),
+    ("Heute kam Ben\nWendlinger mit Petra\nWendlinger und Ben  Wendlinger ging.\n", "wendlinger"),
+    ("Beruf der Mutter: Altenpflegerin\nBeruf des Vaters: KFZ-Mechatroniker\nGeschwister: zwei\n", "mechatroniker"),
+])
+def test_names_and_professions_disappear_and_come_back(direct, there_and_back, text, gone):
+    masked, restored, _profile = direct(text)
+    assert masked is not None and gone not in masked.casefold() and restored == text
+    masked, restored = there_and_back(text)
+    assert gone not in masked["Protokoll_2025.txt"].casefold() and restored["Protokoll_2025.txt"] == text
+
+
+def test_many_contacts_never_share_a_cover_value(direct):
+    text = "".join(f"Kontakt wendlinger{i}@post.example, Besuch in der Lindenstraße {i}.\n" for i in range(1, 80))
+    _masked, restored, profile = direct(text)
+    assert restored == text
+    for category in ("emails", "addresses"):
+        assert len(set(profile.mappings[category].values())) == 79
+
+
+@pytest.mark.parametrize("old, cover, text", [
+    ("Praxis Sommer", "Tarnlindenpraxis", "Das Team der Praxis Sommers kam."),  # Tarnname endet auf s
+    ("Jonas", "Adalwin", "Jonas' Mutter kam, Jonas auch."),  # Original endet auf s
+])
+def test_genitive_comes_back_exactly(old, cover, text):
+    from hub._services.document.anonymizer_service import _apply_replacements
+
+    masked, _count = _apply_replacements(text, [(old, cover)])
+    assert old not in masked and _apply_replacements(masked, [(cover, old)])[0] == text

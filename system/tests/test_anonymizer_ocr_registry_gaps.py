@@ -314,7 +314,9 @@ def test_scanned_third_party_names_get_unique_reversible_mappings():
         {"ner_person_names": ["Erika Beispiel"], "table_row_names": ["Nora Muster"]},
     )
     assert mappings["names"]["Erika Beispiel"] != mappings["names"]["Nora Muster"]
-    assert set(mappings["names"].values()) == {"[PERSON_001_ANON]", "[PERSON_002_ANON]"}
+    # Auch die Schreibweise in Großbuchstaben kommt nur mit eigenem Platzhalter genau zurück.
+    assert set(mappings["names"]) == {"Erika Beispiel", "Nora Muster", "ERIKA BEISPIEL", "NORA MUSTER"}
+    assert set(mappings["names"].values()) == {f"[PERSON_00{i}_ANON]" for i in range(1, 5)}
 
     protected = {"names": {}, "misc": {}}
     anonymizer.DocumentAnonymizer._add_scanned_mappings(

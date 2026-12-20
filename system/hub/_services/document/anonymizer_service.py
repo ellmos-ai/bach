@@ -43,6 +43,7 @@ Version: 1.3.0 (Excel-Support + Dateinamen-Anonymisierung + E-Mail-Support .eml/
 Erstellt: 2026-01-27
 """
 
+import itertools
 import json
 import os
 import re
@@ -583,6 +584,15 @@ def _generate_fake_email(original: str = None, excluded_name_parts: Optional[Ite
     return f"{vorname}.{nachname}@{domain}"
 
 
+def _unused(make, taken) -> str:
+    """Ein Ersatzwert, den noch kein anderer Wert hat; sonst käme der falsche Wert zurück."""
+    for _ in range(1000):
+        value = make()
+        if value not in taken:
+            break
+    return value
+
+
 def _generate_fake_address() -> str:
     """Generiert eine falsche Adresse."""
     strasse = secrets.choice(TARN_STRASSEN)
@@ -596,8 +606,12 @@ _TARN_INSTITUTION_PREFIXES = [
     "Sonnen", "Mond", "Stern", "Regen", "Bach", "Berg", "Wald",
 ]
 
-def _generate_fake_institution(original: str) -> str:
-    """Generiert einen falschen Institutionsnamen mit gleichem Typ-Suffix."""
+def _generate_fake_institution(original: str, taken=()) -> str:
+    """Erfundener, in ``taken`` noch nicht vergebener Name der gleichen Art: "Tarnlindenschule".
+
+    "Tarn…" kommt in echten Namen nicht vor ("Lindenschule" schon), und ein einziges Wort bleibt auch
+    gebeugt erkennbar ("Mannheimer" -> "Tarnlindenheimer").
+    """
     # Suffix extrahieren (schule, klinik, heim, etc.)
     suffixes = ["schule", "klinik", "heim", "werkstatt", "zentrum", "praxis",
                 "kindergarten", "kita", "hort", "internat", "wohnheim",
@@ -609,9 +623,19 @@ def _generate_fake_institution(original: str) -> str:
             break
     if not found_suffix:
         found_suffix = "schule"
-    prefix = secrets.choice(_TARN_INSTITUTION_PREFIXES)
-    stadt = secrets.choice(TARN_STAEDTE)
-    return f"{prefix}{found_suffix} {stadt}"
+    for size in itertools.count(1):
+        for parts in itertools.product(_TARN_INSTITUTION_PREFIXES, repeat=size):
+            cover = f"Tarn{''.join(parts).lower()}{found_suffix}"
+            if cover not in taken:
+                return cover
+
+
+def _add_institution(mappings: Dict[str, Dict[str, str]], institution: str) -> None:
+    """Einrichtung in jeder Schreibweise abbilden, die die Ausgabesperre findet ("PESTALOZZISCHULE", Webadresse)."""
+    covers = mappings.setdefault("institutions", {})
+    cover = _generate_fake_institution(institution, set(covers.values()))
+    for form in (str, str.upper, str.lower):
+        covers.setdefault(form(institution), form(cover))
 
 
 # Beugungsendungen hinter Namen und Orten: Genitiv/Plural (-s, -es, -n, -en, -ns), weibliche Form
@@ -645,7 +669,7 @@ def _term_pattern(old: str, *, ignore_case: bool = True) -> "re.Pattern":
     left = not_inside_range(value) + (r"(?<![^\W_])" if re.match(r"\w", value[0]) else "")
     right = r"(?![^\W_])" if re.match(r"\w", value[-1]) else ""
     sfx = f"(?P<sfx>{INFLECTION_SUFFIX})?" if value[-1].isalpha() and len(value) >= 3 else "(?P<sfx>)"
-    body = r"[\s_]+".join(re.escape(part) for part in re.split(r"\s+", value))
+    body = r"([\s_]+)".join(re.escape(part) for part in re.split(r"\s+", value))
     return re.compile(left + body + sfx + right, re.IGNORECASE if ignore_case else 0)
 
 
@@ -660,7 +684,7 @@ def _spelling_variants(term: str) -> List[str]:
     return sorted(out)
 
 
-def _replace_word_boundary(text: str, old: str, new: str) -> Tuple[str, int]:
+def _replace_word_boundary(text: str, old: str, new: str, hold=str) -> Tuple[str, int]:
     """
     Ersetzt `old` in `text` NUR an Wortgrenzen (nicht als blinder Teilstring).
 
@@ -674,6 +698,7 @@ def _replace_word_boundary(text: str, old: str, new: str) -> Tuple[str, int]:
     Python-`\\b` behandelt deutsche Umlaute/ß korrekt als Wortzeichen.
     "_" trennt dabei Woerter (Dateinamen wie "Bericht_Mueller_2025"), und gebeugte Formen
     ("Muellers", "Muellerin", "Freiburger") werden mit ersetzt; die Endung bleibt erhalten (R6-1/R6-3).
+    `hold` siehe _replace_each_once.
     """
     if not old:
         return text, 0
@@ -684,7 +709,8 @@ def _replace_word_boundary(text: str, old: str, new: str) -> Tuple[str, int]:
     pattern = _term_pattern(old, ignore_case=False)
     # Addresses are replaced as whole identities. Replacing a name component
     # inside an allowed address corrupts it and can break the reverse mapping.
-    email_spans = [m.span("email") for m in EMAIL_PATTERN.finditer(text)] if "@" not in old else []
+    email_spans = ([m.span("email") for m in EMAIL_PATTERN.finditer(text)]
+                   if "@" in text and "@" not in old else [])
     count = 0
 
     def replace(match):
@@ -692,7 +718,13 @@ def _replace_word_boundary(text: str, old: str, new: str) -> Tuple[str, int]:
         if any(start <= match.start() and match.end() <= end for start, end in email_spans):
             return match.group(0)
         count += 1
-        return new + (match.group("sfx") or "")
+        # Zeilenumbruch oder "_" zwischen den Wörtern bleibt: "Ben_Muster" -> "Adalwin_Tarnau"
+        *gaps, sfx = match.groups(default="")
+        gap = iter(gaps)
+        value = re.sub(" ", lambda _space: next(gap, " "), new)
+        if sfx == "s" and new[-1:].lower() in ("s", "ß", "x", "z") and not new.lower().startswith("tarn"):
+            sfx = "'"  # Rückweg: "Tarnaus Mutter" -> "Jonas' Mutter"; nicht auf dem Hinweg zur "Tarnlindenpraxis"
+        return hold(value + sfx)
 
     text = pattern.sub(replace, text)
     return text, count
@@ -893,8 +925,8 @@ _PARENT_PROFESSION_SIMPLE_PATTERN = re.compile(
     r'(?(job)|' + _STATEMENT_END + r')', re.MULTILINE
 )
 _PARENT_PROFESSION_LABEL_PATTERN = re.compile(
-    r'(?i:\bberuf\s+(?:der\s+|des\s+)?(?:mutter|vater|eltern|angehörigen|angehoerigen)\s*[:=]\s*)'
-    r'(?P<value>(?:[a-zäöüß]+(?:e|er|en|es)\s+){0,2}[A-ZÄÖÜ][\wäöüß-]*(?:\s+[A-ZÄÖÜ][\wäöüß-]*)?)'
+    r'(?i:\bberuf[ \t]+(?:der[ \t]+|des[ \t]+)?(?:mutter|vaters?|eltern|angehörigen|angehoerigen)[ \t]*[:=][ \t]*)'
+    r'(?P<value>(?:[a-zäöüß]+(?:e|er|en|es)[ \t]+){0,2}[A-ZÄÖÜ][\wäöüß-]*(?:[ \t]+[A-ZÄÖÜ][\wäöüß-]*)?)'
 )
 _PARENT_PROFESSION_PATTERNS = (
     _PARENT_PROFESSION_PATTERN,
@@ -1269,13 +1301,24 @@ STREET_PATTERN = re.compile(
     r'(?<!\w)(?:'
     # Hausnummer + opt. Zusatz; "Musterstr. 12 statt" endet nach der 12. "Sportplatz 2 Runden" und
     # "Radweg 3 km" sind keine Anschriften, "str.", "straße", "gasse" und "allee" sind eindeutig.
-    r'[A-ZÄÖÜ][a-zäöüß]{0,59}(?:(?:str\.|straße|gasse|allee)[ \t]*\d{1,4}(?:[ \t]?[a-z](?![a-zäöüß]))?(?![\da-zäöüß])|'
+    r'[A-ZÄÖÜ][a-zäöüß]{0,59}(?:(?:str\.|stra(?:ß|ss)e|gasse|allee)[ \t]*\d{1,4}(?:[ \t]?[a-z](?![a-zäöüß]))?(?![\da-zäöüß])|'
     r'(?:weg|platz|ring|damm|ufer|berg|tal|hof|feld|wiese|grund|rain|steig|pfad)[ \t]*'
     r'\d{1,4}(?:[ \t]?[a-z](?![a-zäöüß]))?(?![\da-zäöüß])(?![ \t]*(?:(?:km|mal|min|x)\b|(?-i:[A-ZÄÖÜ][a-zäöüß]))))'
     r'(?:[ \t]*,[ \t]*\d{5}[ \t]+[A-ZÄÖÜ][a-zäöüß]+(?:[ \t\-](?-i:[A-ZÄÖÜ])[a-zäöüß]+)?)?'  # optional ", PLZ Ort"
     r')',
     re.IGNORECASE
 )
+
+
+# Enden wie eine Straße, zählen mit einer Zahl dahinter aber etwas ab: "Quartal 2", "Lernfeld 4", "Arbeitsplatz 3".
+# Nur mit Postleitzahl und Ort dahinter sind auch sie eine Anschrift.
+_COUNTED_WORD_PATTERN = re.compile(
+    r"(?:quar|digi|to|men|den|fron|horizon|kapi|hospi)tal|"
+    r"(?:handlungs|lern|wort|spiel|arbeits|entwicklungs|förder|aufgaben|themen|tätigkeits|berufs|bildungs|einsatz|"
+    r"beobachtungs|kompetenz|sprach|bild|such|text|eingabe|antwort|daten|zahlen|test|um|blick|problem)feld|"
+    r"(?:arbeits|sitz|steh|steck|stell|park|therapie|warte|start|listen|tabellen|gruppen)platz|"
+    r"(?:lösungs|rechen|lern|denk|therapie|förder|um|aus|flucht)weg|lernpfad|"
+    r"(?:hinter|vorder|unter|beweg)grund|terrain|monitoring", re.IGNORECASE)
 
 
 def _find_street_addresses(text: str) -> List[str]:
@@ -1292,6 +1335,8 @@ def _find_street_addresses(text: str) -> List[str]:
         for chunk in chunks:
             for match in STREET_PATTERN.finditer(chunk):
                 value = match.group(0).strip()
+                if "," not in value and _COUNTED_WORD_PATTERN.fullmatch(re.split(r"[\s\d]", value)[0]):
+                    continue
                 if value and value not in seen:
                     seen.add(value)
                     values.append(value)
@@ -1317,6 +1362,14 @@ _GENERIC_INSTITUTION_LABELS = {
 _BARE_INSTITUTION_WORDS = {
     "förderschule", "gemeinschaftsschule", "werkrealschule", "musikschule", "tagesklinik",
     "pflegeheim", "kinderheim", "autismuszentrum", "therapiezentrum",
+    "einkaufszentrum", "bewegungszentrum", "sprachzentrum", "jugendzentrum", "familienzentrum", "stadtzentrum",
+    "gemeindezentrum", "gesundheitszentrum", "beratungszentrum", "lernzentrum", "sportzentrum", "rechenzentrum",
+    "holzwerkstatt", "lernwerkstatt", "schreibwerkstatt", "fahrradwerkstatt", "autowerkstatt",
+    "hausarztpraxis", "kinderarztpraxis", "zahnarztpraxis", "facharztpraxis", "logopädiepraxis",
+    "augenklinik", "fachklinik", "rehaklinik", "uniklinik", "universitätsklinik",
+    "hochschule", "volkshochschule", "fahrschule", "sonderschule", "mittelschule", "privatschule", "regelschule",
+    "schwimmschule", "tanzschule", "sprachschule", "ganztagsschule", "seniorenheim", "altenheim", "altersheim",
+    "tierheim", "eigenheim", "waldkindergarten", "schulkindergarten", "regelkindergarten", "schülerhort",
 }
 
 
@@ -1786,8 +1839,10 @@ def _find_sensitive_emails(text: str, known_names: Iterable[str], whitelist: Ite
         if len(parts) > 1:
             full_names.add("".join(parts))
     found = []
-    manual_patterns = [re.compile(r"\b" + re.escape(term) + r"\b", re.IGNORECASE)
-                       for term in manual_terms if term.strip()]
+    # Dieselbe Suche wie die Ausgabesperre, dazu Bindestrich und Punkt als Trenner ("info@pflegeheim-sankt-anna.de").
+    manual_patterns = [_term_pattern(variant) for term in manual_terms
+                       if term.strip() and not _is_fully_whitelisted(term, whitelist)
+                       for variant in (term, *_spelling_variants(term))]
     for match in EMAIL_PATTERN.finditer(text):
         email = match.group("email")
         local, domain = email.casefold().rsplit("@", 1)
@@ -1809,9 +1864,17 @@ def _find_sensitive_emails(text: str, known_names: Iterable[str], whitelist: Ite
                 or trusted_parts.intersection(address_parts)
                 or trusted_compounds.intersection(address_parts)
                 or any(name in compact for name in full_names)
-                or any(pattern.search(email) for pattern in manual_patterns))):
+                or any(pattern.search(form) for pattern in manual_patterns
+                       for form in (email, re.sub(r"[.-]", " ", email.rpartition(".")[0]))))):
             found.append(email)  # exact spelling is needed for replacement and roundtrip
     return found
+
+
+def _terms_in_addresses(manual_terms: Iterable[str], found: Dict[str, List[str]]) -> List[str]:
+    """Was eine Mailadresse verrät: Begriffsliste, gefundene Namen und Einrichtungen, auch ohne deren Ort."""
+    anchors = [_institution_name_end(name.split()[0]) for name in found["institutions"]]
+    return [*manual_terms, *found["ner_person_names"], *found["table_row_names"], *found["institutions"],
+            *filter(None, anchors)]
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -2141,13 +2204,43 @@ def _is_everyday_word(match: "re.Match", term: str, profile: "AnonymProfile") ->
     return nlp is None or nlp.vocab.has_vector(word)
 
 
-def _apply_replacements(text: str, sorted_replacements: List[Tuple[str, str]]) -> Tuple[str, int]:
-    """Wendet laengstens-zuerst sortierte Ersetzungen an Wortgrenzen an."""
+# Eingesetzte Platzhalter: "[BERUF_ANGEHOERIGE_001_ANON]", im Workflow auch "BEGRIFF_01" und "KENNUNG_01"
+PLACEHOLDER_PATTERN = re.compile(r"\[[A-Z0-9_ -]{1,80}_ANON\]|(?<![^\W_])(?:BEGRIFF|KENNUNG)_\d{2,}(?!\d)")
+
+
+def _replace_each_once(text: str, sorted_replacements: List[Tuple[str, str]], replace) -> Tuple[str, int]:
+    """Ein eingesetzter Ersatz ist fertig: Kein weiterer Begriff ändert ihn.
+
+    Sonst wird aus "[BERUF_ANGEHOERIGE_001_ANON]" ein "[PERSON001_ANGEHOERIGE_001_ANON]", sobald "Beruf" als Name
+    gilt, und niemand kann es zurückübersetzen. Bis zum Schluss steht deshalb je Ersatz ein Zeichen aus dem privaten
+    Unicode-Bereich im Text. Das gilt auch für Platzhalter, die schon da sind: Das Bundle wird aus bereits
+    anonymisierten Dateien gebaut. Der Text um einen Platzhalter stammt aus der Akte und wird weiter ersetzt.
+    """
+    held: Dict[str, str] = {}
+
+    def slot(value: str) -> str:
+        return held.setdefault(value, chr(0xF0000 + len(held)))
+
+    def hold(value: str) -> str:
+        if PLACEHOLDER_PATTERN.search(value):
+            return PLACEHOLDER_PATTERN.sub(lambda match: slot(match.group(0)), value)
+        return slot(value)
+
+    olds = "\n".join(old for old, _new in sorted_replacements)  # Rückweg: hier sind die Platzhalter die Suchbegriffe
+    text = re.sub("[\U000F0000-\U0010FFFF]", lambda match: slot(match.group(0)), text)
+    text = PLACEHOLDER_PATTERN.sub(
+        lambda match: match.group(0) if match.group(0) in olds else slot(match.group(0)), text)
     count = 0
     for old, new in sorted_replacements:
-        text, occurrences = _replace_word_boundary(text, old, new)
+        text, occurrences = replace(text, old, new, hold)
         count += occurrences
-    return text, count
+    values = {char: value for value, char in held.items()}
+    return re.sub("[\U000F0000-\U0010FFFF]", lambda match: values[match.group(0)], text), count
+
+
+def _apply_replacements(text: str, sorted_replacements: List[Tuple[str, str]]) -> Tuple[str, int]:
+    """Wendet laengstens-zuerst sortierte Ersetzungen an Wortgrenzen an."""
+    return _replace_each_once(text, sorted_replacements, _replace_word_boundary)
 
 
 def _replace_in_filename(name: str, sorted_replacements: List[Tuple[str, str]]) -> Tuple[str, int]:
@@ -2160,8 +2253,9 @@ def _replace_in_filename(name: str, sorted_replacements: List[Tuple[str, str]]) 
     greift dort NICHT, da "_" ein Wortzeichen ist und somit keine Wortgrenze
     vor "Max" in "Bericht_Max_Mustermann.pdf" existiert.
     """
-    count = 0
-    for old, new in sorted_replacements:
+    def replace(name, old, new, hold):
+        count = 0
+        new = re.sub(r'[\\/:*?"<>|]', "-", new)  # Tarnwerte wie "030/23125123" bringen keine Pfadzeichen hinein
         for old_v, new_v in (
             (old, new),
             (old.replace(" ", "_"), new.replace(" ", "_")),
@@ -2169,8 +2263,10 @@ def _replace_in_filename(name: str, sorted_replacements: List[Tuple[str, str]]) 
         ):
             if old_v and old_v in name:
                 count += name.count(old_v)
-                name = name.replace(old_v, new_v)
-    return name, count
+                name = name.replace(old_v, hold(new_v))
+        return name, count
+
+    return _replace_each_once(name, sorted_replacements, replace)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -2535,7 +2631,7 @@ class DocumentAnonymizer:
             ner_names = _confirmed_names(ner_names, text)
         found["ner_person_names"] = ner_names
         found["emails"] = _find_sensitive_emails(text, [*ner_names, *found["table_row_names"]], allowed,
-            manual_terms or [], trusted_names=known_names or [])
+            _terms_in_addresses(manual_terms or [], found), trusted_names=known_names or [])
 
         contextual = _contextual_sensitive_values(text, whitelist=allowed)
         for key in ("person_dates", "ages", "genetics", "parent_professions", "family_health",
@@ -2627,7 +2723,10 @@ class DocumentAnonymizer:
             for name in names if name
         ]
         used_values = {value for category in mappings.values() for value in category.values()}
-        for candidate in [*scanned_data.get("table_row_names", []), *scanned_data.get("ner_person_names", [])]:
+        candidates = [*scanned_data.get("table_row_names", []), *scanned_data.get("ner_person_names", [])]
+        # "KOWALSKI" in einer Überschrift: eigener Platzhalter, sonst käme die Schreibweise nicht zurück
+        candidates += [name.upper() for name in candidates if not source_text or name.upper() in source_text]
+        for candidate in candidates:
             if not candidate:
                 continue
             name = _strip_whitelisted_spans(candidate, whitelist or []).strip()
@@ -2688,22 +2787,21 @@ class DocumentAnonymizer:
         for email in scanned_data.get("emails", []):
             if email and email not in existing_keys:
                 mappings.setdefault("emails", {})
-                mappings["emails"][email] = (
-                    _generate_fake_email(email, excluded_name_parts=excluded_name_parts)
-                    if excluded_name_parts else _generate_fake_email(email)
+                mappings["emails"][email] = _unused(
+                    lambda: _generate_fake_email(email, excluded_name_parts=excluded_name_parts)
+                    if excluded_name_parts else _generate_fake_email(email), mappings["emails"].values()
                 )
                 existing_keys.add(email)
 
         for address in scanned_data.get("addresses", []):
             if address and address not in existing_keys:
                 mappings.setdefault("addresses", {})
-                mappings["addresses"][address] = _generate_fake_address()
+                mappings["addresses"][address] = _unused(_generate_fake_address, mappings["addresses"].values())
                 existing_keys.add(address)
 
         for institution in scanned_data.get("institutions", []):
             if institution and institution not in existing_keys:
-                mappings.setdefault("institutions", {})
-                mappings["institutions"][institution] = _generate_fake_institution(institution)
+                _add_institution(mappings, institution)
                 existing_keys.add(institution)
 
         DocumentAnonymizer._add_contextual_mappings(mappings, scanned_data)
@@ -2815,6 +2913,9 @@ class DocumentAnonymizer:
                 )
                 self._used_names.add(fake)
                 mappings["names"][name] = fake
+
+        for name, fake in list(mappings["names"].items()):  # Überschriften: "WENDLINGER, BEN"
+            mappings["names"].setdefault(name.upper(), fake.upper())
 
         # Geburtsdatum
         mappings["dates"][geburtsdatum] = fake_geb
@@ -3082,7 +3183,8 @@ class DocumentAnonymizer:
         # A titled person may be introduced in another file of the same dossier.
         allowed = [*self.global_whitelist.get("names", []), *self.global_whitelist.get("organizations", []), *whitelist]
         combined["emails"] = _find_sensitive_emails(" ".join(email_candidates),
-            [*combined["ner_person_names"], *combined["table_row_names"]], allowed, manual_terms, trusted_names=known_names)
+            [*combined["ner_person_names"], *combined["table_row_names"]], allowed,
+            _terms_in_addresses(manual_terms, combined), trusted_names=known_names)
         return combined
 
     def anonymize_file(self, filepath: str, profile: AnonymProfile) -> Tuple[bool, int]:
@@ -3354,14 +3456,9 @@ class DocumentAnonymizer:
                     p_text = "".join(run.text or "" for run in runs)
                     if not p_text:
                         return
-                    new_p_text = p_text
-                    changed = False
-                    for old, new in sorted_replacements:
-                        new_p_text, n = _replace_word_boundary(new_p_text, old, new)
-                        if n:
-                            count += n
-                            changed = True
-                    if changed and new_p_text != p_text:
+                    new_p_text, n = _apply_replacements(p_text, sorted_replacements)
+                    count += n
+                    if new_p_text != p_text:
                         for run in runs:
                             run.text = ""
                         if runs:
@@ -3406,13 +3503,7 @@ class DocumentAnonymizer:
         except UnicodeDecodeError:
             text = path.read_text(encoding="latin-1")
 
-        count = 0
-        sorted_replacements = self._sorted_replacements(profile)
-
-        for old, new in sorted_replacements:
-            text, occurrences = _replace_word_boundary(text, old, new)
-            count += occurrences
-
+        text, count = _apply_replacements(text, self._sorted_replacements(profile))
         path.write_text(text, encoding="utf-8")
         return True, count
 
@@ -3477,13 +3568,7 @@ class DocumentAnonymizer:
             path.unlink(missing_ok=True)
             return False, 0, None
 
-        count = 0
-        sorted_replacements = self._sorted_replacements(profile)
-
-        for old, new in sorted_replacements:
-            text, occurrences = _replace_word_boundary(text, old, new)
-            count += occurrences
-
+        text, count = _apply_replacements(text, self._sorted_replacements(profile))
         return True, count, self._write_converted_txt(path, text)
 
     @staticmethod
@@ -3663,12 +3748,9 @@ class DocumentAnonymizer:
                     if cell.value is not None and str(cell.value).strip():
                         had_content = True
                     if cell.value and isinstance(cell.value, str):
-                        original = cell.value
-                        new_value = original
-                        for old, new in sorted_replacements:
-                            new_value, occurrences = _replace_word_boundary(new_value, old, new)
-                            count += occurrences
-                        if new_value != original:
+                        new_value, occurrences = _apply_replacements(cell.value, sorted_replacements)
+                        count += occurrences
+                        if new_value != cell.value:
                             cell.value = new_value
                     elif isinstance(cell.value, (datetime, date)) and date_mappings:
                         # Excel speichert Datumszellen (z.B. Geburtsdatum in
@@ -3715,37 +3797,11 @@ class DocumentAnonymizer:
         return True, count
 
     @staticmethod
-    def _mask_profile_replacements_for_scan(text: str, profile: AnonymProfile) -> str:
-        """Hide applied synthetic values from residual detection only."""
-        source_values = {
-            key.casefold() for mapping in profile.mappings.values() for key in mapping if key
-        }
-        replacements = {
-            value for mapping in profile.mappings.values() for key, value in mapping.items()
-            if value and value.casefold() not in source_values
-        }
-        residual_text = text
-        for value in sorted(replacements, key=len, reverse=True):
-            parts = value.split()
-            body = r"[\s_]+".join(re.escape(part) for part in parts) if len(parts) > 1 else re.escape(value)
-            # Underscores separate names in attachment filenames (e.g. Felix_Bergmann).
-            pattern = r"(?<![^\W_])" + body + r"(?![^\W_])"
-            # Keep harmless context around a contextual placeholder. For
-            # example, retaining "3–4 Jahre" prevents the remaining phrase
-            # "der Bruder ist alt" from being misread as a parent profession.
-            placeholder_pattern = r"\[[A-Z0-9_ -]{1,80}_ANON\]"
-            safe_context = (
-                re.sub(placeholder_pattern, "", value, flags=re.IGNORECASE).strip()
-                if re.search(placeholder_pattern, value, flags=re.IGNORECASE) else ""
-            )
-            replacement = safe_context if safe_context else " "
-            residual_text = re.sub(pattern, lambda _match: replacement, residual_text, flags=re.IGNORECASE)
-        return residual_text
-
-    @staticmethod
     def _has_unmasked_sensitive_findings(text: str, profile: AnonymProfile) -> bool:
         """Strict output gate: mapped identities and hard identifiers only."""
-        normalized_text = unicodedata.normalize("NFC", text)
+        # "BERUF" in "[BERUF_ANGEHOERIGE_001_ANON]" ist kein Rest aus der Akte.
+        normalized_text = PLACEHOLDER_PATTERN.sub(
+            lambda match: " " * len(match.group(0)), unicodedata.normalize("NFC", text))
         # A replacement that equals a mapped original (e.g. an identity mapping)
         # is still the real value and never counts as a safe output.
         originals = {

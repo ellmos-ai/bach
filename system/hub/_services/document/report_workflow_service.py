@@ -91,7 +91,6 @@ try:
         _generate_fake_address,
         _apply_replacements,
         _date_variant_pairs,
-        EMAIL_PATTERN,
         TARN_VORNAMEN,
         TARN_VORNAMEN_M,
         TARN_VORNAMEN_W,
@@ -133,7 +132,6 @@ except ImportError:
         _generate_fake_address,
         _apply_replacements,
         _date_variant_pairs,
-        EMAIL_PATTERN,
         TARN_VORNAMEN,
         TARN_VORNAMEN_M,
         TARN_VORNAMEN_W,
@@ -463,7 +461,7 @@ def _assert_no_identity_terms(terms, *parts, birth_date: str = "", case_parts=()
                                  if allowed_values else r"(?!)")
 
     def find(pattern, value):
-        value = _fold(value)
+        value = _fold(_anon.PLACEHOLDER_PATTERN.sub(" ", value))  # "ALTER" im Platzhalter ist kein Name
         spans = [m.span() for m in allowed_pattern.finditer(value)]
         return {m.group(0) for m in pattern.finditer(value)
                 if not any(start <= m.start() and m.end() <= end for start, end in spans)}
@@ -492,33 +490,8 @@ def _assert_no_identity_terms(terms, *parts, birth_date: str = "", case_parts=()
 
 def _restore_original_values(text: str, mappings: Dict[str, str]) -> str:
     """Replace only source matches, never reprocess restored original identities."""
-    keys = sorted((key for key in mappings if key), key=lambda key: (-len(key), key))
-    if not keys:
-        return text
-    # Gleiche Wortgrenzen wie die Ersetzung (_replace_word_boundary). Genitiv des Tarnwerts ("Vogels Mutter")
-    # -> Genitiv des Originals; nur -s, weil Tarnnamen wie "Bauer" sonst gewoehnliche Woerter ("Bauern")
-    # zurueckuebersetzen wuerden.
-    def alternative(key):
-        left = r"(?<![^\W_])" if re.match(r"\w", key[0]) else ""
-        right = r"(?![^\W_])" if re.match(r"\w", key[-1]) else ""
-        return left + re.escape(key) + ("s?" if key[-1].isalpha() and len(key) >= 3 else "") + right
-
-    pattern = re.compile("|".join(alternative(key) for key in keys))
-    email_spans = [match.span("email") for match in EMAIL_PATTERN.finditer(text)]
-
-    def replace(match):
-        found = match.group(0)
-        key, sfx = (found, "") if found in mappings else (found[:-1], found[-1])
-        if "@" not in key and any(
-            start <= match.start() and match.end() <= end for start, end in email_spans
-        ):
-            return found
-        original = mappings[key]
-        if sfx and original[-1:].lower() in ("s", "ß", "x", "z"):
-            sfx = "'"  # "Jonas'" statt "Jonass"
-        return original + sfx
-
-    return pattern.sub(replace, text)
+    pairs = sorted(((key, value) for key, value in mappings.items() if key), key=lambda pair: (-len(pair[0]), pair[0]))
+    return _apply_replacements(text, pairs)[0]
 
 
 @dataclass
@@ -1188,18 +1161,19 @@ Interpersonelle Interaktionen:
             # E-Mail-Adressen (kein Klartextwert im Log)
             for email in scanned.get("emails", []):
                 if email not in wl:
-                    fake_email = _generate_fake_email(excluded_name_parts=excluded_name_parts)
-                    mappings["emails"][email] = fake_email
+                    mappings["emails"][email] = _anon._unused(
+                        lambda: _generate_fake_email(excluded_name_parts=excluded_name_parts),
+                        mappings["emails"].values())
 
             # Straßenadressen (kein Klartextwert im Log)
             for addr in scanned.get("addresses", []):
                 if addr not in wl:
-                    fake_addr = _generate_fake_address()
-                    mappings["addresses"][addr] = fake_addr
+                    mappings["addresses"][addr] = _anon._unused(
+                        _generate_fake_address, mappings["addresses"].values())
 
             for institution in scanned.get("institutions", []):
                 if not _anon._is_fully_whitelisted(institution, wl):
-                    mappings.setdefault("institutions", {})[institution] = _anon._generate_fake_institution(institution)
+                    _anon._add_institution(mappings, institution)
 
             # Kontextuelle Erkennungen (u. a. Personendaten, Alter, Genetik,
             # Angehörigenangaben, OCR-Kontaktzeilen und Domains) werden wie
@@ -1618,15 +1592,7 @@ Interpersonelle Interaktionen:
         # Dieselbe Liste wie fuer den Inhalt (Whitelist, Umschriften wie "Bericht_Joerg_Mueller", R6-3)
         sorted_mappings = DocumentAnonymizer._sorted_replacements(profile.to_anonym_profile())
 
-        new_filename = filename
-        changed = False
-
-        for old, new in sorted_mappings:
-            if old in new_filename:
-                # Ersatzwerte (z.B. Fake-Telefon "030/23125123") duerfen keine
-                # Pfadzeichen in den Dateinamen bringen
-                new_filename = new_filename.replace(old, re.sub(r'[\\/:*?"<>|]', "-", new))
-                changed = True
+        new_filename, changed = _anon._replace_in_filename(filename, sorted_mappings)
 
         if changed:
             new_path = filepath.parent / f"{new_filename}{suffix}"
