@@ -54,7 +54,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # AES-Verschluesselung
 try:
@@ -69,13 +69,12 @@ except ImportError:
 # Word-Dokumente
 try:
     from docx import Document
-    from docx.text.paragraph import Paragraph as DocxParagraph
-    from docx.text.run import Run as DocxRun
+    from docx.opc.oxml import serialize_part_xml
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import qn as docx_qn
     DOCX_AVAILABLE = True
 except ImportError:
     DOCX_AVAILABLE = False
-    DocxParagraph = None
-    DocxRun = None
 
 # PDF-Verarbeitung (PyMuPDF)
 try:
@@ -83,13 +82,6 @@ try:
     FITZ_AVAILABLE = True
 except ImportError:
     FITZ_AVAILABLE = False
-
-# PDF-Verschluesselung (pikepdf)
-try:
-    import pikepdf
-    PIKEPDF_AVAILABLE = True
-except ImportError:
-    PIKEPDF_AVAILABLE = False
 
 # Excel-Verarbeitung (openpyxl)
 try:
@@ -2406,7 +2398,11 @@ def _replace_in_filename(name: str, sorted_replacements: List[Tuple[str, str]]) 
 # Anonymisierer
 # ═══════════════════════════════════════════════════════════════
 
-CONVERTED_TO_TXT_SUFFIXES = (".doc", ".msg")
+def converted_output_name(path: Path) -> Path:
+    """.doc/.msg -> <name>.txt, .pdf -> <name>.pdf.txt: Ein Bericht liegt oft als Word-Datei und als PDF in der Akte."""
+    if path.suffix.lower() == ".pdf":
+        return path.with_name(path.name + ".txt")
+    return path.with_suffix(".txt") if path.suffix.lower() in (".doc", ".msg") else path
 
 
 def claim_output_name(claimed: Dict[str, str], target: Path, source: Path, check_disk: bool = False) -> Path:
@@ -2419,7 +2415,7 @@ def claim_output_name(claimed: Dict[str, str], target: Path, source: Path, check
     zusaetzlich ein bereits vorhandener fremder Ausgabepfad abgelehnt (bleibt
     unveraendert). Wirft FileExistsError mit beiden Quellnamen.
     """
-    final = target.with_suffix(".txt") if target.suffix.lower() in CONVERTED_TO_TXT_SUFFIXES else target
+    final = converted_output_name(target)
     key = str(final).casefold()
     if key in claimed:
         raise FileExistsError(
@@ -2591,58 +2587,46 @@ def ensure_disjoint_roots(source: Path, target: Path) -> None:
         raise ValueError("Quell- und Ausgabeordner duerfen weder gleich noch ineinander verschachtelt sein")
 
 
-def _docx_root(container):
-    root = getattr(container, "_element", None)
-    return root if root is not None else getattr(container, "element", None)
+def _docx_parts(doc):
+    """(Teil, Wurzel) für jeden Word-Teil mit Text: Haupttext zuerst, dann Kopf-/Fußzeilen, Fußnoten und Kommentare."""
+    parts = [part for part in doc.part.package.iter_parts()
+             if "wordprocessingml" in part.content_type and part.content_type.endswith("+xml")]
+    for part in sorted(parts, key=lambda part: part is not doc.part):
+        element = getattr(part, "element", None)
+        yield part, element if element is not None else parse_xml(part.blob)
 
 
-def _iter_docx_textbox_paragraphs(container):
-    if not DOCX_AVAILABLE:
-        return
-    root = _docx_root(container)
-    if root is None:
-        return
-    for paragraph_xml in root.xpath(".//w:txbxContent//w:p"):
-        yield DocxParagraph(paragraph_xml, container)
+def _docx_text(doc) -> str:
+    """Text aller Absätze, auch in verschachtelten Tabellen, Formularfeldern und Textfeldern."""
+    return "\n".join(_docx_paragraph_text(p) for _part, root in _docx_parts(doc) for p in root.iter(docx_qn("w:p")))
 
 
-def _docx_container_text(container) -> List[str]:
-    paragraphs = [_docx_paragraph_text(paragraph) for paragraph in getattr(container, "paragraphs", [])]
-    for table in getattr(container, "tables", []):
-        for row in table.rows:
-            for cell in row.cells:
-                paragraphs.extend(_docx_paragraph_text(p) for p in cell.paragraphs)
-    paragraphs.extend(_docx_paragraph_text(p) for p in _iter_docx_textbox_paragraphs(container))
-    return paragraphs
+def _in_this_paragraph(node, paragraph) -> bool:
+    """False für Text eines Textfelds, das im Absatz verankert ist; er hat eigene Absätze."""
+    return next(node.iterancestors(docx_qn("w:p")), None) is paragraph
 
 
 def _docx_paragraph_text(paragraph) -> str:
-    """Read visible text nodes, including hyperlink runs and text boxes."""
-    element = getattr(paragraph, "_p", None)
-    if element is None:
-        return str(getattr(paragraph, "text", "") or "")
+    """Sichtbarer Text des Absatzes samt Links und Formularfeldern."""
     pieces = []
-    for node in element.iter():
-        # Text boxes are extracted as their own paragraphs by
-        # _iter_docx_textbox_paragraphs(). Exclude their descendants here so
-        # the parent paragraph does not concatenate the same text twice.
-        parent = node.getparent()
-        in_textbox = False
-        while parent is not None and parent is not element:
-            if parent.tag.rsplit("}", 1)[-1] == "txbxContent":
-                in_textbox = True
-                break
-            parent = parent.getparent()
-        if in_textbox:
-            continue
-        local_name = node.tag.rsplit("}", 1)[-1]
-        if local_name == "t":
-            pieces.append(node.text or "")
-        elif local_name == "tab":
-            pieces.append("\t")
-        elif local_name in ("br", "cr"):
-            pieces.append("\n")
+    for node in paragraph.iter(*map(docx_qn, ("w:t", "w:tab", "w:br", "w:cr"))):
+        if _in_this_paragraph(node, paragraph):
+            pieces.append((node.text or "") if node.tag == docx_qn("w:t")
+                          else "\t" if node.tag == docx_qn("w:tab") else "\n")
     return "".join(pieces)
+
+
+# Silbentrennung am Zeilenende ("Wend-/linger"), nicht "Eltern-/und Kindgespräch" oder "Hilfeplan-/Gespräch".
+_LINE_END_HYPHEN = re.compile(r"(?<=[a-zäöüß])[-\u00ad] ?\n(?=[a-zäöüß])(?!(?:und|oder|bzw|sowie|bis)\b)")
+
+
+def _phone_number_as_text(value):
+    """Excel speichert 07461 12345 oft als Zahl 746112345: ab neun Stellen wieder als Nummer lesen."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, int) and 10 ** 8 <= value < 10 ** 13:
+        return f"+{value}" if str(value).startswith("49") and value >= 10 ** 10 else f"0{value}"
+    return value
 
 
 class DocumentAnonymizer:
@@ -3110,14 +3094,7 @@ class DocumentAnonymizer:
             if suffix == ".docx":
                 if not DOCX_AVAILABLE:
                     raise RuntimeError("python-docx ist nicht verfügbar")
-                doc = Document(str(path))
-                paragraphs = _docx_container_text(doc)
-                for section in doc.sections:
-                    for part in (section.header, section.first_page_header, section.even_page_header,
-                                 section.footer, section.first_page_footer, section.even_page_footer):
-                        if part:
-                            paragraphs.extend(_docx_container_text(part))
-                text = "\n".join(paragraphs)
+                text = _docx_text(Document(str(path)))
 
             elif suffix == ".doc":
                 # Altes Word-Binaerformat -- python-docx kann das NICHT lesen.
@@ -3140,7 +3117,7 @@ class DocumentAnonymizer:
                 try:
                     extracted_pages = []
                     for page in doc:
-                        page_text = page.get_text()
+                        page_text = _LINE_END_HYPHEN.sub("", page.get_text())
                         if page.get_images(full=True) and not page_text.strip():
                             raise ValueError("PDF enthält eine Bildseite ohne Textebene")
                         extracted_pages.append(page_text)
@@ -3156,10 +3133,11 @@ class DocumentAnonymizer:
                 wb = openpyxl.load_workbook(str(path), data_only=False)
                 extracted_lines = []
                 for sheet in wb.worksheets:
+                    extracted_lines.append(sheet.title)
                     for row in sheet.iter_rows():
                         values = []
                         for cell in row:
-                            value = cell.value
+                            value = _phone_number_as_text(cell.value)
                             if isinstance(value, (datetime, date)):
                                 values.append(value.isoformat()[:10])
                             else:
@@ -3383,6 +3361,8 @@ class DocumentAnonymizer:
             success, count, output_path = self._convert_doc_to_txt(path, profile)
         elif suffix == ".msg":
             success, count, output_path = self._convert_msg_to_txt(path, profile)
+        elif suffix == ".pdf":
+            success, count, output_path = self._convert_pdf_to_txt(path, profile)
         else:
             success, count = self._apply_profile_in_place(path, profile)
             output_path = path if path.exists() else None
@@ -3417,8 +3397,6 @@ class DocumentAnonymizer:
             return self._anonymize_docx(path, profile)
         elif suffix == ".txt" or suffix == ".md":
             return self._anonymize_text(path, profile)
-        elif suffix == ".pdf":
-            return self._anonymize_pdf(path, profile)
         elif suffix in (".xlsx", ".xls"):
             return self._anonymize_excel(path, profile)
         elif suffix == ".eml":
@@ -3565,57 +3543,34 @@ class DocumentAnonymizer:
 
         doc = Document(str(path))
         count = 0
-
         sorted_replacements = self._sorted_replacements(profile)
 
-        # Gemeinsame Wortgrenzen-Ersetzung (verhindert kaputte Fragmente
-        # wie "Person026sbesonderheiten" statt "Wahrnehmungsbesonderheiten",
-        # wenn ein NER-erkannter Einzelwort-Name zufaellig Praefix eines
-        # laengeren deutschen Kompositums ist).
-        def replace_in_paragraphs(paragraphs):
-            nonlocal count
-            for paragraph in paragraphs:
-                def replace_run_group(runs):
-                    nonlocal count
-                    p_text = "".join(run.text or "" for run in runs)
-                    if not p_text:
-                        return
-                    new_p_text, n = _apply_replacements(p_text, sorted_replacements)
+        for part, root in _docx_parts(doc):
+            for paragraph in root.iter(docx_qn("w:p")):
+                # Läufe mit gleichem Elternteil (Absatz, Link, Formularfeld) gehören zusammen: So wird auch ein Wort
+                # ersetzt, das mitten drin die Formatierung wechselt, und der Link bleibt erhalten.
+                groups: Dict[Any, list] = {}
+                for run in paragraph.iter(docx_qn("w:r")):
+                    if _in_this_paragraph(run, paragraph):
+                        groups.setdefault(run.getparent(), []).append(run)
+                for runs in groups.values():
+                    text = "".join(run.text for run in runs)
+                    new_text, n = _apply_replacements(text, sorted_replacements)
                     count += n
-                    if new_p_text != p_text:
+                    if new_text != text:
                         for run in runs:
                             run.text = ""
-                        if runs:
-                            runs[0].text = new_p_text
-
-                # Direct paragraph runs are replaced together, so a word split
-                # by formatting remains detectable without crossing links.
-                replace_run_group(list(paragraph.runs))
-                # python-docx exposes hyperlink runs separately from paragraph.runs.
-                # Preserve the relationship while replacing their visible text.
-                for hyperlink in paragraph._p.xpath("./w:hyperlink"):
-                    hyperlink_runs = [DocxRun(run_xml, paragraph)
-                                      for run_xml in hyperlink.xpath("./w:r")]
-                    replace_run_group(hyperlink_runs)
-
-        def replace_in_container(container):
-            replace_in_paragraphs(getattr(container, "paragraphs", []))
-            for table in getattr(container, "tables", []):
-                for row in table.rows:
-                    for cell in row.cells:
-                        replace_in_paragraphs(cell.paragraphs)
-            replace_in_paragraphs(list(_iter_docx_textbox_paragraphs(container)))
-
-        replace_in_container(doc)
-
-        # Header/Footer
-        for section in doc.sections:
-            for header in [section.header, section.first_page_header, section.even_page_header]:
-                if header:
-                    replace_in_container(header)
-            for footer in [section.footer, section.first_page_footer, section.even_page_footer]:
-                if footer:
-                    replace_in_container(footer)
+                        runs[0].text = new_text
+            # Gelöschter Text (Änderungen nachverfolgen), Feldbefehle und Linkziele sieht nur, wer die Datei untersucht.
+            for node in root.iter(docx_qn("w:delText"), docx_qn("w:instrText")):
+                node.text = _apply_replacements(node.text or "", sorted_replacements)[0]
+            for rel in part.rels.values():
+                if rel.is_external:
+                    rel._target = _apply_replacements(rel.target_ref, sorted_replacements)[0]
+            if getattr(part, "element", None) is None:
+                part._blob = serialize_part_xml(root)
+        for field in ("author", "last_modified_by", "title", "subject", "keywords", "comments", "category"):
+            setattr(doc.core_properties, field, "")
 
         doc.save(str(path))
         return True, count
@@ -3645,7 +3600,7 @@ class DocumentAnonymizer:
         wird die unkonvertierte Kopie entfernt (fail-closed, kein Klartext-Rest) und
         FileExistsError geworfen; die vorhandene Datei bleibt unveraendert.
         """
-        txt_path = path.with_suffix(".txt")
+        txt_path = converted_output_name(path)
         try:
             handle = txt_path.open("x", encoding="utf-8")
         except FileExistsError:
@@ -3867,8 +3822,17 @@ class DocumentAnonymizer:
         # Alle Tabellenblätter durchgehen
         for sheet_name in wb.sheetnames:
             sheet = wb[sheet_name]
+            title, _n = _apply_replacements(sheet.title, sorted_replacements)
+            if title != sheet.title:
+                sheet.title = re.sub(r"[\[\]:*?/\\]", "", title)[:31]
+            for lines in (sheet.oddHeader, sheet.evenHeader, sheet.firstHeader,
+                          sheet.oddFooter, sheet.evenFooter, sheet.firstFooter):
+                lines.left.text = lines.center.text = lines.right.text = None
             for row in sheet.iter_rows():
                 for cell in row:
+                    cell.comment = None
+                    if cell.value != _phone_number_as_text(cell.value):
+                        cell.value = _phone_number_as_text(cell.value)
                     if cell.value is not None and str(cell.value).strip():
                         had_content = True
                     if cell.value and isinstance(cell.value, str):
@@ -3906,6 +3870,7 @@ class DocumentAnonymizer:
                                 cell.value = fake_str
                                 count += 1
 
+        wb.properties = type(wb.properties)()
         wb.save(str(path))
         wb.close()
         # Der Excel-Pfad wird nach dem Schreiben erneut über dieselbe
@@ -4048,88 +4013,15 @@ class DocumentAnonymizer:
             return new_path
         return filepath
 
-    def _anonymize_pdf(self, path: Path, profile: AnonymProfile,
-                       encrypt_password: Optional[str] = None) -> Tuple[bool, int]:
+    def _convert_pdf_to_txt(self, path: Path, profile: AnonymProfile) -> Tuple[bool, int, Optional[Path]]:
+        """PDF -> <name>.pdf.txt mit Tarnnamen, wie bei .doc und .msg.
+
+        Geschwärzt stand im Prompt "Frau  berichtete", von "Wend-/linger" blieb "linger" stehen, und Stempel,
+        Anmerkungen und Dokumenteigenschaften behielten den Klartext.
         """
-        PDF-Anonymisierung via PyMuPDF (fitz) Schwärzung + pikepdf AES-256 Verschluesselung.
-
-        Hybrid-Ansatz aus:
-          - DokuZentrum RedactionDetector (Erkennungslogik)
-          - PDFSchwaerzer Pro (Redact+Encrypt Pipeline)
-
-        Pipeline:
-          1. PDF oeffnen (fitz)
-          2. Fuer jede Seite: Sensitive Begriffe suchen und schwärzen
-          3. Geschwärztes PDF speichern
-          4. Optional: AES-256 verschluesseln (pikepdf, R=6)
-
-        Args:
-            path: PDF-Datei
-            profile: Anonymisierungsprofil mit Mappings
-            encrypt_password: Optionales Passwort fuer PDF-Verschluesselung
-        """
-        if not FITZ_AVAILABLE:
-            return False, 0
-
-        # Alle zu schwärzenden Begriffe sammeln (Original-Namen, nicht Tarnnamen)
-        sensitive_words = []
-        for category in profile.mappings.values():
-            for original_text in category.keys():
-                if len(original_text) >= 2:
-                    sensitive_words.append(original_text)
-                    sensitive_words.extend(_spelling_variants(original_text))
-
-        # Nach Laenge sortieren (laengste zuerst)
-        sensitive_words.sort(key=len, reverse=True)
-
-        if not sensitive_words:
-            return True, 0
-
-        count = 0
-        import shutil
-        temp_path = path.with_suffix(".tmp.pdf")
-
-        try:
-            doc = fitz.open(str(path))
-
-            for page in doc:
-                for word in sensitive_words:
-                    hits = page.search_for(word)
-                    for rect in hits:
-                        page.add_redact_annot(rect, fill=(0, 0, 0))
-                        count += 1
-                page.apply_redactions()
-
-            # Immer in Temp-Datei speichern (fitz verbietet non-incremental save zum Original)
-            doc.save(str(temp_path))
-            doc.close()
-
-            # Optional: AES-256 Verschluesselung (pikepdf, R=6)
-            if encrypt_password and PIKEPDF_AVAILABLE:
-                try:
-                    pdf = pikepdf.open(str(temp_path))
-                    enc = pikepdf.Encryption(
-                        owner=encrypt_password,
-                        user=encrypt_password,
-                        R=6
-                    )
-                    pdf.save(str(path), encryption=enc)
-                    pdf.close()
-                    temp_path.unlink()
-                except Exception:
-                    # Fallback: Unverschluesselt
-                    if temp_path.exists():
-                        shutil.move(str(temp_path), str(path))
-            else:
-                if temp_path.exists():
-                    shutil.move(str(temp_path), str(path))
-
-            return True, count
-
-        except Exception:
-            if temp_path.exists():
-                temp_path.unlink()
-            return False, 0
+        text, count = _apply_replacements(
+            self.extract_text_from_file_strict(str(path)), self._sorted_replacements(profile))
+        return True, count, self._write_converted_txt(path, text)
 
 
 # ═══════════════════════════════════════════════════════════════

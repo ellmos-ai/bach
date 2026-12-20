@@ -6,6 +6,7 @@ Tests ohne spaCy-Modelle laufen; Anrede+Name erkennt weiterhin der echte Code.
 from __future__ import annotations
 
 import sys
+import zipfile
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -495,6 +496,82 @@ def test_real_numbers_are_still_masked(direct, text, number):
     masked, restored, _profile = direct(text)
     assert masked is not None and number not in masked
     assert restored == text
+
+
+# ── Word, Excel, PDF: jede Stelle mit Text, und im Prompt steht der Tarnname ──
+
+def _nested_word(path):
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+    doc = anonymizer.Document()
+    doc.core_properties.author = doc.core_properties.title = "Petra Wendlinger"
+    doc.sections[0].header.paragraphs[0].text = "Akte Ben Wendlinger"
+    inner = doc.add_table(rows=1, cols=2).cell(0, 1).add_table(rows=1, cols=2)
+    inner.cell(0, 0).text, inner.cell(0, 1).text = "Mutter", "Petra Wendlinger in der Tabelle"
+    run = "<w:r><w:t>{}</w:t></w:r>"
+    for wrapped in (
+        "<w:sdt {ns}><w:sdtContent><w:p>" + run.format("Frau Wendlinger im Formularfeld") + "</w:p></w:sdtContent></w:sdt>",
+        "<w:p {ns}><w:ins w:id='1' w:author='x'>" + run.format("Frau Wendlinger eingefügt") + "</w:ins></w:p>",
+        "<w:p {ns}><w:del w:id='2' w:author='x'><w:r><w:delText>Frau Wendlinger weg</w:delText></w:r></w:del></w:p>",
+        "<w:p {ns}>" + run.format("Frau Wend") + run.format("linger geteilt") + "</w:p>",
+    ):
+        doc.element.body.insert(0, parse_xml(wrapped.format(ns=nsdecls("w"))))
+    doc.save(str(path))
+
+
+def _noted_workbook(path):
+    from openpyxl.comments import Comment
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "Ben Wendlinger"
+    sheet.oddHeader.center.text = "Akte Wendlinger"
+    sheet.append(["Petra Wendlinger in der Tabelle", 746112345])
+    sheet["A1"].comment = Comment("Frau Wendlinger fragen", "Petra Wendlinger")
+    book.properties.creator = "Petra Wendlinger"
+    book.save(path)
+
+
+def _hyphenated_pdf(path):
+    doc = pytest.importorskip("fitz").open()
+    page = doc.new_page()
+    for y, line in ((72, "Ben Wendlinger lacht. Frau Wend-"), (86, "linger berichtete vom Eltern-"), (100, "und Kindgespräch.")):
+        page.insert_text((72, y), line)
+    page.add_text_annot((300, 72), "Petra Wendlinger anrufen")
+    doc.set_metadata({"title": "Bericht Ben Wendlinger"})
+    doc.save(str(path))
+    doc.close()
+
+
+@pytest.mark.parametrize("filename, write, expected", [
+    ("Hilfeplan_2025.docx", _nested_word, ["{petra} in der Tabelle", "Frau {last} im Formularfeld",
+                                           "Frau {last} eingefügt", "Frau {last} geteilt"]),
+    ("Kontakte_2025.xlsx", _noted_workbook, ["{petra} in der Tabelle | 030/"]),
+    ("Arztbericht_2025.pdf", _hyphenated_pdf, ["{ben} lacht. Frau {last} berichtete vom Eltern-\nund Kindgespräch."]),
+])
+def test_every_place_with_text_reaches_the_prompt_under_its_cover_name(workflow, filename, write, expected):
+    service, session = workflow({filename: write})
+    service.anonymize_to_bundles(session)
+    names = session.profile.mappings["names"]
+    ben, petra = names[CLIENT[0]], names["Petra Wendlinger"]
+    prompt = _prompt(service, session)
+    for text in expected:
+        assert text.format(ben=ben, petra=petra, last=ben.split()[-1]) in prompt
+
+    [output] = [p for p in service._working_dir(session, "data_ano").rglob("*") if p.is_file()]
+    if output.suffix == ".txt":
+        assert output.name == "Arztbericht_2025.pdf.txt"
+        content = [output.read_bytes()]
+    else:
+        with zipfile.ZipFile(output) as archive:
+            content = [archive.read(name) for name in archive.namelist()]
+    assert not [part for part in content if b"linger" in part or b"Petra" in part or b"746112345" in part]
+
+
+def test_word_file_and_its_pdf_do_not_collide(workflow):
+    service, session = workflow({"Bericht_2025.txt": "Ben lacht.", "Bericht_2025.pdf": _hyphenated_pdf})
+    service.anonymize_to_bundles(session)
+    names = sorted(p.name for p in service._working_dir(session, "data_ano").rglob("*") if p.is_file())
+    assert names == ["Bericht_2025.pdf.txt", "Bericht_2025.txt"]
 
 
 # ── Mail, Domain, Anschrift, Kennung: nur der Wert, nie der Satz ─────────────
