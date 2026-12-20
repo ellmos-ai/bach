@@ -718,6 +718,9 @@ def test_contact_words_do_not_swallow_the_sentence(direct, sentence):
 
 @pytest.mark.parametrize("sentence, value", [
     ("Weitere Informationen stehen unter www.klinik-nord.de und im Flyer.", "www.klinik-nord.de"),
+    # Unbekannte Endung mit Klientennamen darin: Früher blieb der Name stehen und der Vorgang war gesperrt.
+    ("Die Ergotherapie steht unter www.ergo-wendlinger.example im Netz.", "www.ergo-wendlinger.example"),
+    ("Termine bucht man über https://praxis-wendlinger.io/termine, das geht schnell.", "praxis-wendlinger.io"),
     ("Bericht per Mail an k o n t a k t @ klinik . d e geschickt.", "k o n t a k t @ klinik . d e"),
     ("Bitte an kontakt @ klinik-nord . de bitte schreiben.", "kontakt @ klinik-nord . de"),
     ("Der Termin fand in der Musterstr. 12 statt, wir waren zu zweit.", "Musterstr. 12"),

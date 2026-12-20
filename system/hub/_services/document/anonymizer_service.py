@@ -922,6 +922,12 @@ OCR_DOMAIN_PATTERN = re.compile(
     + r'))(?![\w-])'
 )
 
+# Mit www. oder http(s):// davor ist es eine Webadresse, auch mit einer Endung, die die Liste oben nicht kennt.
+URL_DOMAIN_PATTERN = re.compile(
+    r"(?i)(?<![\w@.-])(?:https?://(?P<host>(?:[a-z0-9äöüß-]+\.)+[a-z]{2,24})|(?P<www>www\.(?:[a-z0-9äöüß-]+\.)+[a-z]{2,24}))"
+    r"(?![\w-])"
+)
+
 _PERSON_DATE_CONTEXT_PATTERN = re.compile(
     r'(?i)\b(?:geboren|geb\.?|geburtsdatum|geburtstag|heirat|heiratete|'
     r'eheschließung|eheschliessung|trauung|verheiratet|'
@@ -1343,6 +1349,14 @@ def _contextual_sensitive_values(text: str, whitelist: Iterable[str] = ()) -> Di
                 continue
             if any(domain.casefold() == value.casefold() or domain.casefold().endswith("." + value.casefold())
                    for value in allowed):
+                continue
+            _append_unique(found.setdefault("domains", []), domain)
+        for match in URL_DOMAIN_PATTERN.finditer(line):
+            domain = match.group("host") or match.group("www")
+            label = domain.removeprefix("www.").removeprefix("WWW.").split(".", 1)[0].casefold()
+            if label in _OFFICIAL_EMAIL_DOMAIN_LABELS or any(
+                    domain.casefold() == value.casefold() or domain.casefold().endswith("." + value.casefold())
+                    for value in allowed):
                 continue
             _append_unique(found.setdefault("domains", []), domain)
 
