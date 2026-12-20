@@ -525,6 +525,9 @@ def _generate_tarnname(
 
     vornamen_pool = [name for name in vornamen_pool if name.casefold() not in excluded_parts]
     nachnamen_pool = [name for name in TARN_NACHNAMEN if name.casefold() not in excluded_parts]
+    # Im Bericht steht oft nur der Vorname: Teilen ihn sich zwei Personen, kommt der falsche Name zurueck.
+    taken = {name.split()[0] for name in used_names if name.strip()}
+    vornamen_pool = [name for name in vornamen_pool if name not in taken] or vornamen_pool
     if not vornamen_pool or not nachnamen_pool:
         return f"Person_{secrets.token_hex(4)}"
 
@@ -1255,7 +1258,8 @@ def _contextual_sensitive_values(text: str, whitelist: Iterable[str] = ()) -> Di
         # In einem Satz ("Der Termin fand in der Musterstr. 12 statt, ...") werden Anschrift, Nummer und Kennung
         # einzeln ersetzt, nicht die Zeile.
         is_sentence = bool(re.search(r"(?:(?<!\S)[a-zäöüß]{2,},?[ \t]+){3}", line))
-        if ((marked_contact_line or multi_signal_line) and not is_sentence) or repeated_ocr_signature:
+        if (((marked_contact_line or multi_signal_line) and not is_sentence and not _has_content_beside_contact(line))
+                or repeated_ocr_signature):
             for segment in _unprotected_segments(line, protected_spans):
                 _append_unique(found["sensitive_lines"], segment)
         ocr_email_spans = ([match.span("email") for match in OCR_EMAIL_PATTERN.finditer(line)]
@@ -1319,6 +1323,18 @@ _COUNTED_WORD_PATTERN = re.compile(
     r"(?:arbeits|sitz|steh|steck|stell|park|therapie|warte|start|listen|tabellen|gruppen)platz|"
     r"(?:lösungs|rechen|lern|denk|therapie|förder|um|aus|flucht)weg|lernpfad|"
     r"(?:hinter|vorder|unter|beweg)grund|terrain|monitoring", re.IGNORECASE)
+
+
+def _has_content_beside_contact(line: str) -> bool:
+    """True, wenn neben Anschrift, Mail und Telefon noch Inhalt steht ("..., Diagnose F84.0, Medikation: ...").
+
+    Dann werden die Kontaktdaten einzeln ersetzt, sonst ginge der Inhalt ohne Hinweis verloren.
+    """
+    for address in _find_street_addresses(line):
+        line = line.replace(address, " ")
+    for pattern in (EMAIL_PATTERN, OCR_EMAIL_PATTERN, PHONE_PATTERN, OCR_DOMAIN_PATTERN, SENSITIVE_CONTACT_LABEL_PATTERN):
+        line = pattern.sub(" ", line)
+    return len(re.findall(r"[^\W\d_]{4,}", line)) >= 4
 
 
 def _find_street_addresses(text: str) -> List[str]:
@@ -1553,6 +1569,18 @@ def _has_noun_context(word: str, text: str) -> bool:
     return re.search(pat, text, flags=re.IGNORECASE) is not None
 
 
+def _follows_title(word: str, text: str) -> bool:
+    """True, wenn im Text irgendwo "Frau <word>", "Dr. <word>" o. ae. steht."""
+    return bool(text) and re.search(
+        r"(?:Frau|Herrn?|Familie|Fr\.|Hr\.|Dr\.|Prof\.)\s+" + re.escape(word) + r"(?!\w)", text) is not None
+
+
+# "Mo 14:00", "Mo–Fr", "Mo, Di und Mi": nur so ist ein zweibuchstabiges Kuerzel ein Wochentag, sonst kann es ein
+# Rufname sein. Im Zweifel ersetzen, das ist umkehrbar.
+_WEEKDAY_SHORT = r"(?:Mo|Di|Mi|Do|Fr|Sa|So)\b\.?"
+_WEEKDAY_JOIN = r"\s*(?:[-–/+|,]|bis\b|und\b|oder\b)\s*"
+
+
 def _is_calendar_word(word: str, text: str) -> bool:
     """True, wenn `word` in `text` ein Wochentag oder Monat ist (auch Kürzel, auch englisch).
 
@@ -1563,8 +1591,12 @@ def _is_calendar_word(word: str, text: str) -> bool:
     if not text or folded not in _CALENDAR_WORDS:
         return False
     here = r"(?<!\w)" + re.escape(word) + r"(?!\w)"
-    if re.search(r"(?:Frau|Herrn?|Familie|Fr\.|Hr\.|Dr\.|Prof\.)\s+" + here, text):
+    if _follows_title(word, text):
         return False
+    if len(folded) == 2:
+        in_week = (here + r"(?:\.?,?\s*\d{1,2}\s*(?:[.:–-]|Uhr\b|h\b)|\.?" + _WEEKDAY_JOIN + _WEEKDAY_SHORT + r")|"
+                   + r"(?<!\w)" + _WEEKDAY_SHORT + _WEEKDAY_JOIN + here)
+        return len(re.findall(here, text)) == len(re.findall(in_week, text))
     if folded not in _CALENDAR_FIRST_NAMES:
         return True
     in_date = (r"(?:\d{1,2}\.?\s*|\b(?:[Ii]m|Anfang|Mitte|Ende|Monat)\s+)" + re.escape(word) + r"(?!\w)|"
@@ -1582,10 +1614,13 @@ def _is_common_german_word(name: str, text: str = "") -> bool:
     words = name.split()
     if len(words) != 1:
         return False
-    w = words[0].strip(".,;:!?()[]{}\"'-").lower()
-    if w in _NER_COMMON_WORDS or _is_calendar_word(words[0].strip(".,;:!?()[]{}\"'-"), text):
+    bare = words[0].strip(".,;:!?()[]{}\"'-")
+    w = bare.lower()
+    if w in _NER_COMMON_WORDS or _is_calendar_word(bare, text):
         return True
-    if w in _GENERIC_INSTITUTION_LABELS | _BARE_INSTITUTION_WORDS or re.fullmatch(r"(?:SGB|BGB)\s*(?:[IVX]+)?", name, re.IGNORECASE):
+    if w in _GENERIC_INSTITUTION_LABELS | _BARE_INSTITUTION_WORDS:
+        return not _follows_title(bare, text)  # "Frau Heim"
+    if re.fullmatch(r"(?:SGB|BGB)\s*(?:[IVX]+)?", name, re.IGNORECASE):
         return True
     if any(w.endswith(h) and len(w) > len(h) for h in _NER_COMMON_HEADS):
         return True
@@ -1752,6 +1787,7 @@ def detect_person_names_ner(text: str, whitelist: Optional[List[str]] = None) ->
             chunk = text[offset:offset + max_len]
             doc = nlp(chunk)
             chunk_names = set()
+            allowed_spans = _whitelist_spans(chunk, whitelist_values)
             for ent in doc.ents:
                 if ent.label_ not in _NER_PERSON_LABELS:
                     continue
@@ -1760,7 +1796,7 @@ def detect_person_names_ner(text: str, whitelist: Optional[List[str]] = None) ->
                     continue
                 if name.lower() in wl_lower or any(
                     start <= ent.start_char and end >= ent.end_char
-                    for start, end in _whitelist_spans(chunk, whitelist_values)
+                    for start, end in allowed_spans
                 ):
                     continue
                 name = _strip_leading_role_noun(name)

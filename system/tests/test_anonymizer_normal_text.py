@@ -225,6 +225,42 @@ def test_people_named_like_calendar_words_stay_masked(direct, ner, monkeypatch, 
     assert gone not in masked and "[PERSON_" in masked
 
 
+@pytest.mark.parametrize("text, name", [
+    ("Ben spielte heute mit Mo in der Bauecke.\nMo gab ihm den roten Stein.", "Mo"),
+    ("Mo und 3 weitere Kinder waren da.", "Mo"),
+    ("Mi lacht, Ben lacht auch.\nDas Angebot findet Mi 14:00 statt.", "Mi"),
+])
+def test_a_short_first_name_is_not_taken_for_a_weekday(direct, ner, text, name):
+    ner.append(name)
+    masked, restored, _profile = direct(text)
+    assert masked.count(f"{name} ") == 0 and restored == text
+
+
+@pytest.mark.parametrize("text", [
+    "Förderung Mo 14:00 und Mi 9–10 Uhr.", "Geöffnet Mo–Fr, 8 Uhr.", "Gruppe: Mo, Di und Do.", "| Mo | Di | Mi |",
+    "Mo. 12.10. und Di. 13.10. frei.",
+])
+def test_weekday_abbreviations_stay(direct, ner, text):
+    ner.extend(["Mo", "Di", "Mi", "Do", "Fr"])
+    for word in ("Mo", "Di", "Mi", "Do", "Fr"):
+        if word in text.replace(".", " ").replace(",", " ").replace("–", " ").split():
+            assert anonymizer._is_common_german_word(word, text), word
+
+
+def test_a_surname_that_is_also_an_institution_word_is_a_name_after_a_title():
+    text = "Frau Heim ist die neue Klassenlehrerin.\nHeim berichtet von Fortschritten."
+    assert not anonymizer._is_common_german_word("Heim", text)
+    assert anonymizer._is_common_german_word("Heim", "Das Heim berichtet von Fortschritten.")
+
+
+def test_client_and_parents_never_share_a_cover_first_name():
+    for _ in range(60):
+        used: set[str] = set()
+        for original in ("Ben", "Thomas", "Yusuf", "Amadou", "Petra"):
+            used.add(anonymizer._generate_tarnname(used, original_vorname=original))
+        assert len({name.split()[0] for name in used}) == 5
+
+
 # ── 5. Drittnamen, die auch Alltagswörter sind ───────────────────────────────
 
 EVERYDAY_NAMES = (
@@ -420,6 +456,27 @@ def test_contact_values_are_masked_without_the_sentence(direct, sentence, value)
     assert value not in masked and restored == sentence
     before, after = sentence.split(value)
     assert masked.startswith(before) and masked.endswith(after)
+
+
+@pytest.mark.parametrize("line, kept", [
+    ("Patient: Ben Wendlinger, Lindenweg 4, 79650 Schopfheim, Tel. 07761 123456, Diagnose F84.0, Medikation: Valproat 300 mg",
+     ("Diagnose F84.0", "Medikation: Valproat 300 mg")),
+    ("Telefon 07761 123456, Lindenweg 4: Mutter meldet Krampfanfall, Ben im Krankenhaus.", ("Krampfanfall", "im Krankenhaus")),
+    ("E-Mail: p.wendlinger@post.example, Mutter berichtet Schlafprobleme, Ben verweigert Essen",
+     ("Mutter berichtet Schlafprobleme", "verweigert Essen")),
+    ("| Mutter | Petra Wendlinger | Lindenweg 4, 79650 Schopfheim | 07761 123456 | alleiniges Sorgerecht, Epilepsie |",
+     ("alleiniges Sorgerecht, Epilepsie",)),
+])
+def test_notes_beside_contact_data_stay_readable(direct, line, kept):
+    masked, restored, _profile = direct(line + "\nBen lacht.")
+    assert restored == line + "\nBen lacht."
+    assert all(part in masked for part in kept), masked
+    assert not any(private in masked for private in ("Lindenweg", "123456", "endlinger", "post.example")), masked
+
+
+def test_a_pure_letterhead_is_still_replaced_as_a_whole(direct):
+    masked, _restored, _profile = direct("Lindenweg 4, 79650 Schopfheim, Tel. 07761 123456, info@praxis-nord.example\nBen lacht.")
+    assert masked.startswith("[KONTAKTZEILE_") and "Schopfheim" not in masked
 
 
 def test_mail_to_an_office_address_passes(workflow):
