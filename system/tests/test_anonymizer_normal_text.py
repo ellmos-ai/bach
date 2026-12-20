@@ -650,6 +650,19 @@ def test_cover_names_are_neither_childrens_names_nor_everyday_words():
     common = anonymizer.DEUTSCHE_VORNAMEN_M | anonymizer.DEUTSCHE_VORNAMEN_W
     assert not common & {name.casefold() for name in anonymizer.TARN_VORNAMEN}
     assert all(name.startswith("Tarn") for name in anonymizer.TARN_NACHNAMEN)
+    # Kein Name steckt am Anfang eines anderen, auch nicht über die Genitivendung.
+    pool = sorted(name.casefold() for name in anonymizer.TARN_NACHNAMEN)
+    assert not [(a, b) for a, b in zip(pool, pool[1:]) if b.startswith(a)]
+
+
+def test_a_large_case_with_long_names_keeps_every_cover_surname_apart(workflow):
+    """14 Personen mit je zwei Mittelwörtern verbrauchten 18 Tarnnachnamen; danach kam ein Mittelname als Nachname zurück."""
+    letters = "ABCDEFGHIJKLMN"
+    people = [f"Vor{c.lower()}na Mit{c.lower()}la Zwi{c.lower()}ra Nach{c.lower()}mann" for c in letters]
+    _service, session = workflow({"akte.txt": "Alles gut."}, name=people[0], parents=people[1:])
+    names = session.profile.mappings["names"]
+    extra = [names[word] for person in people for word in person.split()[1:]]
+    assert len(set(extra)) == len(extra)
 
 
 def test_group_file_comes_back_unchanged_with_any_cover_name(direct, ner):
