@@ -548,8 +548,8 @@ NAME_PARTICLES = frozenset("al da de del della den der di do dos du el la le ten
 def split_full_name(name: str) -> Tuple[List[str], List[str]]:
     """("Petra", "De Luca"): Der Nachname beginnt beim ersten Namenszusatz, sonst ist er das letzte Wort.
 
-    Gemeinsame Wörter davor entscheiden nichts: "Osei Boateng" ist ein Nachname, "Maria Huber" nicht. Wer einen
-    mehrteiligen Nachnamen ohne Zusatz hat, wird als "Osei Boateng, Amara" angegeben.
+    Ob ein Wort davor Vor- oder Nachname ist ("Osei Boateng", "Maria Huber"), bleibt offen: map_extra_name_words
+    gibt ihm einen eigenen Tarnnamen.
     """
     parts = name.split()
     start = next((i for i in range(1, len(parts)) if parts[i].casefold() in NAME_PARTICLES), len(parts) - 1)
@@ -557,25 +557,43 @@ def split_full_name(name: str) -> Tuple[List[str], List[str]]:
 
 
 def surname_forms(words: List[str]) -> List[str]:
-    """"De Luca", "de Luca", "Von der Heide", "Luca", nie der Zusatz allein. Ein Nachname, der nur so aussieht ("Le"), bleibt ganz."""
+    """"De Luca", "de Luca", "Von der Heide", "Luca", nie der Zusatz allein. Ein Nachname, der nur so aussieht ("Le"), bleibt ganz.
+
+    Vordere Teile ("Leonhardt" in "Leonhardt Vossen") gehören nicht dazu, siehe map_extra_name_words.
+    """
     if all(w.casefold() in NAME_PARTICLES for w in words):
         return [" ".join(words)]
     lower = " ".join(w.lower() if w.casefold() in NAME_PARTICLES else w for w in words)
     upper = " ".join(w.capitalize() if w.casefold() in NAME_PARTICLES else w for w in words)
     return list(dict.fromkeys([" ".join(words), lower, lower[:1].upper() + lower[1:], upper,
-                               *(w for w in words if w.casefold() not in NAME_PARTICLES)]))
+                               *(w for w in words[-1:] if w.casefold() not in NAME_PARTICLES)]))
+
+
+def map_extra_name_words(names: Dict[str, str], words: Iterable[str], excluded_name_parts: Iterable[str] = ()) -> None:
+    """Weitere Vornamen und vordere Nachnamensteile bekommen je einen eigenen Tarnnamen.
+
+    Teilen sie sich den Ersatz eines anderen Worts, wird aus "Frau Osei" im Bericht "Frau Petra". Erst nach den
+    Haupt- und Rufnamen aller Personen aufrufen, denn die gehen vor.
+    """
+    for word in words:
+        if word in names or word.casefold() in NAME_PARTICLES:
+            continue
+        fake = _generate_tarnname(case_names=names.values(), excluded_name_parts=excluded_name_parts).split()[-1]
+        names[word] = fake
+        names.setdefault(word.upper(), fake.upper())
 
 
 def _generate_relative_tarnname(name: str, names: Dict[str, str], **options) -> str:
     """Tarnname fuer eine weitere Person des Falls. ``names``: echte -> Tarnnamen, die schon vergeben sind.
 
-    Traegt sie einen Nachnamen, der schon einen Ersatz hat, bekommt sie denselben: Aus "Frau <Tarnnachname>"
-    wird sonst nicht wieder der Nachname der Mutter.
+    Traegt sie einen Ruf- oder Nachnamen, der schon einen Ersatz hat, bekommt sie denselben: Aus
+    "Frau <Tarnnachname>" wird sonst nicht wieder der Nachname der Mutter.
     """
     fake = _generate_tarnname(case_names=names.values(), **options)
     words = name.split()
-    if len(words) >= 2 and words[-1] in names:
-        fake = f"{fake.split()[0]} {names[words[-1]].split()[-1]}"
+    if len(words) >= 2:
+        first, last = fake.split()[0], fake.split()[-1]
+        fake = f"{names.get(words[0], first).split()[0]} {names.get(words[-1], last).split()[-1]}"
     return fake
 
 
