@@ -98,6 +98,8 @@ Name + Geburtsdatum werden automatisch erkannt.
     )
 
     print()
+    for warning in result.warnings:
+        print(f"[ACHTUNG] {warning}")
     if result.success:
         print(f"[OK] Bericht erstellt: {result.output_path}")
         print(f"     Tarnname war: {result.tarnname}")

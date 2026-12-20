@@ -519,10 +519,8 @@ class DocumentPipeline:
         def anonymize_text(text: str) -> str:
             if not sorted_replacements:
                 return text
-            from .anonymizer_service import _replace_word_boundary
-            for old, new in sorted_replacements:
-                text, _ = _replace_word_boundary(text, old, new)
-            return text
+            from .anonymizer_service import _apply_replacements
+            return _apply_replacements(text, sorted_replacements)[0]
 
         # Prioritaets-Gruppen innerhalb der Kategorien
         high_prio_parts = []    # Aktuelle Protokolle, Hilfeplan, Bewilligung, Aktendeckblatt
@@ -754,14 +752,11 @@ class DocumentPipeline:
         Returns:
             Neues TextBundle mit anonymisiertem Text
         """
-        from .anonymizer_service import DocumentAnonymizer
+        from .anonymizer_service import DocumentAnonymizer, _apply_replacements
         sorted_replacements = DocumentAnonymizer._sorted_replacements(profile)
 
         def anonymize_text(text: str) -> str:
-            from .anonymizer_service import _replace_word_boundary
-            for old, new in sorted_replacements:
-                text, _ = _replace_word_boundary(text, old, new)
-            return text
+            return _apply_replacements(text, sorted_replacements)[0]
 
         return TextBundle(
             core_text=anonymize_text(bundle.core_text),
@@ -1062,13 +1057,14 @@ class DocumentPipeline:
         import email
         from email import policy
         from email.parser import BytesParser
+        from .anonymizer_service import eml_date
 
         with open(filepath, 'rb') as f:
             msg = BytesParser(policy=policy.default).parse(f)
 
         parts = []
         if msg['Date']:
-            parts.append(f"Datum: {msg['Date']}")
+            parts.append(f"Datum: {eml_date(msg['Date'])}")
         if msg['From']:
             parts.append(f"Von: {msg['From']}")
         if msg['To']:

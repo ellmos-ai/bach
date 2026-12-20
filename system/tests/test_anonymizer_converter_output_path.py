@@ -88,6 +88,20 @@ def test_failed_conversion_has_no_output_and_leaves_no_binary(tmp_path, monkeypa
     assert not stage.exists() and not (tmp_path / "Mail.txt").exists()
 
 
+def test_msg_without_extract_msg_is_rejected_clearly_and_leaves_no_output(tmp_path, monkeypatch):
+    """Rechner ohne extract-msg (z. B. CI): klare Ablehnung, nie eine ungepruefte Ausgabe."""
+    monkeypatch.setattr(anonymizer_service, "MSG_AVAILABLE", False)
+    stage = tmp_path / "Mail.msg"
+    stage.write_bytes(b"synthetic-binary")
+
+    with pytest.raises(RuntimeError, match="Strenge Extraktion") as caught:
+        DocumentAnonymizer().extract_text_from_file_strict(str(stage))
+    assert "extract-msg" in str(caught.value.__cause__)
+
+    assert DocumentAnonymizer().anonymize_file_with_output(str(stage), _profile()) == (False, 0, None)
+    assert not stage.exists() and not (tmp_path / "Mail.txt").exists()
+
+
 def test_in_place_format_reports_its_own_path(tmp_path):
     path = tmp_path / "Notiz.txt"
     path.write_text("Max Mustermann war da.", encoding="utf-8")

@@ -53,6 +53,7 @@ def test_titled_names_ignore_roles_whitelist_and_lowercase(no_spacy):
 @pytest.mark.parametrize("word", [
     "Anziehen", "Gruppengespräch", "Schulbericht", "Hilfeplanzeitraum",
     "Zuständig", "Alltag", "Situationen", "Förderprotokoll", "Bildplan",
+    "Anlage", "Aktendeckblatt", "Arztbrief",
 ])
 def test_common_german_words_are_not_names(word):
     assert an._is_common_german_word(word)

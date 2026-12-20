@@ -1,0 +1,761 @@
+"""Normale Berichtssätze bleiben ganz, private Angaben verschwinden (T-20261215-773103488).
+
+Alle Texte und Namen sind erfunden. Die Namenserkennung ist durch eine feste Liste ersetzt, damit die
+Tests ohne spaCy-Modelle laufen; Anrede+Name erkennt weiterhin der echte Code.
+"""
+from __future__ import annotations
+
+import sys
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+
+import openpyxl
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from hub._services.document import anonymizer_service as anonymizer
+from hub._services.document import report_workflow_service as rws
+
+CLIENT = ("Ben Wendlinger", "14.05.2017")
+
+
+@pytest.fixture
+def ner(monkeypatch):
+    """Namenserkennung: echte Anrede-Regel plus die Namen aus `names`, wenn sie im Text stehen."""
+    names: list[str] = []
+
+    def detect(text, whitelist=None):
+        return sorted(anonymizer._detect_titled_names(text, whitelist or []) | {n for n in names if n in text})
+
+    monkeypatch.setattr(anonymizer, "detect_person_names_ner", detect)
+    monkeypatch.setattr(anonymizer, "ner_ready", lambda: (True, ""))
+    return names
+
+
+@pytest.fixture
+def direct(tmp_path, ner):
+    """Text -> (anonymisierter Text oder None, zurückübersetzter Text oder None, Profil)."""
+    def run(text, name=CLIENT[0], suffix=".txt"):
+        path = tmp_path / ("akte" + suffix)
+        path.write_text(text, encoding="utf-8", newline="\n")
+        service = anonymizer.DocumentAnonymizer()
+        profile = service.create_profile(name, CLIENT[1])
+        ok, _count, output = service.anonymize_file_with_output(str(path), profile)
+        if not ok:
+            assert output is None and not path.exists()
+            return None, None, profile
+        masked = output.read_text(encoding="utf-8")
+        assert anonymizer.DocumentDeanonymizer().deanonymize_file(str(output), profile)[0]
+        return masked, output.read_text(encoding="utf-8"), profile
+    return run
+
+
+@pytest.fixture
+def workflow(tmp_path, ner, monkeypatch):
+    """Dateien -> (Service, Session) nach Profil; Dateiinhalt als Text oder als Schreibfunktion."""
+    monkeypatch.setattr(rws, "WISSENSDATENBANK", tmp_path / "kb")
+
+    def run(files, name=CLIENT[0], parents=("Petra Wendlinger",)):
+        service = rws.ReportWorkflowService(base_path=tmp_path / "Berichte")
+        session = service.start_session()
+        roh = service._working_dir(session, "data_roh")
+        roh.mkdir(parents=True, exist_ok=True)
+        for filename, content in files.items():
+            if callable(content):
+                content(roh / filename)
+            else:
+                (roh / filename).write_text(content, encoding="utf-8", newline="\n")
+        service.create_cloud_profile(session, name, CLIENT[1], parent_names=list(parents))
+        return service, session
+    return run
+
+
+def _prompt(service, session):
+    return service.generate_prompt(session, include_wissensdatenbank=False, cloud=True)
+
+
+# ── Normale Sätze ────────────────────────────────────────────────────────────
+
+NORMAL_SENTENCES = (
+    "Die Mutter hat am Elterngespräch teilgenommen.",
+    "Die Mutter hat erzählt, dass das Kind zuhause alleine isst.",
+    "Der Vater hat das Kind zur Therapie gebracht.",
+    "Die Mutter hat einen Antrag nach SGB IX gestellt.",
+    "Die Mutter hat Fragen zur Förderung gestellt.",
+    "Die Mutter hat Autismus vermutet und Epilepsie ausgeschlossen.",
+    "Die Mutter hat Schlafstörungen beschrieben.",
+    "Die Mutter wurde über die Diagnose Autismus informiert.",
+    "Laut Mutter wurde Autismus diagnostiziert.",
+    "Mutter und Vater wünschen sich Informationen zu Autismus und Schule.",
+    "Das Kind hat Autismus, die Mutter begleitet es.",
+    "Der Bruder hat ein eigenes Zimmer.",
+    "Die Mutter leidet unter der Situation.",
+    "Die Mutter ist Ansprechpartnerin für die Schule.",
+    "Der Vater ist Mitglied im Elternbeirat.",
+    "Die Mutter ist Ende Mai umgezogen.",
+    "Das Kind besucht die Schule, der Fachdienst begleitet es.",
+    "Der Verdienst reicht nicht aus.",
+    "Die Großeltern informieren sich über Alzheimer und andere Themen.",
+    "Daheim isst das Kind allein, das ist kein Geheimnis.",
+    "Telefon 12.03.2025: Absprache mit der Schule.",
+    "Telefon am 12.03.2025 und Mobil 2025 erneut besprochen.",
+    "Mobil 2025: neue Nummer noch offen.",
+    "Die Gruppe ist für 6–8 Jahre ausgelegt.",
+)
+
+
+@pytest.mark.parametrize("sentence", NORMAL_SENTENCES)
+def test_normal_sentence_stays_unchanged(direct, sentence):
+    masked, _restored, _profile = direct(sentence)
+    assert masked == sentence
+
+
+# ── 1. Alter ─────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("years", [3, 6, 8, 12, 17])
+def test_plain_years_become_the_matching_one_year_band(direct, years):
+    for text in (f"Das Kind ist {years} Jahre alt.", f"Im Alter von {years} Jahren sprach es erste Sätze."):
+        masked, restored, _profile = direct(text)
+        assert f" {years}–{years + 1} Jahre [ALTER_001_ANON]" in masked
+        assert restored == text
+
+
+def test_neighbouring_ages_do_not_replace_inside_each_other(direct, workflow):
+    text = ("Mit 7 Jahren kam das Kind in die Schule, jetzt ist es 8 Jahre alt.\n"
+            "Der Bruder ist 9 Jahre alt. Die Gruppe ist für 6–8 Jahre ausgelegt, Dauer 2,5 Jahre.\n"
+            "Im Alter von 5 Jahren und im Alter von 3;5 Jahren wurde getestet.\n")
+    masked, restored, _profile = direct(text)
+    assert restored == text
+    for band in ("7–8 Jahre [", "8–9 Jahre [", "9–10 Jahre [", "5–6 Jahre [", "3–4 Jahre ["):
+        assert masked.count(band) == 1
+    assert "6–8 Jahre ausgelegt, Dauer 2,5 Jahre." in masked
+    assert "7–8 Jahre [ALTER_" in _prompt(*workflow({"Protokoll_2025.txt": text}))
+
+
+# ── 2./3. Angehörige: nur der Wert, immer rückübersetzbar ────────────────────
+
+@pytest.mark.parametrize("sentence, value", [
+    ("Der Onkel hat Epilepsie.", "Epilepsie"),
+    ("Der Vater hat selbst ADHS und nimmt Medikamente.", "ADHS"),
+    ("Der Vater hat F90.0.", "F90.0"),
+    ("Die Schwester hat eine Angststörung.", "Angststörung"),
+    ("Die Tante hat eine seltene Nierenerkrankung, die behandelt wird.", "seltene Nierenerkrankung"),
+    ("Bei der Tante wurde Autismus diagnostiziert.", "Autismus"),
+    ("Bens Bruder leidet an Epilepsie.", "Epilepsie"),
+    ("Bens Bruder leidet an Epilepsie, Ben begleitet ihn zum Arzt.", "Epilepsie"),
+    ("Vater: Depression.", "Depression"),
+    ("ADHS beim Vater bekannt.", "ADHS"),
+    ("Die Mutter von Ben arbeitet als Lehrerin.", "Lehrerin"),
+    ("Der Vater ist Schreiner.", "Schreiner"),
+])
+def test_only_the_relatives_value_is_masked_and_comes_back(direct, sentence, value):
+    masked, restored, profile = direct(sentence)
+    assert value not in masked
+    for rest in sentence.replace(value, "|").replace("Ben", "|").split("|"):
+        assert rest in masked or rest.lstrip("s") in masked
+    assert restored == sentence
+    assert not any(key.endswith(".") for key in profile.mappings["sensitive"])
+
+
+def test_the_clients_own_diagnosis_stays_readable(direct):
+    text = "Ben hat die Diagnose Autismus. Der Onkel hat Autismus. Die Lehrerin lobt ihn, die Mutter arbeitet als Lehrerin."
+    masked, restored, _profile = direct(text)
+    assert "die Diagnose Autismus. Der Onkel hat [FAMILIENANAMNESE_001_ANON]." in masked
+    assert "Die Lehrerin lobt ihn" in masked and masked.endswith("als [BERUF_ANGEHOERIGE_001_ANON].")
+    assert restored == text
+
+
+def test_bare_placeholders_are_always_translated_back(workflow):
+    service, session = workflow({"Protokoll_2025.txt": (
+        "Ben lief mit 18 Monaten. Jetzt ist Ben 8 Jahre alt. Bens Bruder leidet an Epilepsie.\n"
+        "Die Mutter von Ben arbeitet als Lehrerin.\n")})
+    tarn = session.profile.tarnname.split()[0]
+    ages = {key: value.rsplit(" ", 1)[-1] for key, value in session.profile.mappings["sensitive"].items()
+            if "[ALTER_" in value}
+    reworded = (f"{tarn} lief mit {ages['18 Monaten']}. Alter: 8–9 Jahre {ages['8 Jahre']}. Beruf der Mutter: "
+                f"[BERUF_ANGEHOERIGE_001_ANON]. In der Familie kommt [FAMILIENANAMNESE_001_ANON] vor.")
+    assert service._deanonymize_text(reworded, session.profile) == (
+        "Ben lief mit 18 Monaten. Alter: 8 Jahre. Beruf der Mutter: Lehrerin. In der Familie kommt Epilepsie vor.")
+
+
+# ── 4. Wochentage und Monate ─────────────────────────────────────────────────
+
+def _mail(day, client="Ben", date_header=True):
+    header = f"Date: {day}, 15 Jan 2025 08:14:00 +0100\n" if date_header else ""
+    return ("From: Petra Wendlinger <petra.wendlinger@gmx.de>\nTo: Amt <info@amt.example>\n"
+            f"Subject: Terminabsage\n{header}MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\n"
+            f"Content-Transfer-Encoding: 8bit\n\nGuten Tag,\n{client} ist krank, wir kommen nicht.\n"
+            f"\nOn {day}, 14 Jan 2025 schrieb das Amt:\nBis Mittwoch im April.\n")
+
+
+@pytest.mark.parametrize("day", ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])
+def test_mail_with_date_header_passes(workflow, ner, day):
+    ner.extend([day, "Jan", "April", "Mittwoch"])
+    service, session = workflow({"Mail_Termin.eml": _mail(day)})
+    prompt = _prompt(service, session)
+    assert session.warnings == []
+    assert "ist krank, wir kommen nicht." in prompt and "Bis Mittwoch im April." in prompt
+    assert "Person001" not in prompt and "Wendlinger" not in prompt
+
+
+def test_mail_date_header_does_not_block_a_client_named_like_a_month(direct):
+    masked, _restored, profile = direct(_mail("Wed", client="Jan", date_header=True).replace("14 Jan", "14.01."),
+                                        name="Jan Wendlinger", suffix=".eml")
+    assert masked is not None
+    assert "Jan ist krank" not in masked and "Wendlinger" not in masked
+
+
+@pytest.mark.parametrize("text, name, gone", [
+    ("Jan spielt am 12. Jan 2025 mit Ben.", "Jan", "Jan spielt"),
+    ("August und Ben bauen einen Turm, der Termin ist im August 2025.", "August", "August und"),
+    ("April malt mit Ben, das Fest war im April 2025.", "April", "April malt"),
+    ("Frau Sonntag kommt am Sonntag.", "Sonntag", "Frau Sonntag"),
+])
+@pytest.mark.parametrize("model_loaded", [False, True])
+def test_people_named_like_calendar_words_stay_masked(direct, ner, monkeypatch, text, name, gone, model_loaded):
+    """Auch wenn das geladene deutsche Modell in "August" nur den Monat sieht."""
+    nouns = SimpleNamespace(
+        pipe=lambda lines: [[SimpleNamespace(text=w, tag_="NN", ent_type_="") for w in line.split()] for line in lines],
+        vocab=SimpleNamespace(has_vector=lambda _word: True))
+    monkeypatch.setattr(anonymizer, "_spacy_model_cache", {"de_core_news_lg": nouns} if model_loaded else {})
+    ner.append(name)
+    masked, _restored, _profile = direct(text)
+    assert gone not in masked and "[PERSON_" in masked
+
+
+@pytest.mark.parametrize("text, name", [
+    ("Ben spielte heute mit Mo in der Bauecke.\nMo gab ihm den roten Stein.", "Mo"),
+    ("Mo und 3 weitere Kinder waren da.", "Mo"),
+    ("Mi lacht, Ben lacht auch.\nDas Angebot findet Mi 14:00 statt.", "Mi"),
+])
+def test_a_short_first_name_is_not_taken_for_a_weekday(direct, ner, text, name):
+    ner.append(name)
+    masked, restored, _profile = direct(text)
+    assert masked.count(f"{name} ") == 0 and restored == text
+
+
+@pytest.mark.parametrize("text", [
+    "Förderung Mo 14:00 und Mi 9–10 Uhr.", "Geöffnet Mo–Fr, 8 Uhr.", "Gruppe: Mo, Di und Do.", "| Mo | Di | Mi |",
+    "Mo. 12.10. und Di. 13.10. frei.",
+])
+def test_weekday_abbreviations_stay(direct, ner, text):
+    ner.extend(["Mo", "Di", "Mi", "Do", "Fr"])
+    for word in ("Mo", "Di", "Mi", "Do", "Fr"):
+        if word in text.replace(".", " ").replace(",", " ").replace("–", " ").split():
+            assert anonymizer._is_common_german_word(word, text), word
+
+
+def test_a_surname_that_is_also_an_institution_word_is_a_name_after_a_title():
+    text = "Frau Heim ist die neue Klassenlehrerin.\nHeim berichtet von Fortschritten."
+    assert not anonymizer._is_common_german_word("Heim", text)
+    assert anonymizer._is_common_german_word("Heim", "Das Heim berichtet von Fortschritten.")
+
+
+def test_client_and_parents_never_share_a_cover_first_name():
+    for _ in range(60):
+        used: set[str] = set()
+        for original in ("Ben", "Thomas", "Yusuf", "Amadou", "Petra"):
+            used.add(anonymizer._generate_tarnname(used, original_vorname=original))
+        assert len({name.split()[0] for name in used}) == 5
+
+
+# ── 5. Drittnamen, die auch Alltagswörter sind ───────────────────────────────
+
+EVERYDAY_NAMES = (
+    ("Frau Kurz hat kurz angerufen.", "kurz angerufen"),
+    ("Frau Klein leitet die Gruppe, die kleinen Kinder spielen.", "die kleinen Kinder"),
+    ("Herr Weiß ist da. Das Kind weiß, wo sein Platz ist.", "weiß, wo"),
+    ("Herr Jung betreut die jungen Kinder.", "die jungen Kinder"),
+    ("Frau Koch hilft beim Kochen, alle kochen gern.", "alle kochen gern"),
+)
+
+
+@pytest.mark.parametrize("text, kept", EVERYDAY_NAMES)
+def test_lowercase_everyday_word_does_not_discard_the_file(direct, workflow, text, kept):
+    masked, _restored, _profile = direct(text)
+    assert kept in masked and text.split()[1] + " " not in masked
+    service, session = workflow({"Protokoll_2025.txt": text + "\n"})
+    assert kept in _prompt(service, session)
+    assert session.warnings == []
+
+
+@pytest.mark.parametrize("leftover", [
+    "frau kurz kam", "familie kurz kam", "KURZ kam", "Kurz kam", "kurz@praxis.example", "sandra kam",
+    "jonas leonhardt kam", "leonhardt kam",
+])
+def test_names_still_stop_the_file_gate(leftover):
+    profile = anonymizer.AnonymProfile("K_TEST", "Paul Hartmann", "15.03.2016", mappings={"names": {
+        "Jonas Leonhardt": "Paul Hartmann", "Jonas": "Paul", "Leonhardt": "Hartmann",
+        "Kurz": "[PERSON_001_ANON]", "Frau Kurz": "[PERSON_002_ANON]", "Sandra": "Person003",
+    }})
+    gate = anonymizer.DocumentAnonymizer._has_unmasked_sensitive_findings
+    assert gate("Gestern: " + leftover, profile)
+    assert not gate("Gestern: kurz war es so", profile)
+
+
+# ── 6. Nicht lesbare Dateien ─────────────────────────────────────────────────
+
+def _scan_pdf(path):
+    fitz = pytest.importorskip("fitz")
+    doc = fitz.open()
+    doc.new_page().insert_text((72, 72), "Geheimer Arztbericht.")
+    pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 60, 60))
+    pixmap.clear_with(200)
+    doc.new_page().insert_image(fitz.Rect(50, 50, 300, 300), pixmap=pixmap)
+    doc.save(str(path))
+    doc.close()
+
+
+def _empty_docx(path):
+    anonymizer.Document().save(str(path))
+
+
+def _broken_docx(path):
+    path.write_bytes(b"kein gueltiges Dokument")
+
+
+@pytest.mark.parametrize("filename, write, reason", [
+    ("Arztbericht_Wendlinger_2022.pdf", _scan_pdf, "Bildseite"),
+    ("Hilfeplan_Wendlinger_2025.docx", _empty_docx, "keinen lesbaren Text"),
+    ("Hilfeplan_Wendlinger_2025.docx", _broken_docx, "beschädigt"),
+])
+def test_unreadable_file_is_left_out_and_reported(workflow, filename, write, reason):
+    service, session = workflow({"Protokoll_2025.txt": "Ben spielt gern mit Holz.\n", filename: write})
+    prompt = _prompt(service, session)
+    assert "spielt gern mit Holz" in prompt
+    assert "Geheimer Arztbericht" not in prompt and filename not in prompt and "Wendlinger" not in prompt
+    assert len(session.warnings) == 1
+    assert filename in session.warnings[0] and reason in session.warnings[0]
+    outputs = [p.name for p in service._working_dir(session, "data_ano").rglob("*") if p.is_file()]
+    assert len(outputs) == 1 and outputs[0].endswith(".txt")
+
+
+def test_only_unreadable_files_still_abort(workflow):
+    with pytest.raises(RuntimeError, match="Vorab-Scan fehlgeschlagen"):
+        workflow({"Hilfeplan_2025.docx": _empty_docx, "Arztbericht_2022.pdf": _scan_pdf})
+
+
+def test_folder_run_leaves_out_unreadable_files(tmp_path, ner, monkeypatch):
+    source, target = tmp_path / "quelle", tmp_path / "ziel"
+    source.mkdir()
+    (source / "Protokoll.txt").write_text("Ben Wendlinger spielt gern.", encoding="utf-8")
+    _empty_docx(source / "Hilfeplan.docx")
+    monkeypatch.setattr(anonymizer, "get_key_path", lambda _client_id: tmp_path / "key.enc")
+    monkeypatch.setattr(anonymizer, "encrypt_key_file", lambda *_args: None)
+    service = anonymizer.DocumentAnonymizer()
+    result = service.anonymize_folder(str(source), service.create_profile(*CLIENT), "synthetisch", str(target))
+    assert result.anonymized_files == 1 and result.skipped_files == 1
+    assert len(result.errors) == 1 and result.errors[0].startswith("Hilfeplan.docx: ")
+    assert not list(target.rglob("*.docx"))
+
+    (source / "Protokoll.txt").unlink()
+    with pytest.raises(RuntimeError, match="Vorab-Scan fehlgeschlagen"):
+        service.anonymize_folder(str(source), service.create_profile(*CLIENT), "synthetisch", str(tmp_path / "z2"))
+
+
+def test_pipeline_names_the_file_only_outside_the_chat_steps(tmp_path, ner, monkeypatch):
+    from hub._services.document.foerderbericht_pipeline import FoerderberichtPipeline
+
+    monkeypatch.setattr(rws, "WISSENSDATENBANK", tmp_path / "kb")
+    monkeypatch.setattr(FoerderberichtPipeline, "_find_onedrive_exe", staticmethod(lambda: None))
+    pipeline = FoerderberichtPipeline(base_path=tmp_path / "Berichte")
+    akte = tmp_path / "Berichte" / "data_roh" / "Wendlinger, Ben"
+    akte.mkdir(parents=True)
+    (akte / "Protokoll_2025.txt").write_text("Ben spielt gern mit Holz.\n", encoding="utf-8")
+    _empty_docx(akte / "Hilfeplan_Wendlinger_2025.docx")
+    result = pipeline.prepare_prompt(client_name=CLIENT[0], geburtsdatum=CLIENT[1])
+    assert result.success, result.error
+    # steps_completed geht im Chat-Werkzeug an das Modell, warnings nur an die lokale Ausgabe
+    steps = "\n".join(result.steps_completed)
+    assert "1 ausgelassen" in steps and "Wendlinger" not in steps and "Hilfeplan" not in steps
+    assert any("Hilfeplan_Wendlinger_2025.docx" in warning for warning in result.warnings)
+
+    # Nach dem Aufräumen steht die Liste neben dem Bericht, nicht in den Schritten.
+    report = tmp_path / "Berichte" / "output_berichte" / "bericht.docx"
+
+    def generate(self, session, response, auto_deanonymize=True):
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_bytes(b"x")
+        return report
+
+    monkeypatch.setattr(rws.ReportWorkflowService, "generate_report", generate)
+    done = pipeline.finish_report(llm_response="{}", auto_cleanup=True)
+    assert done.success, done.error
+    assert not list((tmp_path / "Berichte" / "data_bundled").iterdir())
+    assert (akte / "Hilfeplan_Wendlinger_2025.docx").exists(), "die nicht gelesene Datei darf nicht verloren gehen"
+    assert "Hilfeplan_Wendlinger_2025.docx" in report.with_suffix(".hinweise.txt").read_text(encoding="utf-8")
+    steps = "\n".join(done.steps_completed)
+    assert "1 ausgelassen" in steps and "Wendlinger" not in steps
+
+
+# ── 7. Daten und Jahreszahlen sind keine Telefonnummern ──────────────────────
+
+@pytest.mark.parametrize("row", [
+    ["Telefon", date(2025, 3, 12), 20], ["Telefon", "12.03.2025", "20 min"], ["Mobil", 2025, 45],
+    ["Telefon", "12.03.2025 - 14.03.2025", ""], ["Telefon", "2024/2025", ""],
+])
+def test_contact_log_with_dates_passes(tmp_path, ner, row):
+    path = tmp_path / "Kontakte.xlsx"
+    book = openpyxl.Workbook()
+    book.active.append(["Kontakt", "Datum", "Dauer"])
+    book.active.append(row)
+    book.save(path)
+    service = anonymizer.DocumentAnonymizer()
+    profile = service.create_profile(*CLIENT)
+    ok, _count, output = service.anonymize_file_with_output(str(path), profile)
+    assert ok and output == path
+    assert profile.mappings["phones"] == {}
+
+
+@pytest.mark.parametrize("text, number", [
+    ("Telefon: 07461 12345", "07461 12345"),
+    ("Tel. 12032025", "12032025"),
+    ("Telefon 12.03.2025: 07461 12345", "07461 12345"),
+    ("Durchwahl 2025-114", "2025-114"),
+])
+def test_real_numbers_are_still_masked(direct, text, number):
+    masked, restored, _profile = direct(text)
+    assert masked is not None and number not in masked
+    assert restored == text
+
+
+# ── Mail, Domain, Anschrift, Kennung: nur der Wert, nie der Satz ─────────────
+
+@pytest.mark.parametrize("sentence", [
+    "Das Ziel ist erreicht. Info an die Schule ging raus.",
+    "Er liest gern. De Haan ist sein Lieblingsautor.",
+    "Kontakt zur Schule lief über info@schule-nord.de, das klappt gut.",
+    "Bitte an die Schule (kontakt@schule-nord.de) schicken.",
+    "Die Kontonummer fehlt seit 2024 im Antrag.",
+    "Die Steuernummer bitte beim Amt erfragen.",
+    "Auf dem Sportplatz 2 Runden gelaufen, auf dem Radweg 3 km gefahren.",
+    "Ein Therapeut mit 12 Jahren Berufserfahrung.",
+    "Er zeigt: ( ) ja ( ) nein ( ) teilweise\nText\nEr zeigt: ( ) ja ( ) nein ( ) teilweise",
+    "IBAN\nDas Feld ist leer.",
+])
+def test_contact_words_do_not_swallow_the_sentence(direct, sentence):
+    assert direct(sentence)[0] == sentence
+
+
+@pytest.mark.parametrize("sentence, value", [
+    ("Weitere Informationen stehen unter www.klinik-nord.de und im Flyer.", "www.klinik-nord.de"),
+    ("Bericht per Mail an k o n t a k t @ klinik . d e geschickt.", "k o n t a k t @ klinik . d e"),
+    ("Bitte an kontakt @ klinik-nord . de bitte schreiben.", "kontakt @ klinik-nord . de"),
+    ("Der Termin fand in der Musterstr. 12 statt, wir waren zu zweit.", "Musterstr. 12"),
+    ("Sie wohnt jetzt im Waldweg 7 und fährt mit dem Bus.", "Waldweg 7"),
+    ("Die IBAN DE89 3704 0044 0532 0130 00 ist in der Akte hinterlegt.", "DE89 3704 0044 0532 0130 00"),
+    ("Die Kontonummer bei der Bank lautet 123456789 und ist dem Amt bekannt.", "123456789"),
+    ("Kto. 4711 0815 bei der Bank.", "4711 0815"),
+    ("Auf dem Briefbogen steht USt-IdNr.: DE123456789", "DE123456789"),
+    ("Steuernummer 12/345/67890 liegt vor.", "12/345/67890"),
+])
+def test_contact_values_are_masked_without_the_sentence(direct, sentence, value):
+    masked, restored, _profile = direct(sentence)
+    assert value not in masked and restored == sentence
+    before, after = sentence.split(value)
+    assert masked.startswith(before) and masked.endswith(after)
+
+
+@pytest.mark.parametrize("line, kept", [
+    ("Patient: Ben Wendlinger, Lindenweg 4, 79650 Schopfheim, Tel. 07761 123456, Diagnose F84.0, Medikation: Valproat 300 mg",
+     ("Diagnose F84.0", "Medikation: Valproat 300 mg")),
+    ("Telefon 07761 123456, Lindenweg 4: Mutter meldet Krampfanfall, Ben im Krankenhaus.", ("Krampfanfall", "im Krankenhaus")),
+    ("E-Mail: p.wendlinger@post.example, Mutter berichtet Schlafprobleme, Ben verweigert Essen",
+     ("Mutter berichtet Schlafprobleme", "verweigert Essen")),
+    ("| Mutter | Petra Wendlinger | Lindenweg 4, 79650 Schopfheim | 07761 123456 | alleiniges Sorgerecht, Epilepsie |",
+     ("alleiniges Sorgerecht, Epilepsie",)),
+])
+def test_notes_beside_contact_data_stay_readable(direct, line, kept):
+    masked, restored, _profile = direct(line + "\nBen lacht.")
+    assert restored == line + "\nBen lacht."
+    assert all(part in masked for part in kept), masked
+    assert not any(private in masked for private in ("Lindenweg", "123456", "endlinger", "post.example")), masked
+
+
+def test_a_pure_letterhead_is_still_replaced_as_a_whole(direct):
+    masked, _restored, _profile = direct("Lindenweg 4, 79650 Schopfheim, Tel. 07761 123456, info@praxis-nord.example\nBen lacht.")
+    assert masked.startswith("[KONTAKTZEILE_") and "Schopfheim" not in masked
+
+
+def test_mail_to_an_office_address_passes(workflow):
+    """Scan und Ausgabesperre urteilen gleich: eine Amtsadresse, die stehen bleibt, sperrt die Akte nicht."""
+    service, session = workflow({"Mail.eml": (
+        "From: Petra Wendlinger <petra.wendlinger@gmx.de>\nTo: info@landkreis-talheim.de\nSubject: Termin\n"
+        "Date: Wed, 15 Jan 2025 08:14:00 +0100\nContent-Type: text/plain; charset=utf-8\n"
+        "Content-Transfer-Encoding: 8bit\n\nGuten Tag,\nBen ist krank.\nPetra Wendlinger\n"
+    )})
+    prompt = service.generate_prompt(session, include_wissensdatenbank=False, cloud=True)
+    assert "ist krank" in prompt and "endlinger" not in prompt and "gmx.de" not in prompt
+
+
+# --- Namen, die Alltagswörter sind, Einrichtungen und Krankheitsnamen ---
+
+@pytest.mark.parametrize("surname", ["Vogel", "Bauer", "Richter", "Fischer", "Hartung", "Asperger"])
+@pytest.mark.parametrize("sentence", [
+    "Sehr geehrte Frau {}, anbei der Entwurf des Berichts.",
+    "Der Anruf von Frau {} kam spät, danach sprach Herr {} mit Ben.",
+])
+def test_titled_everyday_surname_is_masked_in_both_paths(direct, workflow, sentence, surname):
+    text = sentence.format(surname, surname)
+    masked, restored, _ = direct(text)
+    assert surname not in masked
+    assert restored == text
+    service, session = workflow({"akte.txt": text})
+    service.anonymize_to_bundles(session)
+    assert surname not in _prompt(service, session)
+
+
+@pytest.mark.parametrize("sentence", [
+    "Die Großmutter lebt in einem Pflegeheim.",
+    "In der Vorschule Regeln geübt.",
+    "Das Autismuszentrum Konzept sieht Pausen vor.",
+    "Die Förderschule Klasse 5 macht einen Ausflug.",
+])
+def test_generic_institution_word_stays(direct, sentence):
+    assert direct(sentence)[0] == sentence
+
+
+@pytest.mark.parametrize("name", [
+    "Pflegeheim Sankt Anna", "Therapiezentrum Sonnenhof", "Musikschule Talheim", "Pestalozzischule Talheim",
+])
+def test_named_institution_is_masked_as_a_whole(direct, name):
+    text = f"Das Treffen war im {name} am Vormittag."
+    masked, restored, _ = direct(text)
+    assert not any(word in masked for word in name.split())
+    assert masked.startswith("Das Treffen war im ") and masked.endswith(" am Vormittag.")
+    assert restored == text
+
+
+@pytest.fixture
+def real_ner():
+    ready, reason = anonymizer.ner_ready()
+    if not ready:
+        pytest.skip(reason)
+
+
+REAL_NER_SENTENCES = [
+    "Der Umfang der Maßnahme beträgt zwei Termine je Woche.",
+    "Der Elternbeirat trifft sich im Zimmer 12.",
+    "Ein Therapeut mit 12 Jahren Berufserfahrung leitet die Gruppe.",
+    "Vielen Dank für das gute Gespräch am Freitag.",
+    "Daheim klappt das Anziehen mit einem Bildplan.",
+    "Verdacht auf Asperger Autismus nach ICD-10.",
+    "Der Fachdienst Autismus begleitet die Maßnahme.",
+    "Thema der Stunde war das Warten in der Leseecke.",
+]
+
+
+@pytest.mark.parametrize("sentence", REAL_NER_SENTENCES)
+def test_real_ner_keeps_ordinary_nouns(tmp_path, real_ner, sentence):
+    path = tmp_path / "akte.txt"
+    path.write_text(sentence, encoding="utf-8")
+    service = anonymizer.DocumentAnonymizer()
+    ok, _count, output = service.anonymize_file_with_output(str(path), service.create_profile(*CLIENT))
+    assert ok and output.read_text(encoding="utf-8") == sentence
+
+
+@pytest.mark.parametrize("name", [
+    "Kofi", "Aylin", "Svetlana", "Tannhäuser", "Ngozi", "Öztürk", "Kowalski", "Hartung", "Emil", "Dilara",
+])
+def test_real_ner_confirmation_keeps_names(real_ner, name):
+    text = f"Ben spielt gern mit {name} im Garten."
+    scan = anonymizer.DocumentAnonymizer().scan_text_for_sensitive_data
+    unconfirmed = scan(text)["ner_person_names"]
+    confirmed = scan(text, confirm_names=True)["ner_person_names"]
+    assert any(name in hit for hit in unconfirmed) == any(name in hit for hit in confirmed)
+
+
+# --- Tarnnamen ---
+
+def test_cover_names_are_neither_childrens_names_nor_everyday_words():
+    """Hieß ein Dritter wie der Tarnname, wurde der Klient verwechselt oder die Akte gesperrt."""
+    common = anonymizer.DEUTSCHE_VORNAMEN_M | anonymizer.DEUTSCHE_VORNAMEN_W
+    assert not common & {name.casefold() for name in anonymizer.TARN_VORNAMEN}
+    assert all(name.startswith("Tarn") for name in anonymizer.TARN_NACHNAMEN)
+
+
+def test_group_file_comes_back_unchanged_with_any_cover_name(direct, ner):
+    ner += ["Noah", "Finn", "Paul"]
+    text = "Ben spielte mit Noah, Finn und Paul. Frau Bauer kam dazu. Ben malte einen Vogel und ging in den Keller."
+    for _ in range(12):
+        masked, restored, _profile = direct(text)
+        assert "Noah" not in masked and "Ben " not in masked
+        assert restored == text
+
+
+# --- Orte auf -heim ---
+
+def test_institution_name_ends_at_the_line(direct):
+    text = "Waldweg 7, 79585 Talheim\n\nVon: Sandra\nPestalozzischule Talheim\nDatum: 12.03.2025\n"
+    masked, restored, _ = direct(text)
+    assert "Talheim" not in masked and "\n\nVon: " in masked and "\nDatum: 12.03.2025\n" in masked
+    assert restored == text
+
+
+def test_allowed_domain_does_not_block_because_of_the_home_town(workflow):
+    terms, part = ["Talheim", "Wendlinger"], "An: s.behrend@landkreis-talheim.de"
+    rws._assert_no_identity_terms(terms, part, case_parts=(part,), allowed=["landkreis-talheim.de"])
+    for leak in (part + " in Talheim", "x@talheim.de", "p.wendlinger@landkreis-talheim.de"):
+        with pytest.raises(rws.PromptPrivacyError):
+            rws._assert_no_identity_terms(terms, leak, case_parts=(leak,), allowed=["landkreis-talheim.de"])
+
+
+def test_real_name_inside_a_relatives_phrase_still_blocks_the_prompt():
+    phrase = "Die Mutter von Ben leidet an [FAMILIENANAMNESE_001_ANON]"
+    with pytest.raises(rws.PromptPrivacyError):
+        rws._assert_no_identity_terms(["Ben"], "Bitte ben loben", case_parts=("Bitte ben loben",),
+                                      allowed=["Balduin Tarnau", phrase])
+
+
+# --- Ein eingesetzter Ersatz bleibt, wie er ist ---
+
+@pytest.fixture
+def there_and_back(workflow):
+    """Text (oder Dateien) -> (anonymisierte Dateien, zurückübersetzte Dateien) über den ganzen Cloud-Weg."""
+    def run(files, **kwargs):
+        files = files if isinstance(files, dict) else {"Protokoll_2025.txt": files}
+        service, session = workflow(files, **kwargs)
+        service.anonymize_to_bundles(session)
+        ano = service._working_dir(session, "data_ano")
+        masked = {path.name: path.read_text(encoding="utf-8") for path in sorted(ano.rglob("*")) if path.is_file()}
+        prompt = _prompt(service, session)
+        for text in masked.values():  # das Bundle durchläuft die Ersetzung ein zweites Mal
+            assert text.strip().splitlines()[-1] in prompt
+        return masked, {name: service._deanonymize_text(text, session.profile) for name, text in masked.items()}
+    return run
+
+
+@pytest.mark.parametrize("word, text, placeholder", [
+    ("Beruf", "Beruf der Mutter: Altenpflegerin.\n", "[BERUF_ANGEHOERIGE_001_ANON]"),
+    ("Familienanamnese", "Eigenanamnese unauffällig, Familienanamnese: Der Onkel leidet an Epilepsie.\n",
+     "[FAMILIENANAMNESE_001_ANON]"),
+    ("Kennung", "Die Kennung ist neu, IBAN DE12 5001 0517 5407 3249 31.\n", "KENNUNG_"),
+    ("Alter", "Das Alter zählt, Ben ist 8 Jahre alt.\n", "[ALTER_001_ANON]"),
+])
+def test_a_found_name_never_rewrites_a_placeholder(direct, there_and_back, ner, word, text, placeholder):
+    """Die Namenserkennung hält auch Wörter wie "Beruf" für Namen; "BERUF" steht dann im Platzhalter."""
+    ner.append(word)
+    masked, restored, _profile = direct(text)
+    assert placeholder in masked and restored == text
+    masked, restored = there_and_back(text)
+    assert placeholder in masked["Protokoll_2025.txt"] and restored["Protokoll_2025.txt"] == text
+
+
+def test_replacements_run_over_the_original_text_only():
+    swap = [("Waldschule", "Bergschule"), ("Bergschule", "Waldschule")]
+    text = "Erst Waldschule, dann Bergschules Hof."
+    once, count = anonymizer._apply_replacements(text, swap)
+    assert (once, count) == ("Erst Bergschule, dann Waldschules Hof.", 2)
+    assert anonymizer._apply_replacements(once, swap)[0] == text
+    # Der Text um einen Platzhalter stammt aus der Akte und wird weiter ersetzt.
+    phrase = [("Der Vater von Ben hat Gicht", "Der Vater von Ben hat [X_001_ANON]"), ("Ben", "Adalwin")]
+    assert anonymizer._apply_replacements("Der Vater von Ben hat Gicht.", phrase)[0] == (
+        "Der Vater von Adalwin hat [X_001_ANON].")
+
+
+# --- Einrichtungen: eindeutig, jede Schreibweise, auch in Adressen ---
+
+TREES = ("Linden", "Eichen", "Birken", "Ahorn", "Buchen", "Tannen", "Sonnen", "Mond", "Stern", "Regen", "Bach",
+         "Berg", "Wald")
+
+
+def test_every_institution_gets_its_own_cover_name(direct, there_and_back):
+    """Die echten Namen decken alle früheren Ersatzvorsätze ab, der Test hängt also nicht vom Zufall ab."""
+    real = [tree + kind for kind in ("schule", "heim", "klinik") for tree in TREES]
+    text = "".join(f"Ben kennt die {name} gut.\n" for name in real)
+    masked, restored, profile = direct(text)
+    covers = profile.mappings["institutions"]
+    assert restored == text and not any(name in masked for name in real)
+    assert len(set(covers.values())) == len(covers) and not set(covers.values()) & set(covers)
+    masked, restored = there_and_back(text)
+    assert restored["Protokoll_2025.txt"] == text and "Waldschule" not in masked["Protokoll_2025.txt"]
+
+
+@pytest.mark.parametrize("text, gone", [
+    ("68159 MANNHEIM\nDie Familie lebt in Mannheim. Der Mannheimer Arzt kennt Mannheims Schulen.\n", "mannheim"),
+    ("PESTALOZZISCHULE\nSchulbericht\nBen besucht die Pestalozzischule.\n", "pestalozzi"),
+    ("PESTALOZZISCHULE TALHEIM\nBen besucht die Pestalozzischule Talheim.\n", "pestalozzi"),
+    ("Ben besucht die Pestalozzischule, siehe www.pestalozzischule-oberfeld.de im Netz.\n", "pestalozzi"),
+    ("Die Pestalozzischule ist unter sekretariat@pestalozzischule-oberfeld.example erreichbar und antwortet schnell.\n",
+     "pestalozzi"),
+    ("Die Hölderlinschule schrieb von info@hoelderlinschule.example aus.\n", "lderlin"),
+    ("Das Pflegeheim Sankt Anna schrieb von info@pflegeheim-sankt-anna.example aus.\n", "anna"),
+])
+def test_institution_disappears_in_every_spelling(direct, there_and_back, text, gone):
+    masked, restored, _profile = direct(text)
+    assert masked is not None and gone not in masked.casefold() and restored == text
+    masked, restored = there_and_back(text)
+    assert gone not in masked["Protokoll_2025.txt"].casefold() and restored["Protokoll_2025.txt"] == text
+
+
+def test_mail_address_naming_the_institution_is_replaced(there_and_back):
+    mail = ("From: Sekretariat <info@landkreis-oberfeld.example>\nTo: Autismuspraxis <kontakt@autismuspraxis-tal.example>\n"
+            "Subject: Termin\nMIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\n\nBen kommt morgen.\n")
+    masked, _restored = there_and_back({"Email_Schule.eml": mail, "Protokoll_2025.txt": "Ben malte.\n"})
+    (text,) = [text for name, text in masked.items() if name.endswith(".eml")]
+    assert "autismuspraxis" not in text.casefold() and "info@landkreis-oberfeld.example" in text
+
+
+# --- Gewöhnliche Wörter sind weder Anschrift noch Einrichtung ---
+
+@pytest.mark.parametrize("text", [
+    "Im Quartal 2 wurden 12 Termine wahrgenommen.",
+    "Im Handlungsfeld 3 und im Lernfeld 4 zeigte sich Fortschritt, das Wortfeld 2 folgt.",
+    "Auf dem Spielfeld 1 wurde geübt, am Arbeitsplatz 3 gerechnet, Lösungsweg 2 half.",
+    "Der Ausflug ging ins Einkaufszentrum, danach ins Bewegungszentrum.",
+    "Das Sprachzentrum und die Holzwerkstatt haben geöffnet.",
+])
+def test_ordinary_words_are_neither_address_nor_institution(direct, text):
+    masked, _restored, profile = direct(text)
+    assert masked == text and not profile.mappings["addresses"] and not profile.mappings.get("institutions")
+
+
+@pytest.mark.parametrize("text, private", [
+    ("Die Familie wohnt im Rosenfeld 3.", "Rosenfeld 3"),
+    ("Die Familie wohnt im Wiesental 7.", "Wiesental 7"),
+    ("Die Familie wohnt Lindenhof 4a.", "Lindenhof 4a"),
+    ("Die Familie wohnt Am Spielfeld 1, 79585 Talheim.", "Spielfeld 1, 79585 Talheim"),
+    ("Die Familie wohnt in der Gartenstrasse 7.", "Gartenstrasse 7"),
+    ("Ben besucht das Sprachzentrum Talheim.", "Sprachzentrum Talheim"),
+    ("Ben besucht die Holzwerkstatt Sonnenberg.", "Holzwerkstatt Sonnenberg"),
+])
+def test_real_addresses_and_institutions_are_still_replaced(direct, text, private):
+    masked, restored, _profile = direct(text)
+    assert private not in masked and restored == text
+
+
+# --- Was die Sperre findet, findet auch die Ersetzung ---
+
+@pytest.mark.parametrize("text, gone", [
+    ("Frau Sommer leitet die Praxis, info@praxis-sommer.example ist die Adresse.\n", "sommer"),
+    ("WENDLINGER, BEN\nBen Wendlinger kam zum Gespräch.\n", "wendlinger"),
+    ("KOWALSKI, KLASSENLEITUNG\nFrau Kowalski kam zum Gespräch.\n", "kowalski"),
+    ("Heute kam Ben\nWendlinger mit Petra\nWendlinger und Ben  Wendlinger ging.\n", "wendlinger"),
+    ("Beruf der Mutter: Altenpflegerin\nBeruf des Vaters: KFZ-Mechatroniker\nGeschwister: zwei\n", "mechatroniker"),
+])
+def test_names_and_professions_disappear_and_come_back(direct, there_and_back, text, gone):
+    masked, restored, _profile = direct(text)
+    assert masked is not None and gone not in masked.casefold() and restored == text
+    masked, restored = there_and_back(text)
+    assert gone not in masked["Protokoll_2025.txt"].casefold() and restored["Protokoll_2025.txt"] == text
+
+
+def test_many_contacts_never_share_a_cover_value(direct):
+    text = "".join(f"Kontakt wendlinger{i}@post.example, Besuch in der Lindenstraße {i}.\n" for i in range(1, 80))
+    _masked, restored, profile = direct(text)
+    assert restored == text
+    for category in ("emails", "addresses"):
+        assert len(set(profile.mappings[category].values())) == 79
+
+
+@pytest.mark.parametrize("old, cover, text", [
+    ("Praxis Sommer", "Tarnlindenpraxis", "Das Team der Praxis Sommers kam."),  # Tarnname endet auf s
+    ("Jonas", "Adalwin", "Jonas' Mutter kam, Jonas auch."),  # Original endet auf s
+])
+def test_genitive_comes_back_exactly(old, cover, text):
+    from hub._services.document.anonymizer_service import _apply_replacements
+
+    masked, _count = _apply_replacements(text, [(old, cover)])
+    assert old not in masked and _apply_replacements(masked, [(cover, old)])[0] == text

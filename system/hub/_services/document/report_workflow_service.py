@@ -91,7 +91,6 @@ try:
         _generate_fake_address,
         _apply_replacements,
         _date_variant_pairs,
-        EMAIL_PATTERN,
         TARN_VORNAMEN,
         TARN_VORNAMEN_M,
         TARN_VORNAMEN_W,
@@ -133,7 +132,6 @@ except ImportError:
         _generate_fake_address,
         _apply_replacements,
         _date_variant_pairs,
-        EMAIL_PATTERN,
         TARN_VORNAMEN,
         TARN_VORNAMEN_M,
         TARN_VORNAMEN_W,
@@ -448,22 +446,35 @@ def _assert_no_identity_terms(terms, *parts, birth_date: str = "", case_parts=()
     In den Fallteilen (`case_parts`: Akte, Zusatzanweisungen) zusaetzlich (R7-F2/F3): Namensteile ab
     5 Buchstaben als Wortanfang ("Berghoferhaus") und Telefon-/Konto-/Kennnummern nach Muster.
     `allowed` (Tarnwerte, Whitelist) sperrt nie; so loest die Whitelist einen Falschtreffer ("Ernstfall").
+    Das gilt auch fuer Teile davon: der Ort "Talheim" in der freigegebenen Domain "landkreis-talheim.de".
     Die Meldung nennt bewusst keinen Wert (sie landet in Logs und GUI-Antworten).
     """
     text = "\n".join(p or "" for p in parts)
     case_text = "\n".join(p or "" for p in case_parts)
     keys = sorted({_fold(t) for t in terms if t and t.strip()}, key=len, reverse=True)
     hits = set()
+    # "Die Mutter von Ben leidet an [FAMILIENANAMNESE_001_ANON]" enthaelt den echten Namen und erlaubt nichts.
+    allowed = [a for a in allowed if a and a.strip() and "_ANON]" not in a]
+    allowed_folded = {_fold(a).strip() for value in allowed for a in (value, *value.split())}
+    allowed_values = sorted({_fold(a).strip() for a in allowed}, key=len, reverse=True)
+    allowed_pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, allowed_values)) + r")(?!\w)"
+                                 if allowed_values else r"(?!)")
+
+    def find(pattern, value):
+        value = _fold(_anon.PLACEHOLDER_PATTERN.sub(" ", value))  # "ALTER" im Platzhalter ist kein Name
+        spans = [m.span() for m in allowed_pattern.finditer(value)]
+        return {m.group(0) for m in pattern.finditer(value)
+                if not any(start <= m.start() and m.end() <= end for start, end in spans)}
+
     if keys:
-        pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, keys)) + r")"
+        pattern = re.compile(r"(?<!\w)(?:" + "|".join(_anon.not_inside_range(k) + re.escape(k) for k in keys) + r")"
                              + _anon.INFLECTION_SUFFIX + r"?(?!\w)")
-        hits = {m.group(0) for m in pattern.finditer(_fold(text))}
+        hits = find(pattern, text)
     stems = [k for k in keys if len(k) >= 5 and k.isalpha()]
     if stems and case_text:
         prefix = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, stems)) + r")\w*")
-        hits |= {m.group(0) for m in prefix.finditer(_fold(case_text))}
+        hits |= find(prefix, case_text)
     hits |= {m.group(0).strip() for regex in _anon.CASE_NUMBER_PATTERNS for m in regex.finditer(case_text)}
-    allowed_folded = {_fold(a).strip() for value in allowed if value for a in (value, *value.split())}
     hits = {h for h in hits if _fold(h).strip() not in allowed_folded}
     dates = _anon.date_pattern(birth_date) if birth_date else None
     if dates:
@@ -479,33 +490,8 @@ def _assert_no_identity_terms(terms, *parts, birth_date: str = "", case_parts=()
 
 def _restore_original_values(text: str, mappings: Dict[str, str]) -> str:
     """Replace only source matches, never reprocess restored original identities."""
-    keys = sorted((key for key in mappings if key), key=lambda key: (-len(key), key))
-    if not keys:
-        return text
-    # Gleiche Wortgrenzen wie die Ersetzung (_replace_word_boundary). Genitiv des Tarnwerts ("Vogels Mutter")
-    # -> Genitiv des Originals; nur -s, weil Tarnnamen wie "Bauer" sonst gewoehnliche Woerter ("Bauern")
-    # zurueckuebersetzen wuerden.
-    def alternative(key):
-        left = r"(?<![^\W_])" if re.match(r"\w", key[0]) else ""
-        right = r"(?![^\W_])" if re.match(r"\w", key[-1]) else ""
-        return left + re.escape(key) + ("s?" if key[-1].isalpha() and len(key) >= 3 else "") + right
-
-    pattern = re.compile("|".join(alternative(key) for key in keys))
-    email_spans = [match.span("email") for match in EMAIL_PATTERN.finditer(text)]
-
-    def replace(match):
-        found = match.group(0)
-        key, sfx = (found, "") if found in mappings else (found[:-1], found[-1])
-        if "@" not in key and any(
-            start <= match.start() and match.end() <= end for start, end in email_spans
-        ):
-            return found
-        original = mappings[key]
-        if sfx and original[-1:].lower() in ("s", "ß", "x", "z"):
-            sfx = "'"  # "Jonas'" statt "Jonass"
-        return original + sfx
-
-    return pattern.sub(replace, text)
+    pairs = sorted(((key, value) for key, value in mappings.items() if key), key=lambda pair: (-len(pair[0]), pair[0]))
+    return _apply_replacements(text, pairs)[0]
 
 
 @dataclass
@@ -550,7 +536,7 @@ class TempAnonymProfile:
         """
         result = {}
         for category in self.mappings.values():
-            for original, tarn in category.items():
+            for tarn, original in _anon.reverse_pairs(category):
                 if tarn not in result or len(original) > len(result[tarn]):
                     result[tarn] = original
         return result
@@ -569,7 +555,8 @@ class TempAnonymProfile:
             fake_geburtsdatum=self.fake_geburtsdatum,
             mappings=self.mappings,
             created=self.created,
-            whitelist=self.whitelist
+            whitelist=self.whitelist,
+            identity_terms=self.identity_terms,
         )
 
 
@@ -998,7 +985,8 @@ Interpersonelle Interaktionen:
             "phones": {},
             "ids": {},  # Konto- und Kennnummern aus dem Akten-Scan (R7-F2)
             "emails": {},
-            "misc": {}
+            "misc": {},
+            "sensitive": {},
         }
 
         # Hauptname
@@ -1124,7 +1112,7 @@ Interpersonelle Interaktionen:
         # Automatische Erkennung von Telefon, E-Mail, Adressen, Personennamen
         document_scanned = False
         if scan_folder and scan_folder.exists():
-            document_scanned = _anon.ner_ready()[0]  # Scan ohne NER findet keine Namen Dritter
+            ner_available = _anon.ner_ready()[0]  # Scan ohne NER findet keine Namen Dritter
             print(f"[INFO] Scanne Ordner nach sensiblen Daten: {scan_folder}")
             anonymizer = DocumentAnonymizer()
 
@@ -1144,10 +1132,19 @@ Interpersonelle Interaktionen:
                     doc.path for doc in collector_result.documents
                     if doc.category in (DocumentCategory.CORE, DocumentCategory.STUFE2)
                 ]
-                scanned = anonymizer.scan_files_for_sensitive_data(relevant_files, known_names=mappings["names"], manual_terms=mappings["misc"], whitelist=wl)
-            except Exception:
-                # Fallback: ganzer Ordner (alte, breitere Erkennung)
-                scanned = anonymizer.scan_folder_for_sensitive_data(str(scan_folder), known_names=mappings["names"], manual_terms=mappings["misc"], whitelist=wl)
+                scanned = anonymizer.scan_files_for_sensitive_data(relevant_files, known_names=mappings["names"], manual_terms=mappings["misc"], whitelist=wl, skip_unreadable=True)
+                # Set only after every readable file was scanned; unreadable files never reach
+                # data_ano/ (anonymize_to_bundles). The cloud gate also requires an available NER model.
+                document_scanned = bool(ner_available and relevant_files)
+            except Exception as exc:
+                session.status = "error"
+                session.error_message = "Vorab-Scan fehlgeschlagen; das Profil wurde nicht freigegeben."
+                raise RuntimeError(session.error_message) from None
+
+            # Ohne die Namen Dritter (siehe oben): die prueft die Ausgabesperre je Datei in data_ano/.
+            identity.update(_anon.DocumentAnonymizer._scan_identity_terms(
+                {field: values for field, values in scanned.items()
+                 if field not in ("ner_person_names", "table_row_names")}, wl))
 
             # Telefonnummern (kein Klartextwert im Log)
             for phone in scanned.get("phones", []):
@@ -1164,14 +1161,25 @@ Interpersonelle Interaktionen:
             # E-Mail-Adressen (kein Klartextwert im Log)
             for email in scanned.get("emails", []):
                 if email not in wl:
-                    fake_email = _generate_fake_email(excluded_name_parts=excluded_name_parts)
-                    mappings["emails"][email] = fake_email
+                    mappings["emails"][email] = _anon._unused(
+                        lambda: _generate_fake_email(excluded_name_parts=excluded_name_parts),
+                        mappings["emails"].values())
 
             # Straßenadressen (kein Klartextwert im Log)
             for addr in scanned.get("addresses", []):
                 if addr not in wl:
-                    fake_addr = _generate_fake_address()
-                    mappings["addresses"][addr] = fake_addr
+                    mappings["addresses"][addr] = _anon._unused(
+                        _generate_fake_address, mappings["addresses"].values())
+
+            for institution in scanned.get("institutions", []):
+                if not _anon._is_fully_whitelisted(institution, wl):
+                    _anon._add_institution(mappings, institution)
+
+            # Kontextuelle Erkennungen (u. a. Personendaten, Alter, Genetik,
+            # Angehörigenangaben, OCR-Kontaktzeilen und Domains) werden wie
+            # andere Scanfunde reversibel im Profil abgelegt.
+            DocumentAnonymizer._add_contextual_mappings(mappings, scanned)
+            identity.update(mappings["sensitive"])
 
             # Personennamen von Drittpersonen (z.B. andere Kinder in Gruppen-
             # protokollen) -- werden sonst von KEINER Erkennung erfasst, da nur
@@ -1183,13 +1191,17 @@ Interpersonelle Interaktionen:
             for name in scanned.get("ner_person_names", []):
                 if name not in third_party_names:
                     third_party_names.append(name)
+            known_name_patterns = [
+                re.compile(r"(?<!\w)" + re.escape(name) + r"(?!\w)", re.IGNORECASE)
+                for name in mappings["names"] if name
+            ]
 
             # WICHTIG -- zwei Sicherheitsmassnahmen gegen Dokumentenkorruption,
             # beide empirisch anhand eines echten Falls gefunden:
             #
             # 1) KEINE "echt klingenden" Tarnnamen aus dem kleinen Vor-/Nachnamen-
-            #    Pool (_generate_tarnname, ~34 Eintraege, mehrere davon normale
-            #    deutsche Woerter wie "Vogel", "Bauer", "Fischer", "Richter").
+            #    Pool (_generate_tarnname, ~34 Eintraege, frueher mit normalen
+            #    deutschen Woertern wie "Vogel", "Bauer", "Fischer", "Richter").
             #    Bei potenziell vielen (>50) NER-erkannten Drittpersonen sind
             #    Kollisionen (mehrere reale Namen -> derselbe Fake-Name) UND
             #    Ueberschneidungen mit gewoehnlichem Fliesstext praktisch
@@ -1209,6 +1221,23 @@ Interpersonelle Interaktionen:
             # alten Logik zerstoerten den gesamten Bericht bis zur Unlesbarkeit.
             third_party_counter = 0
             for third_name in third_party_names:
+                # Table/NER spans can include an already-known client or parent
+                # name with a generic prefix (for example, "Familie <name>").
+                # Keep the unmatched candidate for the output gate, but never
+                # turn the entire noisy span into a replacement mapping.
+                if any(pattern.search(third_name) for pattern in known_name_patterns):
+                    remainder = third_name
+                    for pattern in known_name_patterns:
+                        remainder = pattern.sub(" ", remainder)
+                    remainder = re.sub(
+                        r"(?i)\b(?:und|oder|sowie|familie|frau|herr|fr\.|hr\.|dr\.|prof\.)\b",
+                        " ", remainder,
+                    )
+                    words = re.findall(r"[A-ZÄÖÜ][a-zäöüß]+(?:-[A-ZÄÖÜ][a-zäöüß]+)?", remainder)
+                    words = [word for word in words if not _anon._is_common_german_word(word, remainder)]
+                    third_name = " ".join(words)
+                    if not third_name or not _anon._looks_like_person_name(third_name):
+                        continue
                 if third_name in wl or third_name in mappings["names"]:
                     continue
                 if not third_name.strip():
@@ -1226,9 +1255,12 @@ Interpersonelle Interaktionen:
 
         # Regex-Funde (Telefon, Mail, Adressen) sind sichere Kennungen; kurze Woerter (< 3) und
         # Whitelist nicht, sonst sperrt die Pruefung ohne Wortgrenzen-Sinn ("li.", Amtspersonen).
-        identity |= set(mappings["phones"]) | set(mappings["ids"]) | set(mappings["emails"]) | set(mappings["addresses"])
-        wl_lower = {w.lower() for w in wl}
-        identity_terms = sorted(t for t in identity if len(t.strip()) >= 3 and t.lower() not in wl_lower)
+        identity |= (set(mappings["phones"]) | set(mappings["ids"]) | set(mappings["emails"])
+                     | set(mappings["addresses"]) | set(mappings["sensitive"]))
+        identity_terms = sorted(
+            t for t in identity
+            if t.strip() and not _anon._is_fully_whitelisted(t, wl)
+        )
 
         # Temporaeres Verzeichnis
         temp_dir = Path(tempfile.mkdtemp(prefix="bach_report_"))
@@ -1366,6 +1398,8 @@ Interpersonelle Interaktionen:
 
         data_dir = self._working_dir(session, "data_roh")
         ano_dir = self._working_dir(session, "data_ano")
+        complete = True
+        session.anonymized = False
 
         # Quelle und Ziel duerfen sich nicht ueberlappen (sonst loescht das Leeren die Originale)
         ensure_disjoint_roots(data_dir, ano_dir)
@@ -1402,9 +1436,9 @@ Interpersonelle Interaktionen:
             # Anonymisieren + Dateinamen anonymisieren; Fehlschlag/Ausnahme entfernt
             # die eigenen Kopien (kein Klartext in data_ano). Ausnahmen laufen weiter nach oben.
             if self._anonymize_copy(anonymizer, anonym_profile, session.profile, dest_file, ano_dir) is None:
-                session.warnings.append(f"Nicht anonymisiert, aus data_ano entfernt: {doc.path.name}")
+                complete &= self._report_left_out(session, anonymizer, doc.path)
 
-        session.anonymized = True
+        session.anonymized = complete
         return result
 
     def anonymize_to_bundles_from_folder(
@@ -1443,6 +1477,8 @@ Interpersonelle Interaktionen:
             return CollectorResult()
 
         ano_dir = self._working_dir(session, "data_ano")
+        complete = True
+        session.anonymized = False
 
         # Quelle und Ziel duerfen sich nicht ueberlappen (sonst loescht das Leeren die Originale)
         ensure_disjoint_roots(Path(source_folder), ano_dir)
@@ -1479,6 +1515,7 @@ Interpersonelle Interaktionen:
             except Exception as e:
                 print(f"[WARN] Konnte {doc.path.name} nicht kopieren: {e}")
                 session.warnings.append(f"Nicht kopiert: {doc.path.name}")
+                complete = False
                 continue
 
             # Anonymisieren + Dateinamen anonymisieren. Fehlschlag oder Ausnahme:
@@ -1491,13 +1528,28 @@ Interpersonelle Interaktionen:
                 print(f"[WARN] Konnte {dest_file.name} nicht anonymisieren: {e}")
                 final_path = None
             if final_path is None:
-                session.warnings.append(f"Nicht anonymisiert, aus data_ano entfernt: {doc.path.name}")
+                complete &= self._report_left_out(session, anonymizer, doc.path)
             else:
                 processed += 1
 
         print(f"[DEBUG] {processed} Dateien in data_ano/ verarbeitet")
-        session.anonymized = True
+        session.anonymized = complete
         return result
+
+    @staticmethod
+    def _report_left_out(session: WorkflowSession, anonymizer, source: Path) -> bool:
+        """Meldet eine Datei, aus der nichts in data_ano/ steht. True = nicht lesbar: die uebrige Akte laeuft
+        weiter; False = lesbar, aber nicht sicher anonymisierbar: der Cloud-Prompt bleibt gesperrt.
+
+        Der Dateiname kann Klientendaten enthalten. session.warnings sieht nur der lokale Nutzer bzw. das Geraet
+        der Session, nie der Prompt.
+        """
+        reason = anonymizer.unreadable_reason(source)
+        warning = (f"Nicht lesbar und deshalb ausgelassen: {source.name} ({reason})" if reason
+                   else f"Nicht anonymisiert, aus data_ano entfernt: {source.name}")
+        if warning not in session.warnings:
+            session.warnings.append(warning)
+        return bool(reason)
 
     @staticmethod
     def _copy_claimed(src: Path, dest_file: Path) -> None:
@@ -1540,15 +1592,7 @@ Interpersonelle Interaktionen:
         # Dieselbe Liste wie fuer den Inhalt (Whitelist, Umschriften wie "Bericht_Joerg_Mueller", R6-3)
         sorted_mappings = DocumentAnonymizer._sorted_replacements(profile.to_anonym_profile())
 
-        new_filename = filename
-        changed = False
-
-        for old, new in sorted_mappings:
-            if old in new_filename:
-                # Ersatzwerte (z.B. Fake-Telefon "030/23125123") duerfen keine
-                # Pfadzeichen in den Dateinamen bringen
-                new_filename = new_filename.replace(old, re.sub(r'[\\/:*?"<>|]', "-", new))
-                changed = True
+        new_filename, changed = _anon._replace_in_filename(filename, sorted_mappings)
 
         if changed:
             new_path = filepath.parent / f"{new_filename}{suffix}"
@@ -1646,6 +1690,12 @@ Interpersonelle Interaktionen:
             if not session.bundle:
                 if not session.anonymized:
                     self.anonymize_to_bundles(session)
+                    if not session.anonymized:
+                        raise PromptPrivacyError(
+                            "Datenschutz-Sperre: Mindestens ein Dokument ließ sich nicht sicher anonymisieren. "
+                            "Es wurde nichts gesendet. Profil prüfen und erneut erstellen.",
+                            code="identity_terms_in_prompt",
+                        )
                 self.extract_bundle_text(session)
 
         # Bundle extrahieren falls noch nicht geschehen

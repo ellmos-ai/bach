@@ -17274,6 +17274,7 @@ async def anonymize_session_documents(session_id: str, request: Request, data: d
             "core_count": result.core_count,
             "stufe2_count": result.stufe2_count,
             "extended_count": result.extended_count,
+            "warnings": list(session.warnings),
             "status": session.status
         }
     except Exception as e:
@@ -17314,6 +17315,7 @@ async def generate_session_prompt(session_id: str, request: Request, data: dict 
             "success": True,
             "prompt": prompt,
             "prompt_length": len(prompt),
+            "warnings": list(session.warnings),
             "status": session.status
         }
     except Exception as e:
