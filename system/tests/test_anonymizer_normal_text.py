@@ -267,6 +267,42 @@ def test_every_name_form_of_the_family_comes_back(workflow, parents):
             assert service._deanonymize_text(report, session.profile) == f"{real} war da. {first} lacht. Frau {last} fragt."
 
 
+@pytest.mark.parametrize("client, parents, text", [
+    ("Marco De Luca", ("Petra Maurer", "Paolo De Luca"), "Frau De Luca rief an. Paolo lacht."),
+    ("De Luca, Marco", ("Paolo De Luca",), "Marco malt. Frau De Luca rief an."),
+    ("Marco de Luca", ("Petra Maurer",), "Frau de Luca rief an. Marco lacht."),
+    ("Lena Maria Huber", ("Anna Maria Huber",), "Frau Huber rief an. Lena lacht."),
+    ("Leonhardt Vossen, Ben", ("Petra Leonhardt Vossen",), "Frau Leonhardt Vossen rief an. Petra lacht."),
+    ("Ben Paul Maurer", ("Paul Maurer",), "Paul holte Ben ab. Herr Maurer rief an."),
+    ("Ben Au", ("Petra Au",), "Aus Sicht der Schule ist viel los. Frau Au rief an."),
+    ("Kim Da", ("Petra Da",), "Er war da. Frau Da rief an."),
+])
+def test_surname_with_several_words_or_like_a_word_comes_back(workflow, client, parents, text):
+    service, session = workflow({"Protokoll_2025.txt": text}, name=client, parents=parents)
+    _prompt(service, session)
+    masked = session.bundle.core_text + session.bundle.stufe2_text
+    assert text not in masked and text in service._deanonymize_text(masked, session.profile)
+
+
+def test_particle_spelled_differently_in_the_document_is_not_doubled(workflow):
+    service, session = workflow({"Protokoll_2025.txt": "Frau De Luca rief an."}, name="Marco de Luca", parents=())
+    _prompt(service, session)
+    masked = session.bundle.core_text + session.bundle.stufe2_text
+    assert "Luca" not in masked
+    assert "frau de luca rief an." in service._deanonymize_text(masked, session.profile).lower()
+
+
+@pytest.mark.parametrize("client, text", [
+    ("Marco De Luca", "Frau de Luca rief an."), ("Omar Al Hamidi", "Frau al Hamidi rief an.")])
+def test_lowercase_particle_after_a_salutation_does_not_block_a_direct_run(tmp_path, ner, client, text):
+    service = anonymizer.DocumentAnonymizer()
+    profile = service.create_profile(client, "14.05.2017")
+    path = tmp_path / "akte.txt"
+    path.write_text(text, encoding="utf-8")
+    ok, _count, output = service.anonymize_file_with_output(str(path), profile)
+    assert ok and client.split()[-1] not in output.read_text(encoding="utf-8")
+
+
 def test_relatives_in_a_direct_run_share_the_cover_surname():
     service = anonymizer.DocumentAnonymizer()
     for _ in range(25):
@@ -295,13 +331,35 @@ def test_lowercase_everyday_word_does_not_discard_the_file(direct, workflow, tex
     assert session.warnings == []
 
 
+@pytest.mark.parametrize("name, text, kept", [
+    ("An Nguyen", "An geht mit Anna an die Tafel. Frau Nguyen holt An ab.", "an die Tafel"),
+    ("Li Wagner", "Li nutzt die li. Hand. Familie Wagner kommt.", "die li. Hand"),
+    ("Jo Da Silva", "Das ist Jos Heft. Als er da war, las Jo das Buch. Frau Da Silva kommt.", "das Buch"),
+])
+def test_two_letter_client_name_does_not_block_the_case(workflow, name, text, kept):
+    service, session = workflow({"Protokoll_2025.txt": text}, name=name, parents=())
+    _prompt(service, session)
+    masked = session.bundle.core_text + session.bundle.stufe2_text
+    assert kept in masked and not set(name.split()) & set(masked.replace(".", " ").split())
+    assert session.warnings == [] and text in service._deanonymize_text(masked, session.profile)
+
+
 @pytest.mark.parametrize("leftover", [
+    "bo li kam", "herr li kam", "Herr li kam", "Anna li kam", "Li kam", "LI kam", "li@praxis.example"])
+def test_two_letter_name_still_stops_the_prompt(leftover):
+    with pytest.raises(rws.PromptPrivacyError):
+        rws._assert_no_identity_terms(["Bo Li", "Bo", "Li"], "Gestern: " + leftover)
+    rws._assert_no_identity_terms(["Bo Li", "Bo", "Li"], "Die li. Hand ist li. schwächer.")
+
+
+@pytest.mark.parametrize("leftover", [
+    "herr li kam", "Li kam", "li@praxis.example",
     "frau kurz kam", "familie kurz kam", "KURZ kam", "Kurz kam", "kurz@praxis.example", "sandra kam",
     "jonas leonhardt kam", "leonhardt kam",
 ])
 def test_names_still_stop_the_file_gate(leftover):
     profile = anonymizer.AnonymProfile("K_TEST", "Paul Hartmann", "15.03.2016", mappings={"names": {
-        "Jonas Leonhardt": "Paul Hartmann", "Jonas": "Paul", "Leonhardt": "Hartmann",
+        "Jonas Leonhardt": "Paul Hartmann", "Jonas": "Paul", "Leonhardt": "Hartmann", "Li": "Mila",
         "Kurz": "[PERSON_001_ANON]", "Frau Kurz": "[PERSON_002_ANON]", "Sandra": "Person003",
     }})
     gate = anonymizer.DocumentAnonymizer._has_unmasked_sensitive_findings
