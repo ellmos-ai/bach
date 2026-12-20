@@ -2695,6 +2695,20 @@ def _numeric_phones(sheet) -> Dict[str, str]:
     return phones
 
 
+def _phone_cover(value, phone_digits: dict[str, str]) -> str | None:
+    """
+    Ersatz für eine Zahlenzelle, deren Ziffern eine bekannte Telefonnummer sind.
+
+    Excel zeigt 07461 12345 als 746112345 und +49 176 ... als 49176...: Null, Plus und Leerzeichen fehlen.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 10 ** 5:
+        return None
+    if isinstance(value, float) and not value.is_integer():
+        return None
+    digits = str(int(value))
+    return phone_digits.get(digits) or phone_digits.get("0" + digits)
+
+
 class DocumentAnonymizer:
     """
     Anonymisiert Dokumente durch konsistente Pseudonymisierung.
@@ -3886,6 +3900,7 @@ class DocumentAnonymizer:
         for category in ("dates", "sensitive", "misc"):
             date_mappings.update(profile.mappings.get(category, {}))
         phone_mappings = profile.mappings.get("phones", {})
+        phone_digits = {re.sub(r"\D", "", key): fake for key, fake in phone_mappings.items()}
 
         # Alle Tabellenblätter durchgehen
         for sheet_name in wb.sheetnames:
@@ -3913,6 +3928,9 @@ class DocumentAnonymizer:
                     elif str(cell.value) in phone_mappings:
                         # Dieselbe Zahl steht auch dort, wo kein „Telefon“ daneben steht.
                         cell.value = phone_mappings[str(cell.value)]
+                        count += 1
+                    elif _phone_cover(cell.value, phone_digits):
+                        cell.value = _phone_cover(cell.value, phone_digits)
                         count += 1
                     elif isinstance(cell.value, (datetime, date)) and date_mappings:
                         # Excel speichert Datumszellen (z.B. Geburtsdatum in

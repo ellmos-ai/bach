@@ -651,6 +651,25 @@ def test_a_number_taken_for_a_phone_is_masked_wherever_it_stands(workflow):
     assert {30, 60, 12, 4711235} <= set(values)
 
 
+def test_a_known_phone_number_is_masked_in_unlabelled_number_cells(workflow):
+    """Ohne „Telefon“ daneben fehlen der Zahl die führende Null oder das Plus der bekannten Nummer."""
+    def contacts(path):
+        book = openpyxl.Workbook()
+        for row in (["Akte", 746112345], ["Mobil", 4917612345678], [], ["Notiz", 4917612345678],
+                    ["Betrag", 123456789], ["Anteil", 746112345.5]):
+            book.active.append(row)
+        book.save(path)
+
+    service, session = workflow({"Bericht_2025.txt": "Rückruf unter 07461 12345.", "Kontakte_2025.xlsx": contacts})
+    service.anonymize_to_bundles(session)
+    sheet = openpyxl.load_workbook(next(service._working_dir(session, "data_ano").rglob("*.xlsx"))).active
+    values = [cell.value for row in sheet.iter_rows() for cell in row]
+    assert 746112345 not in values and 4917612345678 not in values
+    assert values.count(session.profile.mappings["phones"]["+4917612345678"]) == 2
+    assert {123456789, 746112345.5} <= set(values)
+    assert anonymizer._phone_cover(True, {"1": "x"}) is None and anonymizer._phone_cover(float("nan"), {}) is None
+
+
 def test_the_way_back_keeps_pictures_and_document_properties(tmp_path):
     doc = anonymizer.Document()
     doc.core_properties.author = "Praxis Muster"
