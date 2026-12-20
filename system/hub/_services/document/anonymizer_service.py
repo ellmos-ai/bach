@@ -246,7 +246,15 @@ DEUTSCHE_VORNAMEN_W = {
 TARN_NACHNAMEN = [
     "Tarnau", "Tarnbeck", "Tarnberger", "Tarndorf", "Tarnegger", "Tarnfeldt",
     "Tarngruber", "Tarnhofer", "Tarnkamp", "Tarnleitner", "Tarnmoser", "Tarnreuter",
-    "Tarnrieder", "Tarnsen", "Tarnstedt", "Tarntaler", "Tarnwalder", "Tarnwieser"
+    "Tarnrieder", "Tarnsen", "Tarnstedt", "Tarntaler", "Tarnwalder", "Tarnwieser",
+    "Tarnbichler", "Tarnbrunner", "Tarndahlke", "Tarndinger", "Tarneckart",
+    "Tarnehmke", "Tarnfahrner", "Tarnfink", "Tarnforster", "Tarngasser",
+    "Tarnglaser", "Tarngrabner", "Tarnhagen", "Tarnhainer", "Tarnheimer", "Tarnhellwig",
+    "Tarnhilbert", "Tarnhorner", "Tarnjansen", "Tarnkessler", "Tarnkirchner", "Tarnkofler",
+    "Tarnkreuter", "Tarnlechner", "Tarnlindner", "Tarnmarkert", "Tarnmeissner", "Tarnnagel",
+    "Tarnobermann", "Tarnpichler", "Tarnrainer", "Tarnreisinger", "Tarnritter", "Tarnsander",
+    "Tarnschuster", "Tarnseidel", "Tarnsteiner", "Tarnulmer", "Tarnvollmer",
+    "Tarnwagner", "Tarnweidner", "Tarnwimmer", "Tarnzeller"
 ]
 
 # Tarnadressen sind bewusst KEINE echten Orte (PB-15, Zweitpruefung O2): Frueher standen hier
@@ -528,7 +536,7 @@ def _generate_tarnname(
     vornamen_pool = [name for name in vornamen_pool if name.casefold() not in excluded_parts]
     nachnamen_pool = [name for name in TARN_NACHNAMEN if name.casefold() not in excluded_parts]
     # Im Bericht steht oft nur der Vorname oder "Frau <Nachname>": Teilen ihn sich zwei Personen, kommt der
-    # falsche Name zurueck. ponytail: 16 Vornamen je Geschlecht, 18 Nachnamen; danach ist nur der volle Name eindeutig.
+    # falsche Name zurueck. ponytail: 16 Vornamen je Geschlecht, 61 Nachnamen; danach ist nur der volle Name eindeutig.
     taken = {part.casefold() for name in case_names for part in name.split()}
     vornamen_pool = [name for name in vornamen_pool if name.casefold() not in taken] or vornamen_pool
     nachnamen_pool = [name for name in nachnamen_pool if name.casefold() not in taken] or nachnamen_pool
