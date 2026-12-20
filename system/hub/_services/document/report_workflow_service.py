@@ -83,6 +83,7 @@ try:
         discard_own_artifacts,
         ensure_disjoint_roots,
         AnonymProfile,
+        _generate_relative_tarnname,
         _generate_tarnname,
         _detect_gender,
         _generate_fake_date_same_age,
@@ -124,6 +125,7 @@ except ImportError:
         discard_own_artifacts,
         ensure_disjoint_roots,
         AnonymProfile,
+        _generate_relative_tarnname,
         _generate_tarnname,
         _detect_gender,
         _generate_fake_date_same_age,
@@ -1045,13 +1047,13 @@ Interpersonelle Interaktionen:
                     parent_gender = _detect_gender(parent_vorname)
 
                     # Eltern-Tarnname mit passendem Geschlecht
-                    parent_tarnname = _generate_tarnname(
-                        self._used_tarnnames,
+                    parent_tarnname = _generate_relative_tarnname(
+                        parent_name,
+                        mappings["names"],
                         gender=parent_gender,
                         original_vorname=parent_vorname,
                         excluded_name_parts=excluded_name_parts,
                     )
-                    self._used_tarnnames.add(parent_tarnname)
                     parent_tarn_parts = parent_tarnname.strip().split()
 
                     # Vollstaendigen Namen mappen

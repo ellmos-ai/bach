@@ -253,12 +253,26 @@ def test_a_surname_that_is_also_an_institution_word_is_a_name_after_a_title():
     assert anonymizer._is_common_german_word("Heim", "Das Heim berichtet von Fortschritten.")
 
 
-def test_client_and_parents_never_share_a_cover_first_name():
-    for _ in range(60):
-        used: set[str] = set()
-        for original in ("Ben", "Thomas", "Yusuf", "Amadou", "Petra"):
-            used.add(anonymizer._generate_tarnname(used, original_vorname=original))
-        assert len({name.split()[0] for name in used}) == 5
+@pytest.mark.parametrize("parents", [
+    ("Petra Wendlinger", "Thomas Wendlinger"), ("Petra Maurer", "Thomas Kromer"), ("Petra Maurer", "Thomas Maurer")])
+def test_every_name_form_of_the_family_comes_back(workflow, parents):
+    """Das Modell schreibt auch nur den Vornamen oder "Frau <Nachname>". Eine Instanz für viele Fälle, wie in der GUI."""
+    service, session = workflow({"akte.txt": "Ben lacht."}, parents=parents)
+    for _ in range(25):
+        service.create_temp_profile(session, CLIENT[0], CLIENT[1], parent_names=list(parents))
+        names = session.profile.mappings["names"]
+        for real in (CLIENT[0], *parents):
+            (first, last), (cover_first, cover_last) = real.split(), names[real].split()
+            report = f"{names[real]} war da. {cover_first} lacht. Frau {cover_last} fragt."
+            assert service._deanonymize_text(report, session.profile) == f"{real} war da. {first} lacht. Frau {last} fragt."
+
+
+def test_relatives_in_a_direct_run_share_the_cover_surname():
+    service = anonymizer.DocumentAnonymizer()
+    for _ in range(25):
+        names = service.create_profile(*CLIENT, weitere_namen=["Petra Wendlinger", "Uwe Kromer"]).mappings["names"]
+        client, mother, other = (names[name].split() for name in (CLIENT[0], "Petra Wendlinger", "Uwe Kromer"))
+        assert mother[1] == client[1] != other[1] and len({client[0], mother[0], other[0]}) == 3
 
 
 # ── 5. Drittnamen, die auch Alltagswörter sind ───────────────────────────────
