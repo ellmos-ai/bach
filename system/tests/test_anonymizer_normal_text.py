@@ -267,6 +267,21 @@ def test_every_name_form_of_the_family_comes_back(workflow, parents):
             assert service._deanonymize_text(report, session.profile) == f"{real} war da. {first} lacht. Frau {last} fragt."
 
 
+@pytest.mark.parametrize("client, parents, text", [
+    ("Marco De Luca", ("Petra Maurer", "Paolo De Luca"), "Frau De Luca rief an. Paolo lacht."),
+    ("De Luca, Marco", ("Paolo De Luca",), "Marco malt. Frau De Luca rief an."),
+    ("Ben Leonhardt Vossen", ("Petra Leonhardt Vossen",), "Frau Leonhardt Vossen rief an. Petra lacht."),
+    ("Ben Paul Maurer", ("Paul Maurer",), "Paul holte Ben ab. Herr Maurer rief an."),
+    ("Ben Au", ("Petra Au",), "Aus Sicht der Schule ist viel los. Frau Au rief an."),
+    ("Kim Da", ("Petra Da",), "Er war da. Frau Da rief an."),
+])
+def test_surname_with_several_words_or_like_a_word_comes_back(workflow, client, parents, text):
+    service, session = workflow({"Protokoll_2025.txt": text}, name=client, parents=parents)
+    _prompt(service, session)
+    masked = session.bundle.core_text + session.bundle.stufe2_text
+    assert text not in masked and text in service._deanonymize_text(masked, session.profile)
+
+
 def test_relatives_in_a_direct_run_share_the_cover_surname():
     service = anonymizer.DocumentAnonymizer()
     for _ in range(25):
@@ -296,7 +311,7 @@ def test_lowercase_everyday_word_does_not_discard_the_file(direct, workflow, tex
 
 
 @pytest.mark.parametrize("name, text, kept", [
-    ("An Nguyen", "An geht an die Tafel. Frau Nguyen holt An ab.", "geht an die Tafel"),
+    ("An Nguyen", "An geht mit Anna an die Tafel. Frau Nguyen holt An ab.", "an die Tafel"),
     ("Li Wagner", "Li nutzt die li. Hand. Familie Wagner kommt.", "die li. Hand"),
     ("Jo Da Silva", "Das ist Jos Heft. Als er da war, las Jo das Buch. Frau Da Silva kommt.", "das Buch"),
 ])
@@ -308,7 +323,8 @@ def test_two_letter_client_name_does_not_block_the_case(workflow, name, text, ke
     assert session.warnings == [] and text in service._deanonymize_text(masked, session.profile)
 
 
-@pytest.mark.parametrize("leftover", ["bo li kam", "herr li kam", "Li kam", "LI kam", "li@praxis.example"])
+@pytest.mark.parametrize("leftover", [
+    "bo li kam", "herr li kam", "Herr li kam", "Anna li kam", "Li kam", "LI kam", "li@praxis.example"])
 def test_two_letter_name_still_stops_the_prompt(leftover):
     with pytest.raises(rws.PromptPrivacyError):
         rws._assert_no_identity_terms(["Bo Li", "Bo", "Li"], "Gestern: " + leftover)

@@ -542,6 +542,29 @@ def _generate_tarnname(
     return f"Person_{secrets.token_hex(4)}"
 
 
+NAME_PARTICLES = frozenset("al da de del della den der di do dos du el la le ten ter van von zu zum zur".split())
+
+
+def split_full_name(name: str, family: str = "") -> Tuple[List[str], List[str]]:
+    """("Petra", "De Luca"): Ab dem ersten Namenszusatz oder dem gemeinsamen Ende mit `family` beginnt der Nachname.
+
+    `family` behält dabei mindestens einen Vornamen: "Ben Paul Maurer" heißt nicht "Paul Maurer" wie der Vater.
+    """
+    parts, other = name.split(), family.split()
+    start = next((i for i in range(1, len(parts)) if parts[i].casefold() in NAME_PARTICLES), len(parts) - 1)
+    while start > 1 and len(other) > len(parts) - start + 1 and parts[start - 1:] == other[start - 1 - len(parts):]:
+        start -= 1
+    return parts[:start], parts[start:]
+
+
+def surname_forms(words: List[str]) -> List[str]:
+    """"De Luca", "de Luca", "Luca", nie der Zusatz allein. Ein Nachname, der nur so aussieht ("Le"), bleibt ganz."""
+    if all(w.casefold() in NAME_PARTICLES for w in words):
+        return [" ".join(words)]
+    lower = [w.lower() if w.casefold() in NAME_PARTICLES else w for w in words]
+    return [" ".join(words), " ".join(lower), *(w for w in words if w.casefold() not in NAME_PARTICLES)]
+
+
 def _generate_relative_tarnname(name: str, names: Dict[str, str], **options) -> str:
     """Tarnname fuer eine weitere Person des Falls. ``names``: echte -> Tarnnamen, die schon vergeben sind.
 
@@ -681,7 +704,7 @@ def not_inside_range(term: str) -> str:
 
 
 # Wörter, die aussehen wie ein gebeugter Name mit zwei Buchstaben ("Al" + "s", "Da" + "s", "De" + "n").
-_SHORT_WORDS = r"(?<![^\W_])(?i:als|ans|bin|bis|das|den|des|din|ein|eis|hin|ihn|ins|man|obs|ums|uns|von|was|wen)(?![^\W_])"
+_SHORT_WORDS = r"(?<![^\W_])(?i:als|ans|aus|bin|bis|das|dein|den|des|dies|din|las|los|ein|eis|hin|ihn|ins|man|obs|ums|uns|von|was|wen)(?![^\W_])"
 
 
 @lru_cache(maxsize=8192)
@@ -2237,15 +2260,26 @@ def _extract_msg_text(filepath: str) -> str:
     return "\n".join(lines)
 
 
+_TWO_LETTER_WORDS = frozenset("ab am an da du er es im in ja ob so um wo zu".split())
+
+
 def _is_plain_lowercase_word(match: "re.Match", term: str) -> bool:
-    """True, wenn der Treffer ein freistehendes, klein geschriebenes Wort ohne Anrede oder Vornamen davor ist."""
+    """True, wenn der Treffer ein freistehendes, klein geschriebenes Wort ohne Anrede oder Vornamen davor ist.
+
+    "an", "da", "so" sind auch dahinter Wörter: "Ben geht mit Anna an die Tafel", "die Frau an der Tür".
+    """
     if not match.group(0).islower() or not term.isalpha():
         return False
     before, after = match.string[:match.start()], match.string[match.end():]
     if re.search(r"[@_/\\]$|\w[.-]$", before[-2:]) or re.match(r"[@_/\\]|[.-]\w", after[:2]):
         return False
     previous = re.search(r"([^\W\d_]+\.?)\s+$", before[-40:])
-    return not previous or previous.group(1) not in DEUTSCHE_VORNAMEN_M | DEUTSCHE_VORNAMEN_W | {
+    title = previous.group(1) if previous else ""
+    if term.casefold() in _TWO_LETTER_WORDS:
+        return True
+    if len(term) <= 2:
+        title = title.casefold()  # "Herr li"
+    return title not in DEUTSCHE_VORNAMEN_M | DEUTSCHE_VORNAMEN_W | {
         "frau", "herr", "herrn", "fr.", "hr.", "dr.", "prof.", "familie", "fam."}
 
 

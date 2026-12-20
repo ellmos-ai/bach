@@ -1020,20 +1020,23 @@ Interpersonelle Interaktionen:
             if len(parts) == 2:
                 nachname_real, vorname_real = parts[0].strip(), parts[1].strip()
         if not (vorname_real and nachname_real) and len(real_parts) >= 2:
-            vorname_real, nachname_real = real_parts[0], real_parts[-1]
+            family = next((p for p in parent_names or () if p and p.split()[-1:] == real_parts[-1:]), "")
+            vorname_real, nachname_real = real_parts[0], " ".join(_anon.split_full_name(client_name, family)[1])
 
         vorname_fake = tarn_parts[0]
         nachname_fake = tarn_parts[-1]
 
         if vorname_real and nachname_real:
-            for real_val, fake_val in ((vorname_real, vorname_fake), (nachname_real, nachname_fake)):
+            for real_val, fake_val, words in (
+                    (vorname_real, vorname_fake, vorname_real.split()),
+                    (nachname_real, nachname_fake, _anon.surname_forms(nachname_real.split()))):
                 # Ganzen (ggf. mehrteiligen) Namensteil mappen ...
                 mappings["names"][real_val] = fake_val
                 mappings["names"][real_val.upper()] = fake_val.upper()
                 # ... UND jedes einzelne Wort separat -- faengt Dokumente ab,
                 # die nur einen Teil eines mehrteiligen Namens verwenden
                 # oder die Wortreihenfolge vertauschen.
-                for word in real_val.split():
+                for word in words:
                     mappings["names"][word] = fake_val
                     mappings["names"][word.upper()] = fake_val.upper()
 
@@ -1073,13 +1076,15 @@ Interpersonelle Interaktionen:
                     if len(parent_parts) >= 2 and len(parent_tarn_parts) >= 2:
                         vorname_fake_p = parent_tarn_parts[0]
                         nachname_fake_p = parent_tarn_parts[-1]
-                        for word in parent_parts[:-1]:
+                        given, surname = _anon.split_full_name(parent_name, client_name)
+                        for word in given:
                             if word not in mappings["names"]:
                                 mappings["names"][word] = vorname_fake_p
                                 mappings["names"][word.upper()] = vorname_fake_p.upper()
-                        if parent_parts[-1] not in mappings["names"]:
-                            mappings["names"][parent_parts[-1]] = nachname_fake_p
-                            mappings["names"][parent_parts[-1].upper()] = nachname_fake_p.upper()
+                        for word in _anon.surname_forms(surname):
+                            if word not in mappings["names"]:
+                                mappings["names"][word] = nachname_fake_p
+                                mappings["names"][word.upper()] = nachname_fake_p.upper()
 
                     # Kein Klartext-Elternname im Log (sonst Leck ueber Konsolen-/Task-Output)
                     print(f"[INFO] Elternname anonymisiert -> {parent_tarnname}")
