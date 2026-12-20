@@ -2964,9 +2964,12 @@ class DocumentAnonymizer:
 
             elif suffix == ".msg":
                 # Outlook-Binaerformat (optionale extract-msg-Bibliothek)
-                if not MSG_AVAILABLE:
-                    raise RuntimeError("extract-msg ist nicht verfügbar")
+                # Die Verfügbarkeit entscheidet _extract_msg_text (liefert "" ohne Bibliothek
+                # oder bei unlesbarer Datei); leer heißt hier immer Ablehnung, nie "ungeprüft".
                 text = _extract_msg_text(str(path))
+                if strict and not text.strip():
+                    raise RuntimeError("extract-msg ist nicht verfügbar" if not MSG_AVAILABLE
+                                       else ".msg-Datei nicht lesbar")
             elif strict:
                 raise ValueError(f"Nicht unterstütztes Dateiformat: {suffix or '(ohne Endung)'}")
         except Exception as e:
