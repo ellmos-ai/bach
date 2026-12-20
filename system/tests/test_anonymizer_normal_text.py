@@ -292,6 +292,17 @@ def test_particle_spelled_differently_in_the_document_is_not_doubled(workflow):
     assert "frau de luca rief an." in service._deanonymize_text(masked, session.profile).lower()
 
 
+@pytest.mark.parametrize("client, text", [
+    ("Marco De Luca", "Frau de Luca rief an."), ("Omar Al Hamidi", "Frau al Hamidi rief an.")])
+def test_lowercase_particle_after_a_salutation_does_not_block_a_direct_run(tmp_path, ner, client, text):
+    service = anonymizer.DocumentAnonymizer()
+    profile = service.create_profile(client, "14.05.2017")
+    path = tmp_path / "akte.txt"
+    path.write_text(text, encoding="utf-8")
+    ok, _count, output = service.anonymize_file_with_output(str(path), profile)
+    assert ok and client.split()[-1] not in output.read_text(encoding="utf-8")
+
+
 def test_relatives_in_a_direct_run_share_the_cover_surname():
     service = anonymizer.DocumentAnonymizer()
     for _ in range(25):

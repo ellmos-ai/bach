@@ -2261,13 +2261,13 @@ def _extract_msg_text(filepath: str) -> str:
     return "\n".join(lines)
 
 
-_TWO_LETTER_WORDS = frozenset("ab am an da du er es im in ja ob so um wo zu".split())
+_TWO_LETTER_WORDS = frozenset("ab al am an da de di du el er es im in ja la ob so um wo zu".split())
 
 
 def _is_plain_lowercase_word(match: "re.Match", term: str) -> bool:
     """True, wenn der Treffer ein freistehendes, klein geschriebenes Wort ohne Anrede oder Vornamen davor ist.
 
-    "an", "da", "so" sind auch dahinter Wörter: "Ben geht mit Anna an die Tafel", "die Frau an der Tür".
+    "an", "da", "de" sind auch dahinter Wörter: "Ben geht mit Anna an die Tafel", "Frau de Luca".
     """
     if not match.group(0).islower() or not term.isalpha():
         return False
