@@ -1742,13 +1742,14 @@ def _confirmed_names(names: List[str], text: str) -> List[str]:
     """`names` ohne Treffer, in denen das deutsche Modell weder Person noch Eigennamen sieht.
 
     Das englische Modell hält in deutschen Sätzen auch "Umfang", "Termin" oder "Ein Therapeut" für Personen.
-    Namen mit Anrede und bekannte Vornamen bleiben immer.
+    Namen mit Anrede und bekannte Vornamen bleiben immer, auch "August" oder "April": Wörter, die nur in
+    Datumsangaben stehen, hat `_is_calendar_word` vorher schon verworfen.
     """
     nlp = _spacy_model_cache.get("de_core_news_lg")
     if nlp is None or not names:
         return names
     words = lambda value: set(re.findall(r"[^\W\d_]+", value))
-    confirmed = {word.capitalize() for word in DEUTSCHE_VORNAMEN_M | DEUTSCHE_VORNAMEN_W}
+    confirmed = {word.capitalize() for word in DEUTSCHE_VORNAMEN_M | DEUTSCHE_VORNAMEN_W | _CALENDAR_FIRST_NAMES}
     for name in _detect_titled_names(text, []):
         confirmed |= words(name)
     for doc in nlp.pipe(dict.fromkeys(line for line in text.splitlines() if any(name in line for name in names))):

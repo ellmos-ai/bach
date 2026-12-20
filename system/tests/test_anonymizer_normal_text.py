@@ -8,6 +8,7 @@ from __future__ import annotations
 import sys
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import openpyxl
 import pytest
@@ -209,9 +210,16 @@ def test_mail_date_header_does_not_block_a_client_named_like_a_month(direct):
 @pytest.mark.parametrize("text, name, gone", [
     ("Jan spielt am 12. Jan 2025 mit Ben.", "Jan", "Jan spielt"),
     ("August und Ben bauen einen Turm, der Termin ist im August 2025.", "August", "August und"),
+    ("April malt mit Ben, das Fest war im April 2025.", "April", "April malt"),
     ("Frau Sonntag kommt am Sonntag.", "Sonntag", "Frau Sonntag"),
 ])
-def test_people_named_like_calendar_words_stay_masked(direct, ner, text, name, gone):
+@pytest.mark.parametrize("model_loaded", [False, True])
+def test_people_named_like_calendar_words_stay_masked(direct, ner, monkeypatch, text, name, gone, model_loaded):
+    """Auch wenn das geladene deutsche Modell in "August" nur den Monat sieht."""
+    nouns = SimpleNamespace(
+        pipe=lambda lines: [[SimpleNamespace(text=w, tag_="NN", ent_type_="") for w in line.split()] for line in lines],
+        vocab=SimpleNamespace(has_vector=lambda _word: True))
+    monkeypatch.setattr(anonymizer, "_spacy_model_cache", {"de_core_news_lg": nouns} if model_loaded else {})
     ner.append(name)
     masked, _restored, _profile = direct(text)
     assert gone not in masked and "[PERSON_" in masked
