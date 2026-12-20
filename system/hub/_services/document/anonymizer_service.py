@@ -480,6 +480,7 @@ def _generate_tarnname(
     gender: str = None,
     original_vorname: str = None,
     excluded_name_parts: Optional[Iterable[str]] = None,
+    case_names: Iterable[str] = (),
 ) -> str:
     """
     Generiert einen zufaelligen Tarnnamen.
@@ -490,12 +491,13 @@ def _generate_tarnname(
         original_vorname: Echter Vorname fuer Gender-Erkennung
         excluded_name_parts: Echte Namen oder Namensbestandteile, die in keinem
                              Tarnnamen wiederverwendet werden duerfen
+        case_names: Tarnnamen, die in diesem Fall schon vergeben sind. Weder ihr Vor- noch
+                    ihr Nachname wird noch einmal benutzt, solange der Vorrat reicht.
 
     Returns:
         Tarnname im Format "Vorname Nachname"
     """
-    if used_names is None:
-        used_names = set()
+    used_names = {*(used_names or ()), *case_names}
 
     # Gender automatisch erkennen wenn nicht angegeben
     if gender is None and original_vorname:
@@ -525,9 +527,11 @@ def _generate_tarnname(
 
     vornamen_pool = [name for name in vornamen_pool if name.casefold() not in excluded_parts]
     nachnamen_pool = [name for name in TARN_NACHNAMEN if name.casefold() not in excluded_parts]
-    # Im Bericht steht oft nur der Vorname: Teilen ihn sich zwei Personen, kommt der falsche Name zurueck.
-    taken = {name.split()[0] for name in used_names if name.strip()}
-    vornamen_pool = [name for name in vornamen_pool if name not in taken] or vornamen_pool
+    # Im Bericht steht oft nur der Vorname oder "Frau <Nachname>": Teilen ihn sich zwei Personen, kommt der
+    # falsche Name zurueck. ponytail: 16 Vornamen je Geschlecht, 18 Nachnamen; danach ist nur der volle Name eindeutig.
+    taken = {part.casefold() for name in case_names for part in name.split()}
+    vornamen_pool = [name for name in vornamen_pool if name.casefold() not in taken] or vornamen_pool
+    nachnamen_pool = [name for name in nachnamen_pool if name.casefold() not in taken] or nachnamen_pool
     if not vornamen_pool or not nachnamen_pool:
         return f"Person_{secrets.token_hex(4)}"
 
@@ -536,6 +540,19 @@ def _generate_tarnname(
         if name not in used_names:
             return name
     return f"Person_{secrets.token_hex(4)}"
+
+
+def _generate_relative_tarnname(name: str, names: Dict[str, str], **options) -> str:
+    """Tarnname fuer eine weitere Person des Falls. ``names``: echte -> Tarnnamen, die schon vergeben sind.
+
+    Traegt sie einen Nachnamen, der schon einen Ersatz hat, bekommt sie denselben: Aus "Frau <Tarnnachname>"
+    wird sonst nicht wieder der Nachname der Mutter.
+    """
+    fake = _generate_tarnname(case_names=names.values(), **options)
+    words = name.split()
+    if len(words) >= 2 and words[-1] in names:
+        fake = f"{fake.split()[0]} {names[words[-1]].split()[-1]}"
+    return fake
 
 
 def _shift_date(date_str: str, days_offset: int) -> str:
@@ -2921,20 +2938,14 @@ class DocumentAnonymizer:
                 # Phrase "Frau Beispiel" UND Nachname "Beispiel" alleinstehend.
                 m = re.match(r"^(?:Frau|Herr|Dr\.|Prof\.)\s+(.+)$", name)
                 if m:
-                    title_fake = _generate_tarnname(
-                        self._used_names,
-                        excluded_name_parts=excluded_name_parts,
-                    )
-                    self._used_names.add(title_fake)
+                    title_fake = _generate_relative_tarnname(
+                        name, mappings["names"], excluded_name_parts=excluded_name_parts)
                     mappings["names"][name] = title_fake
 
                     bare = m.group(1)
                     if bare not in mappings["names"] and bare not in whitelist_set:
-                        bare_fake = _generate_tarnname(
-                            self._used_names,
-                            excluded_name_parts=excluded_name_parts,
-                        )
-                        self._used_names.add(bare_fake)
+                        bare_fake = _generate_relative_tarnname(
+                            bare, mappings["names"], excluded_name_parts=excluded_name_parts)
                         mappings["names"][bare] = bare_fake
                     continue
 
@@ -2943,11 +2954,8 @@ class DocumentAnonymizer:
                 if is_amtsperson:
                     continue
 
-                fake = _generate_tarnname(
-                    self._used_names,
-                    excluded_name_parts=excluded_name_parts,
-                )
-                self._used_names.add(fake)
+                fake = _generate_relative_tarnname(
+                    name, mappings["names"], excluded_name_parts=excluded_name_parts)
                 mappings["names"][name] = fake
 
         for name, fake in list(mappings["names"].items()):  # Überschriften: "WENDLINGER, BEN"
