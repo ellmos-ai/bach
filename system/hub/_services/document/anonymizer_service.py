@@ -2630,8 +2630,8 @@ def _extract_pdf_text(path: Path) -> str:
             if not page_text.strip() and len(page.images):
                 raise ValueError("PDF enthält eine Bildseite ohne Textebene")
             parts.append(_LINE_END_HYPHEN.sub("", page_text))
-        for name, field in (reader.get_fields() or {}).items():
-            value = str(field.value or "").lstrip("/").strip()
+        for name, entry in (reader.get_fields() or {}).items():
+            value = str(entry.value or "").lstrip("/").strip()
             if value and value != "Off":
                 parts.append(f"{name}: {value}")
     return "\n".join(parts)
@@ -3577,8 +3577,8 @@ class DocumentAnonymizer:
                     rel._target = _apply_replacements(rel.target_ref, sorted_replacements)[0]
             if getattr(part, "element", None) is None:
                 part._blob = serialize_part_xml(root)
-        for field in ("author", "last_modified_by", "title", "subject", "keywords", "comments", "category"):
-            setattr(doc.core_properties, field, "")
+        for prop in ("author", "last_modified_by", "title", "subject", "keywords", "comments", "category"):
+            setattr(doc.core_properties, prop, "")
 
         doc.save(str(path))
         return True, count
