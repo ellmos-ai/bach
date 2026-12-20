@@ -3885,6 +3885,7 @@ class DocumentAnonymizer:
         date_mappings = {}
         for category in ("dates", "sensitive", "misc"):
             date_mappings.update(profile.mappings.get(category, {}))
+        phone_mappings = profile.mappings.get("phones", {})
 
         # Alle Tabellenblätter durchgehen
         for sheet_name in wb.sheetnames:
@@ -3909,6 +3910,10 @@ class DocumentAnonymizer:
                         count += occurrences
                         if new_value != cell.value:
                             cell.value = new_value
+                    elif str(cell.value) in phone_mappings:
+                        # Dieselbe Zahl steht auch dort, wo kein „Telefon“ daneben steht.
+                        cell.value = phone_mappings[str(cell.value)]
+                        count += 1
                     elif isinstance(cell.value, (datetime, date)) and date_mappings:
                         # Excel speichert Datumszellen (z.B. Geburtsdatum in
                         # Zeitnachweis-Tabellen) oft als natives datetime/date-

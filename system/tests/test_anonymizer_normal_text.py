@@ -627,6 +627,30 @@ def test_numbers_are_phone_numbers_only_under_or_beside_such_a_label():
     assert anonymizer._numeric_phones(sheet) == {"B2": "0746112345", **short}
 
 
+def test_a_number_taken_for_a_phone_is_masked_wherever_it_stands(workflow):
+    """„Telefon“ ist hier die Art des Kontakts. Die Aktennummer daneben steht auch ohne das Wort in Zahlenzellen."""
+    def contacts(path):
+        book = openpyxl.Workbook()
+        for row in (["Art", "Dauer", "Aktennummer"], ["Telefon", 30, 4711234], ["Hausbesuch", 60, 4711234]):
+            book.active.append(row)
+        book.create_sheet("Stunden").append(["Akte", 4711234, 4711235])
+        book.save(path)
+
+    def hours(path):
+        book = openpyxl.Workbook()
+        book.active.append(["Akte", 4711234, "Stunden", 12])
+        book.save(path)
+
+    service, session = workflow({"Kontakte_2025.xlsx": contacts, "Stunden_2025.xlsx": hours})
+    service.anonymize_to_bundles(session)
+    outputs = [p for p in service._working_dir(session, "data_ano").rglob("*") if p.is_file()]
+    assert len(outputs) == 2
+    values = [cell.value for path in outputs for sheet in openpyxl.load_workbook(path) for row in sheet.iter_rows() for cell in row]
+    cover = session.profile.mappings["phones"]["4711234"]
+    assert values.count(cover) == 4 and 4711234 not in values
+    assert {30, 60, 12, 4711235} <= set(values)
+
+
 def test_the_way_back_keeps_pictures_and_document_properties(tmp_path):
     doc = anonymizer.Document()
     doc.core_properties.author = "Praxis Muster"
