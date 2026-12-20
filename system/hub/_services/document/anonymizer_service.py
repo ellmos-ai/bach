@@ -2657,13 +2657,17 @@ def _extract_pdf_text(path: Path) -> str:
     return "\n".join([*(_LINE_END_HYPHEN.sub("", text) for text, _image in pages), *fields])
 
 
-_PHONE_LABEL = re.compile(r"(?i)\b(?:tel\b|telefon|telefax|fax|handy|mobil(?:nummer|nr|telefon)?\b|rufnummer|durchwahl)")
+# Auch Diensthandy und Mobilrufnummer, nicht aber Telefonkosten, Hotel oder Mobilität.
+_PHONE_LABEL = re.compile(r"(?i)(?:(?<![^\W\d_])(?:tel|mobil)|telefon|telefax|fax|handy|rufnummer|durchwahl)"
+                          r"(?:nummern?|nr|n|liste)?(?![^\W\d_])")
 
 
 def _numeric_phones(sheet) -> Dict[str, str]:
     """
     {"B2": "0746112345"}: Telefonnummern, die Excel als Zahl 746112345 gespeichert hat.
 
+    Unter neun Ziffern ist unklar, ob vorn eine Null fehlt: Die Zahl bleibt, wie Excel sie zeigt.
+    Unter sechs Ziffern ist es eher eine Dauer oder ein Jahr.
     Nur wo links daneben oder darüber Telefon, Handy, Fax, ... steht: Beträge und Mitgliedsnummern bleiben Zahlen.
     Eine leere Zeile beendet die Tabelle, und was die Zelle rechts daneben beschriftet, ist kein Spaltenkopf.
     """
@@ -2683,10 +2687,11 @@ def _numeric_phones(sheet) -> Dict[str, str]:
             beside = _PHONE_LABEL.search(left)
             if beside:
                 above.pop(left_column, None)
-            if (isinstance(value, (int, float)) and 10 ** 8 <= value < 10 ** 13 and value == int(value)
+            if (isinstance(value, (int, float)) and 10 ** 5 <= value < 10 ** 13 and value == int(value)
                     and (beside or _PHONE_LABEL.search(above.get(cell.column, "")))):
                 number = str(int(value))
-                phones[cell.coordinate] = ("+" if number.startswith("49") and len(number) > 10 else "0") + number
+                prefix = "" if len(number) < 9 else "+" if number.startswith("49") and len(number) > 10 else "0"
+                phones[cell.coordinate] = prefix + number
     return phones
 
 
@@ -3187,6 +3192,8 @@ class DocumentAnonymizer:
                 for sheet in wb.worksheets:
                     extracted_lines.append(sheet.title)
                     phones = _numeric_phones(sheet)
+                    # Die Beschriftung steht oft oben in der Spalte, nicht in der Zeile.
+                    extracted_lines.extend(f"Telefon: {phone}" for phone in phones.values())
                     for row in sheet.iter_rows():
                         values = []
                         for cell in row:

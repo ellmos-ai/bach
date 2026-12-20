@@ -529,6 +529,8 @@ def _noted_workbook(path):
     sheet.append(["Mitgliedsnummer", 202400123456])
     sheet.append(["Verbundene Zellen"])
     sheet.merge_cells("A3:C3")
+    for row in ([], ["Name", "Telefon", "Dauer"], ["Ben Wendlinger", 7675123, 45]):
+        sheet.append(row)
     sheet["A1"].comment = Comment("Frau Wendlinger fragen", "Petra Wendlinger")
     book.properties.creator = "Petra Wendlinger"
     book.save(path)
@@ -569,7 +571,8 @@ def test_pdf_with_a_password_is_named_as_such(tmp_path, monkeypatch, with_fitz):
 @pytest.mark.parametrize("filename, write, expected", [
     ("Hilfeplan_2025.docx", _nested_word, ["{petra} in der Tabelle", "Frau {last} im Formularfeld",
                                            "Frau {last} eingefügt", "Frau {last} geteilt"]),
-    ("Kontakte_2025.xlsx", _noted_workbook, ["{petra} in der Tabelle | Handy | 030/", "Mitgliedsnummer | 202400123456"]),
+    ("Kontakte_2025.xlsx", _noted_workbook, ["{petra} in der Tabelle | Handy | 030/", "Mitgliedsnummer | 202400123456",
+                                             "{ben} | 030/"]),
     ("Arztbericht_2025.pdf", _hyphenated_pdf, ["{ben} lacht. Frau {last} berichtete vom Eltern-\nund Kindgespräch.",
                                                "Mutter: {petra}"]),
 ])
@@ -590,7 +593,7 @@ def test_every_place_with_text_reaches_the_prompt_under_its_cover_name(workflow,
     else:
         with zipfile.ZipFile(output) as archive:
             content = [archive.read(name) for name in archive.namelist()]
-    assert not [part for part in content if b"linger" in part or b"Petra" in part or b"746112345" in part]
+    assert not [part for part in content if b"linger" in part or b"Petra" in part or b"746112345" in part or b"7675123" in part]
 
 
 def test_pdf_reads_the_same_with_the_optional_library(tmp_path, monkeypatch):
@@ -614,12 +617,14 @@ def test_table_cells_of_a_pdf_stay_apart():
 def test_numbers_are_phone_numbers_only_under_or_beside_such_a_label():
     sheet = openpyxl.Workbook().active
     for row in (["Name", "Telefon", "Mitgliedsnummer"], ["Petra", 746112345, 123456789], [], ["Konto", 202400123456],
-                ["Mobil:", 4917612345678], [100000000], ["Mobilität", 100000000], ["Fax", 12345], ["Betrag", True]):
+                ["Mobil:", 4917612345678], [100000000], ["Mobilität", 100000000], ["Fax", 12345], ["Betrag", True],
+                ["Telefonkosten", 123456789], ["Hotel", 123456789], ["Diensthandy", 7675123], ["Telefon-Nr.", 345678]):
         sheet.append(row)
-    assert anonymizer._numeric_phones(sheet) == {"B2": "0746112345", "B5": "+4917612345678"}
+    short = {"B12": "7675123", "B13": "345678"}
+    assert anonymizer._numeric_phones(sheet) == {"B2": "0746112345", "B5": "+4917612345678", **short}
     sheet["B5"] = "030/1234567"  # nach dem Ersetzen: Die Kontrolle danach liest die übrigen Zellen wie vorher
     sheet["B6"] = 123456789
-    assert anonymizer._numeric_phones(sheet) == {"B2": "0746112345"}
+    assert anonymizer._numeric_phones(sheet) == {"B2": "0746112345", **short}
 
 
 def test_the_way_back_keeps_pictures_and_document_properties(tmp_path):
