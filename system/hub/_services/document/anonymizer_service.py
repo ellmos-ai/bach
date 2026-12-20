@@ -2749,6 +2749,19 @@ def _phone_cover(value, phone_index: dict[str, str]) -> str | None:
     return next((phone_index[core] for core in sorted(_phone_cores(digits)) if core in phone_index), None)
 
 
+def _phone_cover_text(text: str, phone_index: dict[str, str]) -> str:
+    """
+    Text einer Zelle mit bekannten Telefonnummern ersetzt, auch mehreren ("746112345 / 0176 12345678").
+
+    Ein Schrägstrich ohne Leerzeichen gehört zur Nummer (07461/12345), deshalb erst die ganze Zelle prüfen.
+    """
+    whole = _phone_cover(text, phone_index)
+    if whole:
+        return whole
+    parts = re.split(r"(\s+/\s+|\s*[;,]\s*)", text)
+    return "".join(part if i % 2 else (_phone_cover(part, phone_index) or part) for i, part in enumerate(parts))
+
+
 class DocumentAnonymizer:
     """
     Anonymisiert Dokumente durch konsistente Pseudonymisierung.
@@ -3962,12 +3975,12 @@ class DocumentAnonymizer:
                         had_content = True
                     if cell.value and isinstance(cell.value, str):
                         new_value, occurrences = _apply_replacements(cell.value, sorted_replacements)
-                        count += occurrences
-                        if new_value != cell.value:
-                            cell.value = new_value
-                        elif _phone_cover(cell.value, phone_index):
-                            cell.value = _phone_cover(cell.value, phone_index)
-                            count += 1
+                        # Auch nach dem Ersetzen: In "07461 12345 / 746112345" trifft der Schlüssel nur die erste
+                        # Nummer. Der Index kennt nur echte Nummern, Ersatzwerte trifft er nicht.
+                        covered = _phone_cover_text(new_value, phone_index)
+                        count += occurrences + (covered != new_value)
+                        if covered != cell.value:
+                            cell.value = covered
                     elif str(cell.value) in phone_mappings:
                         # Dieselbe Zahl steht auch dort, wo kein „Telefon“ daneben steht.
                         cell.value = phone_mappings[str(cell.value)]
@@ -4097,10 +4110,17 @@ class DocumentAnonymizer:
         for match in OCR_EMAIL_PATTERN.finditer(text) if "@" in text else ():
             if re.search(r"\s", match.group("email")):
                 hard_matches.append((match.group("email"), "ocr_email"))
-        for match in PHONE_PATTERN.finditer(text):
+        # "030 1234567 / 0171 7654321" aus zwei Ersatznummern liest PHONE_PATTERN als eine unbekannte Nummer.
+        # Ersatznummern sind geprüfte Ausgaben; ohne Ziffer davor oder danach, damit keine echte Nummer mitverschwindet.
+        phone_text = text
+        fakes = (value for value in profile.mappings.get("phones", {}).values()
+                 if value and re.sub(r"\s+", "", value).casefold() not in originals)
+        for fake in sorted(fakes, key=len, reverse=True):
+            phone_text = re.sub(rf"(?<![\d+]){re.escape(fake)}(?!\d)", lambda m: " " * len(m.group(0)), phone_text)
+        for match in PHONE_PATTERN.finditer(phone_text):
             if len(re.findall(r"\d", match.group(0))) >= 7:
                 hard_matches.append((match.group(0), "phone"))
-        hard_matches.extend((value, "phone") for value in _labeled_phones(text, min_digits=7))
+        hard_matches.extend((value, "phone") for value in _labeled_phones(phone_text, min_digits=7))
         # A labelled identifier regex can span a neighboring placeholder and
         # ordinary text (for example "IBAN: [KENNUNG_001] heiratete am
         # [PERSONENDATUM_001]"). Placeholders are already verified outputs;

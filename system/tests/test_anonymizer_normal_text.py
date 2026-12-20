@@ -657,7 +657,7 @@ def test_a_known_phone_number_is_masked_in_unlabelled_number_cells(workflow):
         book = openpyxl.Workbook()
         for row in (["Akte", 746112345], ["Mobil", 4917612345678], [], ["Notiz", 4917612345678],
                     ["Betrag", 123456789], ["Anteil", 746112345.5], ["Kontakt", "746112345"], ["Vorwahl", 49746112345],
-                    ["Aktenzeichen", "AZ 746112345"]):
+                    ["Aktenzeichen", "AZ 746112345"], ["Eltern", "07461 12345 / 746112345"]):
             book.active.append(row)
         book.save(path)
 
@@ -670,10 +670,23 @@ def test_a_known_phone_number_is_masked_in_unlabelled_number_cells(workflow):
     assert "746112345" not in values
     assert values.count(phones["07461 12345"]) == 3 and values.count(phones["+4917612345678"]) == 2
     assert {123456789, 746112345.5, "AZ 746112345"} <= set(values)
+    assert f"{phones['07461 12345']} / {phones['07461 12345']}" in values
+    index = anonymizer._phone_index({"07461 12345": "A", "+4917612345678": "B"})
+    assert anonymizer._phone_cover_text("746112345 / 017612345678", index) == "A / B"
+    assert anonymizer._phone_cover_text("746112345; 4917612345678, 123456", index) == "A; B, 123456"
+    assert anonymizer._phone_cover_text("07461/12345", index) == "A"
     assert anonymizer._phone_cover(True, {"1": "x"}) is None and anonymizer._phone_cover(float("nan"), {}) is None
     # Vorwahl 0491 beginnt wie die Ländervorwahl 49.
     assert anonymizer._phone_cover(49112345, anonymizer._phone_index({"0491 12345": "x"})) == "x"
     assert anonymizer._phone_cover("+49 (0) 7461 12345", anonymizer._phone_index({"07461 12345": "y"})) == "y"
+
+
+def test_two_phone_numbers_with_a_slash_between_do_not_block(direct):
+    """Zwei Ersatznummern mit " / " dazwischen las die Ausgabekontrolle als eine unbekannte Nummer."""
+    sentence = "Die Eltern sind unter +49 7461 12345 / +49 176 12345678 erreichbar, meist abends."
+    masked, restored, _profile = direct(sentence)
+    assert masked is not None and restored == sentence
+    assert "7461 12345" not in masked and "176 12345678" not in masked
 
 
 def test_the_way_back_keeps_pictures_and_document_properties(tmp_path):
