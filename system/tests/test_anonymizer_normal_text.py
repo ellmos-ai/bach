@@ -651,6 +651,31 @@ def test_a_number_taken_for_a_phone_is_masked_wherever_it_stands(workflow):
     assert {30, 60, 12, 4711235} <= set(values)
 
 
+def test_a_known_phone_number_is_masked_in_unlabelled_number_cells(workflow):
+    """Ohne „Telefon“ daneben fehlen der Zahl die führende Null oder das Plus der bekannten Nummer."""
+    def contacts(path):
+        book = openpyxl.Workbook()
+        for row in (["Akte", 746112345], ["Mobil", 4917612345678], [], ["Notiz", 4917612345678],
+                    ["Betrag", 123456789], ["Anteil", 746112345.5], ["Kontakt", "746112345"], ["Vorwahl", 49746112345],
+                    ["Aktenzeichen", "AZ 746112345"]):
+            book.active.append(row)
+        book.save(path)
+
+    service, session = workflow({"Bericht_2025.txt": "Rückruf unter 07461 12345.", "Kontakte_2025.xlsx": contacts})
+    service.anonymize_to_bundles(session)
+    sheet = openpyxl.load_workbook(next(service._working_dir(session, "data_ano").rglob("*.xlsx"))).active
+    values = [cell.value for row in sheet.iter_rows() for cell in row]
+    phones = session.profile.mappings["phones"]
+    assert 746112345 not in values and 4917612345678 not in values and 49746112345 not in values
+    assert "746112345" not in values
+    assert values.count(phones["07461 12345"]) == 3 and values.count(phones["+4917612345678"]) == 2
+    assert {123456789, 746112345.5, "AZ 746112345"} <= set(values)
+    assert anonymizer._phone_cover(True, {"1": "x"}) is None and anonymizer._phone_cover(float("nan"), {}) is None
+    # Vorwahl 0491 beginnt wie die Ländervorwahl 49.
+    assert anonymizer._phone_cover(49112345, anonymizer._phone_index({"0491 12345": "x"})) == "x"
+    assert anonymizer._phone_cover("+49 (0) 7461 12345", anonymizer._phone_index({"07461 12345": "y"})) == "y"
+
+
 def test_the_way_back_keeps_pictures_and_document_properties(tmp_path):
     doc = anonymizer.Document()
     doc.core_properties.author = "Praxis Muster"

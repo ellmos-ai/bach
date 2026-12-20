@@ -2695,6 +2695,46 @@ def _numeric_phones(sheet) -> Dict[str, str]:
     return phones
 
 
+def _phone_cores(digits: str) -> set[str]:
+    """
+    Kernziffern einer Telefonnummer: 07461 12345, 0049 7461 12345, +49 (0) 7461 12345 und 746112345 ergeben 746112345.
+
+    Mit und ohne „49“ vorn, weil auch eine Vorwahl wie 0491 so beginnt. Zu viel maskieren ist hier die sichere Seite.
+    """
+    digits = digits.removeprefix("00")
+    cores = {digits.lstrip("0")}
+    if digits.startswith("49"):
+        cores.add(digits[2:].lstrip("0"))
+    return {core for core in cores if len(core) >= 6}
+
+
+def _phone_index(phone_mappings: dict[str, str]) -> dict[str, str]:
+    index: dict[str, str] = {}
+    for key, fake in phone_mappings.items():
+        for core in _phone_cores(re.sub(r"\D", "", key)):
+            index.setdefault(core, fake)
+    return index
+
+
+def _phone_cover(value, phone_index: dict[str, str]) -> str | None:
+    """
+    Ersatz für eine Zelle, deren Ziffern eine bekannte Telefonnummer sind.
+
+    Excel zeigt 07461 12345 als 746112345 und +49 176 ... als 49176...: Null, Plus und Leerzeichen fehlen.
+    Als Text steht die Nummer oft ohne Leerzeichen da, die der Schlüssel hat.
+    """
+    if isinstance(value, str):
+        if not re.fullmatch(r"\+?\d[\d /()-]{4,}", value.strip()):
+            return None
+        digits = re.sub(r"\D", "", value)
+    elif (isinstance(value, bool) or not isinstance(value, (int, float)) or value < 10 ** 5
+          or (isinstance(value, float) and not value.is_integer())):
+        return None
+    else:
+        digits = str(int(value))
+    return next((phone_index[core] for core in sorted(_phone_cores(digits)) if core in phone_index), None)
+
+
 class DocumentAnonymizer:
     """
     Anonymisiert Dokumente durch konsistente Pseudonymisierung.
@@ -3886,6 +3926,7 @@ class DocumentAnonymizer:
         for category in ("dates", "sensitive", "misc"):
             date_mappings.update(profile.mappings.get(category, {}))
         phone_mappings = profile.mappings.get("phones", {})
+        phone_index = _phone_index(phone_mappings)
 
         # Alle Tabellenblätter durchgehen
         for sheet_name in wb.sheetnames:
@@ -3910,9 +3951,15 @@ class DocumentAnonymizer:
                         count += occurrences
                         if new_value != cell.value:
                             cell.value = new_value
+                        elif _phone_cover(cell.value, phone_index):
+                            cell.value = _phone_cover(cell.value, phone_index)
+                            count += 1
                     elif str(cell.value) in phone_mappings:
                         # Dieselbe Zahl steht auch dort, wo kein „Telefon“ daneben steht.
                         cell.value = phone_mappings[str(cell.value)]
+                        count += 1
+                    elif _phone_cover(cell.value, phone_index):
+                        cell.value = _phone_cover(cell.value, phone_index)
                         count += 1
                     elif isinstance(cell.value, (datetime, date)) and date_mappings:
                         # Excel speichert Datumszellen (z.B. Geburtsdatum in
