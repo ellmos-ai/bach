@@ -76,7 +76,12 @@ try:
 except ImportError:
     DOCX_AVAILABLE = False
 
-# PDF-Text (pypdf, MIT; PyMuPDF ist nur optional und fehlt in der laufenden Installation)
+# PDF-Text: pypdf (MIT) gehört zur Installation, PyMuPDF (AGPL) ist optional
+try:
+    import fitz
+    FITZ_AVAILABLE = True
+except ImportError:
+    FITZ_AVAILABLE = False
 try:
     from pypdf import PdfReader
     PDF_AVAILABLE = True
@@ -2620,30 +2625,69 @@ def _docx_paragraph_text(paragraph) -> str:
 _LINE_END_HYPHEN = re.compile(r"(?<=[a-zäöüß])[-\u00ad] ?\n(?=[a-zäöüß])(?!(?:und|oder|bzw|sowie|bis)\b)")
 
 
+def _pypdf_page_text(page) -> str:
+    """pypdf schreibt die Zellen einer Tabellenzeile hintereinander; die Spaltenabstände zeigt nur der Layoutmodus."""
+    text = page.extract_text() or ""
+    for line in (page.extract_text(extraction_mode="layout") or "").splitlines():
+        cells = re.split(r" {3,}", line.strip())
+        if len(cells) > 1:
+            text = text.replace(" ".join(cells), "\n".join(cells))
+    return text
+
+
 def _extract_pdf_text(path: Path) -> str:
-    """Seitentext und die eingetragenen Werte eines Formulars, die nicht zum Seitentext gehören."""
-    with path.open("rb") as handle:
-        reader = PdfReader(handle)
-        parts = []
-        for page in reader.pages:
-            page_text = page.extract_text() or ""
-            if not page_text.strip() and len(page.images):
-                raise ValueError("PDF enthält eine Bildseite ohne Textebene")
-            parts.append(_LINE_END_HYPHEN.sub("", page_text))
-        for name, entry in (reader.get_fields() or {}).items():
-            value = str(entry.value or "").lstrip("/").strip()
-            if value and value != "Off":
-                parts.append(f"{name}: {value}")
-    return "\n".join(parts)
+    """Text aller Seiten samt ausgefüllter Formularfelder. PyMuPDF liest Tabellen und Umlaute genauer als pypdf."""
+    fields = []
+    if FITZ_AVAILABLE:
+        with fitz.open(str(path)) as doc:
+            if doc.needs_pass:
+                raise ValueError("File has not been decrypted")
+            pages = [(page.get_text(), bool(page.get_images(full=True))) for page in doc]
+    else:
+        with path.open("rb") as handle:
+            reader = PdfReader(handle)
+            pages = [(_pypdf_page_text(page), bool(len(page.images))) for page in reader.pages]
+            # Die eingetragenen Werte gehören bei pypdf nicht zum Seitentext.
+            for name, entry in (reader.get_fields() or {}).items():
+                value = str(entry.value or "").lstrip("/").strip()
+                if value and value != "Off":
+                    fields.append(f"{name}: {value}")
+    if any(has_image and not text.strip() for text, has_image in pages):
+        raise ValueError("PDF enthält eine Bildseite ohne Textebene")
+    return "\n".join([*(_LINE_END_HYPHEN.sub("", text) for text, _image in pages), *fields])
 
 
-def _phone_number_as_text(value):
-    """Excel speichert 07461 12345 oft als Zahl 746112345: ab neun Stellen wieder als Nummer lesen."""
-    if isinstance(value, float) and value.is_integer():
-        value = int(value)
-    if isinstance(value, int) and 10 ** 8 <= value < 10 ** 13:
-        return f"+{value}" if str(value).startswith("49") and value >= 10 ** 10 else f"0{value}"
-    return value
+_PHONE_LABEL = re.compile(r"(?i)\b(?:tel\b|telefon|telefax|fax|handy|mobil(?:nummer|nr|telefon)?\b|rufnummer|durchwahl)")
+
+
+def _numeric_phones(sheet) -> Dict[str, str]:
+    """
+    {"B2": "0746112345"}: Telefonnummern, die Excel als Zahl 746112345 gespeichert hat.
+
+    Nur wo links daneben oder darüber Telefon, Handy, Fax, ... steht: Beträge und Mitgliedsnummern bleiben Zahlen.
+    Eine leere Zeile beendet die Tabelle, und was die Zelle rechts daneben beschriftet, ist kein Spaltenkopf.
+    """
+    phones, above = {}, {}
+    for row in sheet.iter_rows():
+        left, left_column = "", 0
+        if all(cell.value is None for cell in row):
+            above.clear()
+        for cell in row:
+            value = cell.value
+            if value is None:
+                continue
+            if isinstance(value, str) and re.search(r"[^\W\d_]", value):  # Beschriftung oder anderer Text
+                left, left_column = value, cell.column
+                above[cell.column] = value
+                continue
+            beside = _PHONE_LABEL.search(left)
+            if beside:
+                above.pop(left_column, None)
+            if (isinstance(value, (int, float)) and 10 ** 8 <= value < 10 ** 13 and value == int(value)
+                    and (beside or _PHONE_LABEL.search(above.get(cell.column, "")))):
+                number = str(int(value))
+                phones[cell.coordinate] = ("+" if number.startswith("49") and len(number) > 10 else "0") + number
+    return phones
 
 
 class DocumentAnonymizer:
@@ -3129,7 +3173,7 @@ class DocumentAnonymizer:
                     text = path.read_text(encoding="latin-1")
 
             elif suffix == ".pdf":
-                if not PDF_AVAILABLE:
+                if not (FITZ_AVAILABLE or PDF_AVAILABLE):
                     raise RuntimeError("pypdf ist nicht verfügbar")
                 text = _extract_pdf_text(path)
 
@@ -3142,10 +3186,11 @@ class DocumentAnonymizer:
                 extracted_lines = []
                 for sheet in wb.worksheets:
                     extracted_lines.append(sheet.title)
+                    phones = _numeric_phones(sheet)
                     for row in sheet.iter_rows():
                         values = []
                         for cell in row:
-                            value = _phone_number_as_text(cell.value)
+                            value = phones.get(cell.coordinate, cell.value)
                             if isinstance(value, (datetime, date)):
                                 values.append(value.isoformat()[:10])
                             else:
@@ -3556,10 +3601,11 @@ class DocumentAnonymizer:
         for part, root in _docx_parts(doc):
             for paragraph in root.iter(docx_qn("w:p")):
                 # Läufe mit gleichem Elternteil (Absatz, Link, Formularfeld) gehören zusammen: So wird auch ein Wort
-                # ersetzt, das mitten drin die Formatierung wechselt, und der Link bleibt erhalten.
+                # ersetzt, das mitten drin die Formatierung wechselt, und der Link bleibt erhalten. Läufe ohne Text
+                # (Bild, Fußnotenzeichen, Feldgrenze) bleiben unberührt.
                 groups: Dict[Any, list] = {}
                 for run in paragraph.iter(docx_qn("w:r")):
-                    if _in_this_paragraph(run, paragraph):
+                    if run.text and _in_this_paragraph(run, paragraph):
                         groups.setdefault(run.getparent(), []).append(run)
                 for runs in groups.values():
                     text = "".join(run.text for run in runs)
@@ -3577,8 +3623,14 @@ class DocumentAnonymizer:
                     rel._target = _apply_replacements(rel.target_ref, sorted_replacements)[0]
             if getattr(part, "element", None) is None:
                 part._blob = serialize_part_xml(root)
-        for prop in ("author", "last_modified_by", "title", "subject", "keywords", "comments", "category"):
-            setattr(doc.core_properties, prop, "")
+            if profile.tarnname:  # leer beim Rückweg: Der fertige Bericht behält seine Angaben.
+                for node in root.iter():
+                    for name in (docx_qn("w:author"), docx_qn("w:initials")):
+                        if name in node.attrib:
+                            node.set(name, "")
+        if profile.tarnname:
+            for prop in ("author", "last_modified_by", "title", "subject", "keywords", "comments", "category"):
+                setattr(doc.core_properties, prop, "")
 
         doc.save(str(path))
         return True, count
@@ -3836,11 +3888,13 @@ class DocumentAnonymizer:
             for lines in (sheet.oddHeader, sheet.evenHeader, sheet.firstHeader,
                           sheet.oddFooter, sheet.evenFooter, sheet.firstFooter):
                 lines.left.text = lines.center.text = lines.right.text = None
+            phones = _numeric_phones(sheet)
             for row in sheet.iter_rows():
                 for cell in row:
-                    cell.comment = None
-                    if cell.value != _phone_number_as_text(cell.value):
-                        cell.value = _phone_number_as_text(cell.value)
+                    if cell.comment is not None:  # verbundene Zellen lassen sich nicht beschreiben
+                        cell.comment = None
+                    if cell.coordinate in phones:
+                        cell.value = phones[cell.coordinate]
                     if cell.value is not None and str(cell.value).strip():
                         had_content = True
                     if cell.value and isinstance(cell.value, str):
