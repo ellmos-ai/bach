@@ -11,7 +11,14 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock, patch
 
-from hub._services.chat.chat_tray import BACHTray
+from hub._services.chat.chat_tray import (
+    MILE201_LOGO_PATH,
+    MILE201_TRAY_LOCK_FILE,
+    TRAY_LOCK_FILE,
+    BACHTray,
+    is_legacy_brand,
+    resolve_tray_lock_file,
+)
 
 
 class TestChatTrayMonitoring(unittest.TestCase):
@@ -93,6 +100,35 @@ class TestChatTrayMonitoring(unittest.TestCase):
         self.tray.remote = True
         menu = tuple(self.tray._build_menu())
         self.assertEqual(menu[0].text, "Verbunden mit: Mac Studio (100.119.69.90:8081)")
+
+    def test_make_icon_uses_mile201_logo_only_for_mile201_and_ocean_brands(self):
+        """Legacy brands (mile200/bach) must keep the classic 200 badge instead of mile201_logo.png."""
+        self.assertTrue(MILE201_LOGO_PATH.is_file())
+        for legacy_brand in ("mile200", "bach"):
+            self.tray.brand = legacy_brand
+            with patch("PIL.Image.open") as mock_open:
+                img = self.tray._make_icon((0, 200, 100, 255))
+                mock_open.assert_not_called()
+                self.assertEqual(img.size, (64, 64))
+
+        for modern_brand in ("mile201", "ocean"):
+            self.tray.brand = modern_brand
+            img = self.tray._make_icon((0, 200, 100, 255))
+            self.assertEqual(img.size, (64, 64))
+            # Status dot at bottom-right stays filled with status color
+            self.assertEqual(img.getpixel((50, 50))[:3], (0, 200, 100))
+
+    def test_resolve_tray_lock_file_isolates_legacy_from_mile201(self):
+        """Legacy bach/mile200 share chat_tray.lock while ocean/mile201 share mile201_tray.lock."""
+        self.assertEqual(resolve_tray_lock_file("bach"), TRAY_LOCK_FILE)
+        self.assertEqual(resolve_tray_lock_file("mile200"), TRAY_LOCK_FILE)
+        self.assertEqual(resolve_tray_lock_file(" BACH "), TRAY_LOCK_FILE)
+        self.assertEqual(resolve_tray_lock_file("mile201"), MILE201_TRAY_LOCK_FILE)
+        self.assertEqual(resolve_tray_lock_file("ocean"), MILE201_TRAY_LOCK_FILE)
+        self.assertEqual(resolve_tray_lock_file(" Ocean "), MILE201_TRAY_LOCK_FILE)
+        self.assertNotEqual(resolve_tray_lock_file("bach"), resolve_tray_lock_file("mile201"))
+        self.assertTrue(is_legacy_brand(" BACH "))
+        self.assertFalse(is_legacy_brand("mile201"))
 
 
 if __name__ == "__main__":

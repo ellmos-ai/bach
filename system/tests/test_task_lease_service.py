@@ -900,6 +900,71 @@ def test_config_from_env():
 
 @pytest.mark.skipif(not FASTAPI_AVAILABLE, reason="fastapi nicht installiert")
 class TestLeaseAPI:
+    def test_acquire_history_projects_current_incarnation_only(self, client, db_path, monkeypatch):
+        from gui import device_auth, server
+        from gui.api import agent_history, unified_api
+
+        monkeypatch.setattr(agent_history, "BACH_DB", db_path)
+        monkeypatch.setattr(unified_api, "BACH_DB", db_path)
+        with _connect(db_path) as c:
+            tid = _insert(c)
+            token = device_auth.create_device("audit-test", c)
+        client.headers["Authorization"] = "Bearer " + token
+        monkeypatch.setattr(server, "validate_token",
+                            lambda proposed: {"id": 1, "name": "audit-test"} if proposed == token else None)
+
+        event_path = f"/api/agent-history/tasks/{tid}/lease-events"
+        assert client.get(event_path).json()["events"] == []
+
+        lease_path = f"/api/tasks/{tid}/lease"
+        legacy = client.post(lease_path, json=self._body()).json()
+        with _connect(db_path) as c:
+            c.execute("ALTER TABLE tasks DROP COLUMN claim_history_incarnation")
+            c.execute("UPDATE task_history SET new_value=json_remove(new_value, '$.history_incarnation', '$.acquired_at')")
+            c.commit()
+        from hub._services.task_lease_client import TaskLeaseClient
+
+        observed = TaskLeaseClient(db_path=db_path).observe_owned_task(
+            tid, lease_id=legacy["lease_id"], fence=legacy["fence"], task_version=legacy["task_version"],
+        )
+        assert observed.lease.own is True
+        assert client.get(event_path).json()["events"] == []
+        assert client.post(lease_path + "/release", json={
+            "lease_id": legacy["lease_id"], "fence": legacy["fence"], "outcome": "return",
+        }).status_code == 200
+
+        def acquire_and_return():
+            path = f"/api/tasks/{tid}/lease"
+            ack = client.post(path, json=self._body()).json()
+            returned = client.post(path + "/release", json={
+                "lease_id": ack["lease_id"], "fence": ack["fence"], "outcome": "return",
+            })
+            assert returned.status_code == 200
+            return ack
+
+        first = acquire_and_return()
+        second = acquire_and_return()
+        response = client.get(event_path)
+        assert "no-store" in response.headers["Cache-Control"]
+        events = response.json()["events"]
+        assert len(events) == 2 and events[0]["id"] > events[1]["id"]
+        assert [row["occurred_at"] for row in events] == [second["issued_at"], first["issued_at"]]
+        assert all(set(row) == {"id", "task_id", "action", "occurred_at", "source"} for row in events)
+        assert client.get(event_path + "?task_id=99").status_code == 422
+        for snapshot_path in (f"/api/tasks/{tid}", "/api/tasks?status=all", f"/api/tasks/{tid}/lease"):
+            assert "claim_history_incarnation" not in client.get(snapshot_path).text
+
+        assert client.delete(f"/api/tasks/{tid}").status_code == 200
+        assert client.get(event_path).status_code == 404
+        with _connect(db_path) as c:
+            c.execute("INSERT INTO tasks (id, title) VALUES (?, ?)", (tid, "reused-id"))
+            c.commit()
+        assert client.get(event_path).json()["events"] == []
+        latest = acquire_and_return()
+        [new_event] = client.get(event_path).json()["events"]
+        assert new_event["occurred_at"] == latest["issued_at"]
+        assert new_event["id"] > events[0]["id"]
+
     def test_review_endpoint_requires_reference_and_has_no_completion_timestamp(self, client, db_path):
         with _connect(db_path) as c:
             tid = _insert(c)

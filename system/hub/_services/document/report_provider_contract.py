@@ -41,7 +41,7 @@ NEUTRAL_REASON_CODES = PROVIDER_REASON_CODES | frozenset({
     "provider_invalid", "provider_missing", "receipt_unavailable", "request_blocked",
     "receipt_required", "residual_data_detected", "route_policy_mismatch", "route_unavailable",
     "source_extraction_incomplete", "source_revision_changed", "unsupported_source",
-    "watcher_unavailable",
+    "watcher_unavailable", "doc_converter_unavailable", "ocr_unavailable", "ocr_render_unavailable",
     # Stable public boundary outcomes for behavior the provider facade cannot perform.
     "cleanup_failed", "provider_watcher_unavailable", "source_deletion_unsupported",
     "watcher_clock_override_unsupported",

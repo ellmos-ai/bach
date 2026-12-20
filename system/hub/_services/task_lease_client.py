@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import os
 import re
 import sqlite3
@@ -826,8 +827,10 @@ class TaskLeaseClient:
         if isinstance(evidence, dict) and evidence.get("availability") == "recorded":
             try:
                 self._reconcile_task_completion(evidence["task_id"])
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Task-Completion-Reconcile nach aufgenommener Ergebnisreview "
+                    "für Task %s fehlgeschlagen: %r", evidence["task_id"], exc)
         return evidence
 
     def _recover_invalid_review_child(self, task_id, *, result_id, status_revision):
@@ -972,7 +975,7 @@ class TaskLeaseClient:
             ):
                 raise LeaseProtocolError("Ungültiges Task-Ergebnislimit im Readback")
         return {key: value for key, value in data.items()
-                if key not in {"claim_id", "claim_request_id", "claim_task_version"}}
+                if key not in {"claim_id", "claim_request_id", "claim_task_version", "claim_history_incarnation"}}
 
     def observe_owned_task(self, task_id, *, lease_id, fence, task_version):
         """Read one current owned lease and its task without schema/claim writes.

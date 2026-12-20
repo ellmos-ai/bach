@@ -30,7 +30,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-_TEST_DB_DIR = Path(tempfile.mkdtemp(prefix="bach_test_db_"))
+# On macOS, TMPDIR can start with /var, an alias for /private/var.
+# Reserve policy paths deliberately reject symlinked parents.
+_TEST_DB_DIR = Path(tempfile.mkdtemp(prefix="bach_test_db_")).resolve()
 
 # HOME-Isolation (T-20261122-421847637): rund 65 Stellen im Code loesen
 # ``Path.home() / ".bach"`` direkt auf, an den Env-Vars unten vorbei. Die Suite

@@ -762,9 +762,18 @@ def _norm(p: Path) -> str:
     return os.path.normcase(str(p)).rstrip("\\/")
 
 
-def _is_under(child: Path, parent: Path) -> bool:
-    c, par = _norm(child), _norm(parent)
-    return c == par or c.startswith(par + os.sep)
+def _is_under(child: Path, parent: Path, *, unclear: bool = True) -> bool:
+    """child is parent or below it: spelling, then folder identity (hub.worker_git._is_under).
+
+    Identity catches what resolve() keeps on macOS: another case on APFS and the
+    /System/Volumes/Data firmlink. When it cannot be told (rights, drive, inode 0),
+    the answer is `unclear`: True for the secret checks, False for the read allowlist.
+    """
+    from hub.worker_git import _is_under as same_or_below
+    try:
+        return same_or_below(child, parent)
+    except (OSError, ValueError):
+        return unclear
 
 
 # Wurzel-Allowlist fuer die LESE-Werkzeuge list_directory/read_file/
@@ -783,7 +792,7 @@ def _fs_root_allowed(resolved: Path) -> bool:
         roots = getattr(cr, "_ALLOWED_FS_ROOTS")
     else:
         roots = _ALLOWED_FS_ROOTS
-    return any(_is_under(resolved, r) for r in roots)
+    return any(_is_under(resolved, r, unclear=False) for r in roots)
 
 
 def _secret_locations() -> list:
@@ -813,7 +822,7 @@ def _is_secret_path(p: Path) -> bool:
     if env_file and _is_under(resolved, _resolve(env_file)):
         return True
     name = resolved.name.lower()
-    if _is_under(resolved.parent, home / ".bach") and ("token" in name or "secret" in name):
+    if ("token" in name or "secret" in name) and _is_under(resolved.parent, home / ".bach"):
         return True
     return (name.endswith(".pem") or name.startswith("id_")
             or name in _SECRET_FILE_NAMES
@@ -859,6 +868,14 @@ def _contains_secret_location(p: Path) -> bool:
         return False
 
 
+class _FileMutationDenied(ValueError):
+    """copy/move path check refused before any file was touched (effect not_applied).
+
+    The message is fixed display text without paths. An unknown effect would make
+    the worker bridge quarantine the bound run for a plain path denial.
+    """
+
+
 def _authorized_file_mutation_paths(source, destination, worker_task_binding=None):
     """Resolve file mutation paths through the bound task or trusted host root.
 
@@ -868,7 +885,10 @@ def _authorized_file_mutation_paths(source, destination, worker_task_binding=Non
     """
     if worker_task_binding is not None:
         from hub._services.chat.worker_write_guard import authorize_mutation
-        _, paths = authorize_mutation(worker_task_binding, paths=(source, destination))
+        try:
+            _, paths = authorize_mutation(worker_task_binding, paths=(source, destination))
+        except Exception:  # noqa: BLE001 -- Path authorization uncertainty must remain denied.
+            raise _FileMutationDenied("BLOCKIERT: Task-Schreibpfad nicht bestätigt.") from None
         return paths
 
     try:
@@ -912,13 +932,88 @@ def _authorized_file_mutation_paths(source, destination, worker_task_binding=Non
             checked_path(destination, must_exist=False),
         )
     except Exception:
-        raise ValueError(
-            "Ungebundene Dateioperation blockiert: Quelle und Ziel müssen im "
+        raise _FileMutationDenied(
+            "BLOCKIERT: Ungebundene Dateioperation blockiert: Quelle und Ziel müssen im "
             "codegestützten BACH-Root liegen; ein externer Host-Root ist nicht freigegeben."
         ) from None
 
 
-def is_safe_write_path(path_str: str, mode: str) -> Optional[str]:
+def _file_mutation_argument_denial(source: Path, destination: Path) -> Optional[ToolErrorText]:
+    """Plain caller mistakes of copy/move, refused before the sink (effect not_applied).
+
+    shutil would fail on them after dispatch; that reads as an unknown effect and
+    quarantines a bound worker run. Copying or moving a folder creates missing parents.
+    """
+    if not os.path.lexists(source):
+        return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Quelle wurde nicht gefunden.")
+    if not source.is_dir() and not destination.parent.is_dir():
+        return _tool_policy_denial(
+            "invalid_arguments", "BLOCKIERT: Zielordner fehlt; zuerst create_directory aufrufen.")
+    return None
+
+
+def _live_write_denial(*paths, worker_task_binding=None) -> Optional[ToolErrorText]:
+    """Denial if a path lies in a live BACH folder: the guard of write_file/edit_file.
+
+    A relative path resolves against the process cwd here. A bound worker means its
+    task tree (worker_write_guard), and the worker host runs inside the live folder
+    (launchd: cd ~/services/bach/system). So for a bound worker only absolute paths
+    are judged here; the bound tools ask again with the paths their authorization
+    returned (T-20261213-922813018).
+    """
+    from hub.worker_git import is_live_path_blocked
+    if worker_task_binding is not None:
+        paths = [p for p in paths if os.path.isabs(os.path.expanduser(p))]
+    if any(is_live_path_blocked(p) for p in paths):
+        return _tool_policy_denial("path_not_authorized", "BLOCKIERT: Schreibpfad ist nicht freigegeben.")
+    return None
+
+
+#: Git subcommands the live guard stops (list of #1361; checkout now in every form;
+#: reset, pull, switch, worktree and clean change the work tree, index, refs or worktrees).
+_GIT_LIVE_MUTATIONS = frozenset({
+    "commit", "checkout", "merge", "push", "rebase",
+    "reset", "pull", "switch", "worktree", "clean",
+})
+#: Git global options that take the next token as their value.
+_GIT_VALUE_OPTIONS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
+})
+
+
+def _git_mutation_dirs(cmd: str, given_cwd) -> list:
+    """Folders a git mutation in cmd changes; [] if cmd is no git mutation.
+
+    Unbound execute_command runs in the process cwd, not in args["cwd"]. Git's own
+    -C moves that cwd; --git-dir and --work-tree name more folders. The given cwd is
+    checked as well. This replaces the text exemption for "task-"/"bach-worktrees",
+    which any commit message could carry (T-20261213-958718200).
+    """
+    try:
+        argv = [safe_exec.dequote(t) for t in safe_exec.tokenize(cmd)]
+    except safe_exec.CommandRejected:
+        return []  # run_shell_restricted rejects it before anything runs
+    if safe_exec.base_command_name(argv[0]) != "git":
+        return []
+    here, named, i = Path.cwd(), [], 1
+    while i < len(argv) and argv[i].startswith("-"):
+        option, has_value, value = argv[i].partition("=")
+        if option in _GIT_VALUE_OPTIONS and not has_value:
+            i += 1
+            value = argv[i] if i < len(argv) else ""
+        if option == "-C":
+            here = here / value
+        elif option in ("--git-dir", "--work-tree"):
+            named.append(here / value)
+        i += 1
+    if i >= len(argv) or argv[i] not in _GIT_LIVE_MUTATIONS:
+        return []
+    if argv[i:i + 2] == ["worktree", "list"]:
+        return []  # read-only, as in run_bound_check
+    return [here, *named, *([given_cwd] if given_cwd else [])]
+
+
+def is_safe_write_path(path_str: str, mode: str, *, worker_task_binding=None) -> Optional[str]:
     """Return error message if the path is blocked for writes, else None.
 
     Hier laufen alle schreibenden Werkzeuge ausser write_file zusammen --
@@ -926,10 +1021,17 @@ def is_safe_write_path(path_str: str, mode: str) -> Optional[str]:
     das Plan-Gate hier und nicht in fuenf Aufrufstellen: Im Planmodus wird
     nicht geschrieben, auch dann nicht, wenn ein Modell ein Werkzeug aufruft,
     das ihm gar nicht angeboten wurde (T-20260912-605163733).
+
+    Ein relativer Pfad loest hier gegen das Prozess-cwd auf. Ein gebundener
+    Worker meint seinen Task-Baum, und der Worker-Host laeuft in BACH_SYSTEM_DIR
+    (launchd: cd ~/services/bach/system). Fuer ihn prueft authorize_mutation den
+    relativen Pfad im Task-Baum, nicht diese Praefixliste (wie in #927).
     """
     if mode == "plan":
         return "Planmodus: es wird geplant, nicht geschrieben"
     if mode != "safe":
+        return None
+    if worker_task_binding is not None and not os.path.isabs(os.path.expanduser(path_str)):
         return None
     p = str(Path(path_str).resolve())
     for prefix in BLOCKED_WRITE_PREFIXES:
@@ -1472,6 +1574,45 @@ def _review_task_tools(tools, binding):
             ],
         }
     return tools
+
+
+def _result_only_task_tools(tools, task, *, submission_only):
+    """Advertise the result-only lane using the existing task_manage tool."""
+    task_id = task["id"]
+    limit = task.get("result_max_chars")
+    if limit is None:
+        limit = 3000
+    actions = ["submit_result"] if submission_only else ["submit_result", "detail", "list"]
+    submit_fields = ["action", "task_id", "result", "complete"]
+    schema = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": actions},
+            "task_id": {"type": "integer", "enum": [task_id]},
+            "result": {"type": "string", "minLength": 1, "maxLength": limit, "pattern": r"\S",
+                       "description": "Für submit_result: der fachliche Ergebnistext, bei Bedarf als Markdown."},
+            "complete": {"type": "boolean",
+                         "description": "Für submit_result: true reicht das fertige Ergebnis zur Review ein; "
+                                        "false gibt einen Teilstand zurück."},
+        },
+        "required": submit_fields if submission_only else ["action"],
+        "additionalProperties": False,
+    }
+    if not submission_only:
+        schema["oneOf"] = [
+            {"properties": {"action": {"enum": ["submit_result"]}}, "required": submit_fields},
+            {"properties": {"action": {"enum": ["detail"]}}, "required": ["task_id"],
+             "not": {"anyOf": [{"required": ["result"]}, {"required": ["complete"]}]}},
+            {"properties": {"action": {"enum": ["list"]}},
+             "not": {"anyOf": [{"required": [field]} for field in submit_fields[1:]]}},
+        ]
+    return [
+        {**tool, "function": {**tool["function"], "parameters": schema,
+                             "description": f"Ergebnis für die gebundene Task {task_id} einreichen. "
+                                            "Bei submit_result task_id, result und das Boolean-Feld complete angeben."}}
+        if tool["function"]["name"] == "task_manage" else tool
+        for tool in tools
+    ]
 
 
 def _tool_policy_denial(reason: str, text: str) -> ToolErrorText:
@@ -2033,13 +2174,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                     return _tool_policy_denial("bound_check_denied", f"BLOCKIERT: {e}")
                 except Exception as e:
                     return _tool_effect_unconfirmed()
-            from hub.worker_git import is_live_path_blocked
-            cmd_lower = cmd.lower()
-            if any(git_mut in cmd_lower for git_mut in ["git commit", "git checkout -b", "git merge", "git push", "git rebase"]):
-                cwd = args.get("cwd") or args.get("path") or "."
-                if not any(token in cmd for token in ["bach-worktrees", "task-"]):
-                    if is_live_path_blocked(cwd):
-                        return _tool_policy_denial("path_not_authorized", "BLOCKIERT: Ausführungspfad ist nicht freigegeben.")
+            if _live_write_denial(*_git_mutation_dirs(cmd, args.get("cwd") or args.get("path"))):
+                return _tool_policy_denial("path_not_authorized", "BLOCKIERT: Ausführungspfad ist nicht freigegeben.")
             log.info("FULL-CMD: execution requested (payload omitted)")
             return run_shell_restricted(cmd, t, allowed=None)
 
@@ -2093,8 +2229,7 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             c = args.get("content", "")
             if not p:
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Ein gültiger Pfad ist erforderlich.")
-            from hub.worker_git import is_live_path_blocked
-            if err := is_live_path_blocked(p):
+            if _live_write_denial(p, worker_task_binding=worker_task_binding):
                 return _tool_policy_denial("write_path_denied", "BLOCKIERT: Schreibpfad nicht freigegeben.")
             if worker_task_binding is not None:
                 from hub._services.chat.worker_write_guard import authorize_mutation
@@ -2104,6 +2239,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                     authorize_mutation(worker_task_binding, paths=(target_file.parent,))
                 except Exception as e:
                     return _tool_policy_denial("write_path_denied", "BLOCKIERT: Task-Schreibpfad nicht bestätigt.")
+                if _live_write_denial(p):  # the task-tree path
+                    return _tool_policy_denial("write_path_denied", "BLOCKIERT: Schreibpfad nicht freigegeben.")
             try:
                 Path(p).parent.mkdir(parents=True, exist_ok=True)
             except Exception:  # noqa: BLE001 -- Filesystem operation may have started; report a bounded unknown effect.
@@ -2795,10 +2932,9 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             new_text = args.get("new_text", "")
             if not p or not old_text:
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Pfad und Suchtext sind erforderlich.")
-            from hub.worker_git import is_live_path_blocked
-            if is_live_path_blocked(p):
-                return _tool_policy_denial("path_not_authorized", "BLOCKIERT: Schreibpfad ist nicht freigegeben.")
-            if is_safe_write_path(p, mode):
+            if denial := _live_write_denial(p, worker_task_binding=worker_task_binding):
+                return denial
+            if is_safe_write_path(p, mode, worker_task_binding=worker_task_binding):
                 if mode == "plan":
                     return _tool_policy_denial("mode_not_authorized", "BLOCKIERT: Schreibzugriff ist im Planmodus nicht freigegeben.")
                 return _tool_policy_denial("write_path_denied", "BLOCKIERT: Schreibpfad ist nicht freigegeben.")
@@ -2809,6 +2945,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                     p = str(target_file)
                 except Exception:  # noqa: BLE001 -- Path authorization uncertainty must remain denied.
                     return _tool_policy_denial("write_path_denied", "BLOCKIERT: Task-Schreibpfad nicht bestätigt.")
+                if denial := _live_write_denial(p):
+                    return denial
             try:
                 content = Path(p).read_text(encoding="utf-8")
             except FileNotFoundError:
@@ -2841,12 +2979,19 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Quelle und Ziel müssen gültige Pfadtexte sein.")
             if chr(0) in src or chr(0) in dst:
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Quelle oder Ziel enthält einen ungültigen Pfad.")
-            if is_safe_write_path(src, mode) or is_safe_write_path(dst, mode):
+            if denial := _live_write_denial(src, dst, worker_task_binding=worker_task_binding):  # a move changes both folders
+                return denial
+            if (is_safe_write_path(src, mode, worker_task_binding=worker_task_binding)
+                    or is_safe_write_path(dst, mode, worker_task_binding=worker_task_binding)):
                 return _tool_policy_denial("write_path_denied", "BLOCKIERT: Quell- oder Zielpfad ist nicht freigegeben.")
             try:
                 import shutil
                 source_path, destination_path = _authorized_file_mutation_paths(
                     src, dst, worker_task_binding)
+                if worker_task_binding is not None and (denial := _live_write_denial(source_path, destination_path)):
+                    return denial
+                if denial := _file_mutation_argument_denial(source_path, destination_path):
+                    return denial
                 source_stat = source_path.stat()
                 source_identity = (source_stat.st_dev, source_stat.st_ino)
                 source_is_directory = source_path.is_dir()
@@ -2864,6 +3009,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                 shutil.move(str(confirmed_source), str(confirmed_destination))
                 log.info("MOVE: Datei im geprüften BACH-Bereich verschoben")
                 return f"Verschoben: {source_path} → {destination_path}"
+            except _FileMutationDenied as exc:  # path check before the sink: nothing moved
+                return _tool_policy_denial("write_path_denied", str(exc))
             except Exception:  # noqa: BLE001 -- A move may be partial; suppress exception details and report unknown.
                 return _tool_effect_unconfirmed()
 
@@ -2874,12 +3021,18 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Quelle und Ziel müssen gültige Pfadtexte sein.")
             if chr(0) in src or chr(0) in dst:
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Quelle oder Ziel enthält einen ungültigen Pfad.")
-            if is_safe_write_path(dst, mode):
+            if denial := _live_write_denial(dst, worker_task_binding=worker_task_binding):  # copying only reads the source
+                return denial
+            if is_safe_write_path(dst, mode, worker_task_binding=worker_task_binding):
                 return _tool_policy_denial("write_path_denied", "BLOCKIERT: Zielpfad ist nicht freigegeben.")
             try:
                 import shutil
                 source_path, destination_path = _authorized_file_mutation_paths(
                     src, dst, worker_task_binding)
+                if worker_task_binding is not None and (denial := _live_write_denial(destination_path)):
+                    return denial
+                if denial := _file_mutation_argument_denial(source_path, destination_path):
+                    return denial
                 source_is_directory = source_path.is_dir()
                 # Re-resolve both raw caller paths immediately before the copy
                 # sink; this catches a changed symlink/ancestor during dispatch.
@@ -2897,6 +3050,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                         str(confirmed_source), str(confirmed_destination), follow_symlinks=False)
                 log.info("COPY: Datei im geprüften BACH-Bereich kopiert")
                 return f"Kopiert: {confirmed_source} → {confirmed_destination}"
+            except _FileMutationDenied as exc:  # path check before the sink: nothing copied
+                return _tool_policy_denial("write_path_denied", str(exc))
             except Exception:  # noqa: BLE001 -- A copy may be partial; suppress exception details and report unknown.
                 return _tool_effect_unconfirmed()
 
@@ -2950,6 +3105,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                     block_bound_recycle(worker_task_binding)
                 except Exception:  # noqa: BLE001 -- Recycle authorization uncertainty must remain denied.
                     return _tool_policy_denial("write_grant_denied", "BLOCKIERT: Papierkorboperationen sind für gebundene Worker gesperrt.")
+            if denial := _live_write_denial(p):  # the file leaves its folder
+                return denial
             if is_safe_write_path(p, mode):
                 return _tool_policy_denial("write_path_denied", "BLOCKIERT: Papierkorbpfad ist nicht freigegeben.")
             if not os.path.exists(p):
@@ -2972,7 +3129,9 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
             p = args.get("path", "")
             if not p:
                 return _tool_policy_denial("invalid_arguments", "BLOCKIERT: Ein Verzeichnispfad ist erforderlich.")
-            if is_safe_write_path(p, mode):
+            if denial := _live_write_denial(p, worker_task_binding=worker_task_binding):
+                return denial
+            if is_safe_write_path(p, mode, worker_task_binding=worker_task_binding):
                 return _tool_policy_denial("write_path_denied", "BLOCKIERT: Verzeichnispfad ist nicht freigegeben.")
             if worker_task_binding is not None:
                 from hub._services.chat.worker_write_guard import authorize_mutation
@@ -2981,6 +3140,8 @@ def exec_tool(name: str, args: Any, mode: str, bach_app=None,
                     p = str(target_dir)
                 except Exception:  # noqa: BLE001 -- Directory authorization uncertainty must remain denied.
                     return _tool_policy_denial("write_path_denied", "BLOCKIERT: Task-Verzeichnispfad nicht bestätigt.")
+                if denial := _live_write_denial(p):
+                    return denial
             try:
                 Path(p).mkdir(parents=True, exist_ok=True)
             except Exception:  # noqa: BLE001 -- Directory creation may have started; report unknown.
@@ -3110,7 +3271,7 @@ class BachToolProvider:
         self._allowed_tools = None if effective is None else frozenset(effective)
         self._agent_operations = agent_operations
 
-    def get_tools(self, mode) -> list[dict]:
+    def get_tools(self, mode, *, result_only_submission=False) -> list[dict]:
         if self._guard is not None:
             try:
                 self._guard()
@@ -3118,14 +3279,20 @@ class BachToolProvider:
                 return []
         if self._require_task_binding and self._worker_task_binding is None:
             return []
-        if self._worker_task_binding is not None:
+        binding = self._worker_task_binding
+        result_task = None
+        if binding is not None:
             try:
-                self._worker_task_binding.assert_active()
+                binding.assert_active()
+                if isinstance(binding, WorkerLeaseBinding):
+                    result_task = binding.result_only_submission_task()
             except Exception:
                 return []
         m = self._mode(mode)
-        tools = tools_for_mode(m, bound_worker=self._worker_task_binding is not None)
-        tools = _review_task_tools(tools, self._worker_task_binding)
+        tools = tools_for_mode(m, bound_worker=binding is not None)
+        tools = _review_task_tools(tools, binding)
+        if result_task is not None:
+            tools = _result_only_task_tools(tools, result_task, submission_only=result_only_submission)
         if self._allowed_tools is None:
             return tools
         filtered = [tool for tool in tools if tool["function"]["name"] in self._allowed_tools]

@@ -408,6 +408,31 @@ def test_tray_start_is_required_and_uses_local_ollama(tmp_path, monkeypatch):
     assert "--remote" in command
 
 
+def _tray_brand_for(monkeypatch, tmp_path, argv):
+    monkeypatch.setenv("BACH_RUNTIME_DIR", str(tmp_path / "runtime"))
+    started = []
+    monkeypatch.setattr(startspine, "_start_service", lambda state, name, **kwargs: started.append((name, kwargs)) or True)
+    monkeypatch.setattr(startspine, "_load_mutable_state", startspine._base_state)
+    monkeypatch.setattr(startspine, "_save_state", lambda state: None)
+    monkeypatch.setattr(startspine, "_discovery", lambda state, gui_port, control_port: {"services": {}, "ollama": {}})
+    monkeypatch.setattr(startspine, "_print_status", lambda payload: None)
+    args = startspine.build_parser().parse_args(["start", "--tray", "--remote-client", "--host", "127.0.0.1", *argv])
+    assert startspine.command_start(args) == 0
+    command = started[0][1]["command"]
+    return command[command.index("--brand") + 1]
+
+
+def test_tray_start_defaults_to_the_mile201_brand(tmp_path, monkeypatch):
+    monkeypatch.delenv("BACH_BRAND", raising=False)
+    assert _tray_brand_for(monkeypatch, tmp_path, []) == "mile201"
+
+
+def test_tray_start_honours_brand_environment_and_explicit_flag(tmp_path, monkeypatch):
+    monkeypatch.setenv("BACH_BRAND", "ocean")
+    assert _tray_brand_for(monkeypatch, tmp_path, []) == "ocean"
+    assert _tray_brand_for(monkeypatch, tmp_path, ["--brand", "mile200"]) == "mile200"
+
+
 def test_loopback_remote_client_starts_only_tray_and_opens_tunnel_gui(tmp_path, monkeypatch):
     monkeypatch.setenv("BACH_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("BACH_REMOTE_HOST", "mac")

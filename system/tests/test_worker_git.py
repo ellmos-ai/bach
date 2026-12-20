@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -126,6 +127,16 @@ class TestLivePathProtection:
         # Pfad völlig außerhalb -> erlaubt
         assert is_live_path_blocked(tmp_path / "other" / "file.txt") is None
 
+    @pytest.mark.skipif(os.name != "nt", reason="Only Windows has drives that can be absent")
+    def test_live_path_on_unreachable_drive_is_blocked(self, tmp_path, monkeypatch):
+        fake_live = tmp_path / "services" / "bach"
+        fake_live.mkdir(parents=True)
+        monkeypatch.setenv("BACH_ROOT", str(fake_live))
+        monkeypatch.setenv("BACH_WORKTREES_DIR", str(tmp_path / "services" / "bach-worktrees"))
+        absent = next(f"{d}:/" for d in "QRSTUVWXYZ" if not os.path.exists(f"{d}:/"))
+        assert is_live_path_blocked(Path(absent) / "services" / "bach" / "x.py")
+        assert is_live_path_blocked(tmp_path / "other" / "file.txt") is None
+
     def test_live_path_override_allows_writes(self, tmp_path, monkeypatch):
         fake_live = tmp_path / "services" / "bach"
         fake_live.mkdir(parents=True)
@@ -147,7 +158,8 @@ class TestLivePathProtection:
         monkeypatch.setenv("BACH_WORKTREES_DIR", str(fake_worktrees))
 
         res = exec_tool("edit_file", {"path": str(test_file), "old_text": "orig", "new_text": "mod"}, mode="full")
-        assert res == "Nutze start_task_worktree()"
+        assert res._reason == "path_not_authorized"
+        assert test_file.read_text(encoding="utf-8") == "orig"
 
     def test_exec_tool_write_file_blocks_live_repo(self, tmp_path, monkeypatch):
         fake_live = tmp_path / "services" / "bach"
@@ -159,7 +171,8 @@ class TestLivePathProtection:
         monkeypatch.setenv("BACH_WORKTREES_DIR", str(fake_worktrees))
 
         res = exec_tool("write_file", {"path": str(fake_live / "system" / "evil.py"), "content": "x = 1"}, mode="full")
-        assert res == "Nutze start_task_worktree()"
+        assert res._reason == "write_path_denied"
+        assert not (fake_live / "system" / "evil.py").exists()
 
     def test_exec_tool_execute_command_blocks_git_mutation_in_live_repo(self, tmp_path, monkeypatch):
         fake_live = tmp_path / "services" / "bach"
@@ -171,7 +184,7 @@ class TestLivePathProtection:
         monkeypatch.setenv("BACH_WORKTREES_DIR", str(fake_worktrees))
 
         res = exec_tool("execute_command", {"command": "git commit -m 'direct to main'", "cwd": str(fake_live)}, mode="full")
-        assert res == "Nutze start_task_worktree()"
+        assert res._reason == "path_not_authorized"
 
 
 class TestWorktreeLifecycle:

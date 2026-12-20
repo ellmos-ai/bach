@@ -30,7 +30,8 @@ CONTROL_REQUEST_TIMEOUT = 8.0
 # A finish with a local model runs for minutes, the request timeout is 8 s. A finish that times out counts as "running": the client
 # then asks for the run state until it is final, within an overall cap (never a blindly raised request timeout).
 FINISH_MAX_WAIT_ENV = "BACH_REPORT_FINISH_MAX_WAIT_SECONDS"
-FINISH_MAX_WAIT_DEFAULT = 900.0
+# A long record (129,000 characters) took 804 s with qwen3.8:27b-mlx, 1273 s with a correction attempt.
+FINISH_MAX_WAIT_DEFAULT = 2700.0
 FINISH_POLL_INTERVAL = 2.0
 _FINAL_RUN_STATES = frozenset({"draft", "blocked"})
 router = APIRouter(prefix="/api/reports", tags=["reports"])

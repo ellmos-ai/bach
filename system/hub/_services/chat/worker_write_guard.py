@@ -1603,6 +1603,9 @@ _EXECUTE_COMMAND_SECRET_SUBSTRINGS = (
 _EXECUTE_COMMAND_SECRET_EXACT_NAMES = frozenset({
     "GH_TOKEN", "GITHUB_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS", "SSH_AUTH_SOCK",
 })
+# Service-only settings. BACH_WORKER_REPO_ROOT outranks BACH_ROOT (hub/worker_git.py), so a child such as a
+# worker check run that sets its own BACH_ROOT would otherwise resolve the service's repository instead.
+_EXECUTE_COMMAND_SERVICE_ONLY_NAMES = frozenset({"BACH_WORKER_REPO_ROOT"})
 
 
 def build_execute_command_env(environ=None) -> dict[str, str]:
@@ -1614,6 +1617,7 @@ def build_execute_command_env(environ=None) -> dict[str, str]:
             continue
         upper = key.upper()
         if (upper in _EXECUTE_COMMAND_SECRET_EXACT_NAMES
+                or upper in _EXECUTE_COMMAND_SERVICE_ONLY_NAMES
                 or any(sub in upper for sub in _EXECUTE_COMMAND_SECRET_SUBSTRINGS)):
             continue
         env[key] = str(value)

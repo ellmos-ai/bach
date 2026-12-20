@@ -213,7 +213,7 @@ koordiniert anhalten und den Policy-/Build-Rollback explizit planen; keine
 parallelen alten und neuen Writer. Der getestete Quellcodezustand ersetzt
 keinen Nachweis einer aktivierten Installation.
 
-Geprüfter Scheduler-Quellcommit für diesen Anschluss: 698b22ceccde4f83c2680d2d957e394317667869 (0.3.7). Der Dependency-Pin in requirements.txt bezeichnet genau diesen Stand.
+Geprüfter Scheduler-Quellcommit für diesen Anschluss: 582da95df4e834658a0613ec6a4e6ed0d113e253 (0.3.7, inkl. linearem `latest_runs_by_job`, scheduler#41). Der Dependency-Pin in requirements.txt bezeichnet genau diesen Stand.
 
 Die unabhängige Prüfung ergänzte einen Fall mit getrennten abgelaufenen
 Claims und erfolgreichem Zwischenlauf. Der gepinnte Folgestand wählt alle

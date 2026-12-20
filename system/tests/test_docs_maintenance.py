@@ -2030,6 +2030,9 @@ def test_native_module_runs_only_docs_job(tmp_path):
         raise RuntimeError("bounded source failure")
 
     service.dispatcher.snapshot = failed_snapshot
+    # ellmos-scheduler >= 582da95 stamps finished_at as start + measured duration; a
+    # frozen clock would let the earlier routine run finish after this failure.
+    when[0] += timedelta(seconds=1)
     failure = service.tick()
     assert failure["runs"][0]["status"] == "failed"
     assert failure["runs"][0]["job_id"] == "bach.docs.delta"

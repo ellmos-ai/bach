@@ -287,14 +287,14 @@ def test_independent_native_proof_keeps_owner_until_accept(tmp_path, monkeypatch
     assert HostInferenceGate().status()["active"] is False
 
 
-def test_ocean_resources_pin_contract_is_exact_33_files_at_0_2_0():
+def test_ocean_resources_pin_contract_is_exact_35_files_at_0_2_0():
     from hub._services import ocean_resources_provider as provider
 
     pinned = provider.pin()
     assert pinned["schema"] == "bach.ocean-resources-pin.v1"
     assert pinned["version"] == "0.2.0"
-    assert pinned["commit"] == "b4d33da8afc442add36173f7364a4b7404ecd654"
-    assert len(pinned["files"]) == 33
+    assert pinned["commit"] == "f1ae3b1f26d302ea4c242f74b66fa2bc8d188ee7"
+    assert len(pinned["files"]) == 35
     assert all(path.startswith("ocean_resources/") for path in pinned["files"])
 
 

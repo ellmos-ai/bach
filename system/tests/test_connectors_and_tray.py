@@ -771,11 +771,43 @@ class TestBACHTray:
             'PIL.ImageDraw': MagicMock(),
             'PIL.ImageFont': MagicMock(),
         }):
-            from hub._services.chat.chat_tray import BACHTray
+            from hub._services.chat.chat_tray import BACHTray, Mile201Tray
+            assert BACHTray is Mile201Tray
+            tray_default = Mile201Tray()
+            assert tray_default.brand == "mile201"
+            tray_mile200 = BACHTray(brand="mile200")
+            assert tray_mile200.brand == "mile200"
             tray_bach = BACHTray(brand="bach")
             assert tray_bach.brand == "bach"
             tray_ocean = BACHTray(brand="ocean")
             assert tray_ocean.brand == "ocean"
+
+    def test_menu_uses_mile201_and_mile200_labels(self):
+        from hub._services.chat import chat_tray
+        pystray_mock = MagicMock()
+        with patch.object(chat_tray, "pystray", pystray_mock):
+            tray_new = chat_tray.Mile201Tray(remote=True)
+            tray_new._build_menu()
+            labels_new = [call.args[0] for call in pystray_mock.MenuItem.call_args_list if call.args]
+            assert "mile201 Dashboard" in labels_new
+            assert "💬 mile201 Chat" in labels_new
+
+            pystray_mock.MenuItem.reset_mock()
+            tray_legacy = chat_tray.Mile201Tray(remote=True, brand="mile200")
+            tray_legacy._build_menu()
+            labels_legacy = [call.args[0] for call in pystray_mock.MenuItem.call_args_list if call.args]
+            assert "mile200 Dashboard" in labels_legacy
+            assert "💬 mile200 Chat" in labels_legacy
+
+    def test_icon_renders_mile201_logo_with_status_dot(self):
+        from PIL import Image
+        from hub._services.chat.chat_tray import Mile201Tray, MILE201_LOGO_PATH
+        assert MILE201_LOGO_PATH.is_file()
+        tray = Mile201Tray.__new__(Mile201Tray)
+        tray.brand = "mile201"
+        img = tray._make_icon((0, 200, 100, 255))
+        assert isinstance(img, Image.Image)
+        assert img.size == (64, 64)
 
     def test_custom_activity_and_gui_urls(self):
         with patch.dict('sys.modules', {
@@ -1023,13 +1055,13 @@ class TestBACHTray:
                                             "answer": "Backend-Fehler: Ollama weg"})
         tray._send_prompt("Was geht?")
         tray.icon.notify.assert_called_once_with("Backend-Fehler: Ollama weg",
-                                                 "BACH Fehler")
+                                                 "mile201 Fehler")
 
     def test_prompt_without_any_response_still_reports_failure(self, tray):
         tray.icon = MagicMock()
         tray._api = MagicMock(return_value=None)
         tray._send_prompt("Was geht?")
-        tray.icon.notify.assert_called_once_with("Senden fehlgeschlagen", "BACH Fehler")
+        tray.icon.notify.assert_called_once_with("Senden fehlgeschlagen", "mile201 Fehler")
 
     def test_quit_stops(self, tray):
         tray.icon = MagicMock()
@@ -1478,7 +1510,7 @@ def test_tray_promptboard_library_and_chat_actions(tmp_path):
             action()
             mock_copy.assert_called_once_with("Test Prompt Content")
             mock_open.assert_called_once_with("http://testhost:8000/chat")
-            tray.icon.notify.assert_called_with("Prompt kopiert & Chat geöffnet", "BACH Prompt")
+            tray.icon.notify.assert_called_with("Prompt kopiert & Chat geöffnet", "mile201 Prompt")
 
         # Test _open_promptboard with exe on win32
         exe_path = tmp_path / "PromptBoard-1.1.1-win64.exe"
@@ -1495,7 +1527,7 @@ def test_tray_promptboard_library_and_chat_actions(tmp_path):
             mock_inst.handle.return_value = (True, json.dumps({"imported": 3, "skipped": 1}))
             mock_handler_cls.return_value = mock_inst
             tray._import_promptboard_action()
-            tray.icon.notify.assert_called_with("PromptBoard-Import: 3 neu, 1 bestehend.", "BACH PromptBoard")
+            tray.icon.notify.assert_called_with("PromptBoard-Import: 3 neu, 1 bestehend.", "mile201 PromptBoard")
 
         # Test _export_promptboard_action
         with patch("hub.prompt.PromptHandler") as mock_handler_cls:
@@ -1503,7 +1535,7 @@ def test_tray_promptboard_library_and_chat_actions(tmp_path):
             mock_inst.handle.return_value = (True, json.dumps({"exported": 2, "updated": 1, "total": 5}))
             mock_handler_cls.return_value = mock_inst
             tray._export_promptboard_action()
-            tray.icon.notify.assert_called_with("PromptBoard-Export: 2 neu, 1 aktualisiert (5 gesamt).", "BACH PromptBoard")
+            tray.icon.notify.assert_called_with("PromptBoard-Export: 2 neu, 1 aktualisiert (5 gesamt).", "mile201 PromptBoard")
 
         # Test _sync_promptboard_action
         with patch("hub.prompt.PromptHandler") as mock_handler_cls:
@@ -1511,7 +1543,7 @@ def test_tray_promptboard_library_and_chat_actions(tmp_path):
             mock_inst.handle.return_value = (True, json.dumps({"imported": 2, "exported": 1, "updated_in_bach": 1, "updated_in_promptboard": 0, "total_promptboard": 6}))
             mock_handler_cls.return_value = mock_inst
             tray._sync_promptboard_action()
-            tray.icon.notify.assert_called_with("PromptBoard Zwei-Wege-Sync: 2 importiert, 1 exportiert, 1 aktualisiert (6 gesamt).", "BACH PromptBoard")
+            tray.icon.notify.assert_called_with("PromptBoard Zwei-Wege-Sync: 2 importiert, 1 exportiert, 1 aktualisiert (6 gesamt).", "mile201 PromptBoard")
 
         # Test _record_audio_prompt_action fallback when STT missing
         with patch("hub._services.ocean_stack_bridge.load_voice_io_module") as mock_voice_mod, \

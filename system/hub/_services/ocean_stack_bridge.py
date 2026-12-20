@@ -373,24 +373,37 @@ def load_learning_loop_module() -> Any:
     )
 
 
+def _preload_optional_open_ocean_submodule(
+    cache_key: str,
+    import_name: str,
+    rel_file: str,
+) -> None:
+    """Register an optional `open-ocean/tools/*` dependency when `tools` is shadowed."""
+    managed_ocean_root = _managed_ocean_code_root()
+    if managed_ocean_root is not None:
+        roots = [managed_ocean_root]
+    else:
+        roots = [root / "open-ocean" for root in _candidate_repo_roots()]
+    if any((repo_dir / rel_file).is_file() for repo_dir in roots):
+        _load_module_from_repo(cache_key, import_name, "open-ocean", rel_file)
+
+
 def load_agent_library_module() -> Any:
     load_persona_routing_module()
-    if _managed_ocean_code_root() is not None:
-        # The packaged BACH runtime already owns the top-level `tools`
-        # package. Register Ocean's two dependencies under their canonical
-        # names before importing agent_library, whose imports use those names.
-        _load_module_from_repo(
-            "ocean_install_binding",
-            "tools.install_binding",
-            "open-ocean",
-            "tools/install_binding.py",
-        )
-        _load_module_from_repo(
-            "ocean_catalog_projection",
-            "tools.catalog_projection",
-            "open-ocean",
-            "tools/catalog_projection.py",
-        )
+    # BACH already owns the top-level `tools` package on sys.path (both in
+    # packaged runtimes and when PYTHONPATH points at bach/system). Register
+    # Ocean's `tools.*` siblings present in open-ocean before importing
+    # `agent_library`, whose imports use those canonical names.
+    _preload_optional_open_ocean_submodule(
+        "ocean_install_binding",
+        "tools.install_binding",
+        "tools/install_binding.py",
+    )
+    _preload_optional_open_ocean_submodule(
+        "ocean_catalog_projection",
+        "tools.catalog_projection",
+        "tools/catalog_projection.py",
+    )
     return _load_module_from_repo(
         "ocean_agent_library",
         "tools.agent_library",

@@ -1503,50 +1503,117 @@ def enroll_resolver_task_repository(task_id, *, operator: str = _RESOLVER_OPERAT
 # Resolvers that could not be bound (e.g. ``parent_binding_missing``) are not
 # retried on every sweep: they rest for a cooldown so that ``limit`` bounds the
 # actual work per sweep and later resolvers are not starved by earlier ones.
+# Resolvers whose origin is already blocked/terminal and lacks a registry
+# binding stay deferred until that origin or its binding changes.
 _RESOLVER_RETRY_COOLDOWN_SECONDS = 1800.0
-_resolver_sweep_failures: dict = {}
+_TERMINAL_OR_BLOCKED_ORIGIN_STATUSES = frozenset({"blocked", "done", "completed", "cancelled"})
+
+
+@dataclass(frozen=True)
+class _ResolverOriginState:
+    origin_id: int | None
+    status: str | None
+    binding: RepositoryBinding | None
+
+    def defers_missing_binding(self) -> bool:
+        return self.binding is None and self.status in _TERMINAL_OR_BLOCKED_ORIGIN_STATUSES
+
+
+@dataclass(frozen=True)
+class _ResolverSweepFailure:
+    failed_at: float
+    reason: str
+    origin_state: _ResolverOriginState
+
+
+_resolver_sweep_failures: dict[tuple[str, int], _ResolverSweepFailure] = {}
+_resolver_sweep_log_sigs: dict[str, tuple] = {}
 _resolver_sweep_failures_lock = threading.Lock()
+
+
+def _resolver_origin_state(origin_id: int | None, statuses: dict[int, str], registry: dict) -> _ResolverOriginState:
+    """Capture retry inputs. Enrollment still verifies the receipt and live registry."""
+    parent = registry["tasks"].get(str(origin_id)) if origin_id is not None else None
+    binding = None
+    if parent is not None:
+        repository_id = parent["repository"]
+        repository = registry["repositories"][repository_id]
+        binding = RepositoryBinding(origin_id, repository_id, repository["origin"],
+                                    repository["default_branch"], parent["source_sha"])
+    return _ResolverOriginState(origin_id, statuses.get(origin_id) if origin_id is not None else None, binding)
 
 
 def enroll_pending_resolver_tasks(*, limit: int = 3, monotonic=None) -> dict:
     """Self-healing sweep: attempt at most ``limit`` unbound pending native resolvers.
 
     ``limit`` bounds attempts, not successes. A resolver that could not be bound
-    is skipped by later sweeps until ``_RESOLVER_RETRY_COOLDOWN_SECONDS`` passed.
+    is skipped until its cooldown passes or its origin or binding changes.
+    A blocked or terminal origin without a binding waits for such a change.
     Never raises; skipped/failed tasks are reported by reason code only.
     """
     result = {"enrolled": [], "skipped": {}}
     now = (monotonic or time.monotonic)()
-    database = None
+    origin_statuses: dict[int, str] = {}
+    task_origins: dict[int, int] = {}
     try:
         path = registry_path()
         database = Path.home() / ".bach" / "bach.db"
         if not path.exists() or not database.is_file():
             return result
-        bound = load_registry(path)["tasks"]
+        registry = load_registry(path)
+        bound = registry["tasks"]
         conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5.0)
         try:
+            conn.execute("BEGIN")
             columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
             claim_filter = " AND (claim_id IS NULL OR claim_id='')" if "claim_id" in columns else ""
             rows = conn.execute(
-                "SELECT id FROM tasks WHERE created_by='auto-resolver' AND source LIKE 'resolver:task:%' "
+                "SELECT id, source FROM tasks WHERE created_by='auto-resolver' AND source LIKE 'resolver:task:%' "
                 "AND status IN ('pending','open')" + claim_filter + " ORDER BY id"
             ).fetchall()
+            for tid, src in rows:
+                match = _RESOLVER_SOURCE.fullmatch(src or "")
+                if match is not None:
+                    task_origins[int(tid)] = int(match.group(1))
+            if task_origins:
+                unique_origins = sorted(set(task_origins.values()))
+                placeholders = ",".join("?" for _ in unique_origins)
+                for oid, status in conn.execute(
+                    f"SELECT id, status FROM tasks WHERE id IN ({placeholders})",
+                    tuple(unique_origins),
+                ).fetchall():
+                    origin_statuses[int(oid)] = str(status or "")
         finally:
             conn.close()
+        origin_states = {
+            tid: _resolver_origin_state(task_origins.get(tid), origin_statuses, registry)
+            for tid, _src in rows if str(tid) not in bound
+        }
     except Exception:  # noqa: BLE001 -- a sweep must never disturb the caller.
         return result
     db_key = str(database)
+    resting = set()
     with _resolver_sweep_failures_lock:
-        for key in [k for k, failed_at in _resolver_sweep_failures.items()
-                    if now - failed_at >= _RESOLVER_RETRY_COOLDOWN_SECONDS]:
-            del _resolver_sweep_failures[key]
-        resting = {k[1] for k in _resolver_sweep_failures if k[0] == db_key}
+        local_keys = [key for key in _resolver_sweep_failures if key[0] == db_key]
+        if not local_keys:
+            _resolver_sweep_log_sigs.pop(db_key, None)
+        for key in local_keys:
+            tid = key[1]
+            failure = _resolver_sweep_failures[key]
+            state = origin_states.get(tid)
+            if state is None or state != failure.origin_state:
+                del _resolver_sweep_failures[key]
+                continue
+            if ((failure.reason == "parent_binding_missing" and state.defers_missing_binding())
+                    or now - failure.failed_at < _RESOLVER_RETRY_COOLDOWN_SECONDS):
+                resting.add(tid)
+            else:
+                del _resolver_sweep_failures[key]
     attempts = 0
-    for (tid,) in rows:
+    for tid in origin_states:
         if attempts >= limit:
             break
-        if str(tid) in bound or tid in resting:
+        if tid in resting:
             continue
         attempts += 1
         try:
@@ -1561,9 +1628,31 @@ def enroll_pending_resolver_tasks(*, limit: int = 3, monotonic=None) -> dict:
             result["skipped"][tid] = "enrollment_failed"
     if result["skipped"]:
         with _resolver_sweep_failures_lock:
-            for tid in result["skipped"]:
-                _resolver_sweep_failures[(db_key, tid)] = now
+            for tid, reason_code in result["skipped"].items():
+                _resolver_sweep_failures[(db_key, tid)] = _ResolverSweepFailure(
+                    now, reason_code, origin_states[tid])
     if result["enrolled"] or result["skipped"]:
-        _log.info("resolver_enrollment_sweep enrolled=%s skipped=%s",
-                  result["enrolled"], sorted(set(result["skipped"].values())))
+        all_blocked_parent_missing = bool(result["skipped"]) and not result["enrolled"] and all(
+            reason_code == "parent_binding_missing"
+            and origin_states[tid].defers_missing_binding()
+            for tid, reason_code in result["skipped"].items()
+        )
+        if all_blocked_parent_missing:
+            _log.debug(
+                "resolver_enrollment_sweep deferred_blocked_origins=%s skipped=%s",
+                sorted(result["skipped"]),
+                sorted(set(result["skipped"].values())),
+            )
+        else:
+            log_sig = (tuple(result["enrolled"]), tuple(
+                (tid, reason, origin_states[tid]) for tid, reason in result["skipped"].items()))
+            with _resolver_sweep_failures_lock:
+                seen_before = not result["enrolled"] and _resolver_sweep_log_sigs.get(db_key) == log_sig
+                _resolver_sweep_log_sigs[db_key] = log_sig
+            if seen_before:
+                _log.debug("resolver_enrollment_sweep enrolled=%s skipped=%s",
+                           result["enrolled"], sorted(set(result["skipped"].values())))
+            else:
+                _log.info("resolver_enrollment_sweep enrolled=%s skipped=%s",
+                          result["enrolled"], sorted(set(result["skipped"].values())))
     return result
