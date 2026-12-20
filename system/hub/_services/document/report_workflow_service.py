@@ -1020,8 +1020,7 @@ Interpersonelle Interaktionen:
             if len(parts) == 2:
                 nachname_real, vorname_real = parts[0].strip(), parts[1].strip()
         if not (vorname_real and nachname_real) and len(real_parts) >= 2:
-            family = next((p for p in parent_names or () if p and p.split()[-1:] == real_parts[-1:]), "")
-            vorname_real, nachname_real = real_parts[0], " ".join(_anon.split_full_name(client_name, family)[1])
+            vorname_real, nachname_real = real_parts[0], " ".join(_anon.split_full_name(client_name)[1])
 
         vorname_fake = tarn_parts[0]
         nachname_fake = tarn_parts[-1]
@@ -1076,7 +1075,7 @@ Interpersonelle Interaktionen:
                     if len(parent_parts) >= 2 and len(parent_tarn_parts) >= 2:
                         vorname_fake_p = parent_tarn_parts[0]
                         nachname_fake_p = parent_tarn_parts[-1]
-                        given, surname = _anon.split_full_name(parent_name, client_name)
+                        given, surname = _anon.split_full_name(parent_name)
                         for word in given:
                             if word not in mappings["names"]:
                                 mappings["names"][word] = vorname_fake_p

@@ -270,7 +270,9 @@ def test_every_name_form_of_the_family_comes_back(workflow, parents):
 @pytest.mark.parametrize("client, parents, text", [
     ("Marco De Luca", ("Petra Maurer", "Paolo De Luca"), "Frau De Luca rief an. Paolo lacht."),
     ("De Luca, Marco", ("Paolo De Luca",), "Marco malt. Frau De Luca rief an."),
-    ("Ben Leonhardt Vossen", ("Petra Leonhardt Vossen",), "Frau Leonhardt Vossen rief an. Petra lacht."),
+    ("Marco de Luca", ("Petra Maurer",), "Frau de Luca rief an. Marco lacht."),
+    ("Lena Maria Huber", ("Anna Maria Huber",), "Frau Huber rief an. Lena lacht."),
+    ("Leonhardt Vossen, Ben", ("Petra Leonhardt Vossen",), "Frau Leonhardt Vossen rief an. Petra lacht."),
     ("Ben Paul Maurer", ("Paul Maurer",), "Paul holte Ben ab. Herr Maurer rief an."),
     ("Ben Au", ("Petra Au",), "Aus Sicht der Schule ist viel los. Frau Au rief an."),
     ("Kim Da", ("Petra Da",), "Er war da. Frau Da rief an."),
@@ -280,6 +282,14 @@ def test_surname_with_several_words_or_like_a_word_comes_back(workflow, client, 
     _prompt(service, session)
     masked = session.bundle.core_text + session.bundle.stufe2_text
     assert text not in masked and text in service._deanonymize_text(masked, session.profile)
+
+
+def test_particle_spelled_differently_in_the_document_is_not_doubled(workflow):
+    service, session = workflow({"Protokoll_2025.txt": "Frau De Luca rief an."}, name="Marco de Luca", parents=())
+    _prompt(service, session)
+    masked = session.bundle.core_text + session.bundle.stufe2_text
+    assert "Luca" not in masked
+    assert "frau de luca rief an." in service._deanonymize_text(masked, session.profile).lower()
 
 
 def test_relatives_in_a_direct_run_share_the_cover_surname():

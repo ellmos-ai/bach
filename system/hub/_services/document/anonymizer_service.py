@@ -545,24 +545,25 @@ def _generate_tarnname(
 NAME_PARTICLES = frozenset("al da de del della den der di do dos du el la le ten ter van von zu zum zur".split())
 
 
-def split_full_name(name: str, family: str = "") -> Tuple[List[str], List[str]]:
-    """("Petra", "De Luca"): Ab dem ersten Namenszusatz oder dem gemeinsamen Ende mit `family` beginnt der Nachname.
+def split_full_name(name: str) -> Tuple[List[str], List[str]]:
+    """("Petra", "De Luca"): Der Nachname beginnt beim ersten Namenszusatz, sonst ist er das letzte Wort.
 
-    `family` behält dabei mindestens einen Vornamen: "Ben Paul Maurer" heißt nicht "Paul Maurer" wie der Vater.
+    Gemeinsame Wörter davor entscheiden nichts: "Osei Boateng" ist ein Nachname, "Maria Huber" nicht. Wer einen
+    mehrteiligen Nachnamen ohne Zusatz hat, wird als "Osei Boateng, Amara" angegeben.
     """
-    parts, other = name.split(), family.split()
+    parts = name.split()
     start = next((i for i in range(1, len(parts)) if parts[i].casefold() in NAME_PARTICLES), len(parts) - 1)
-    while start > 1 and len(other) > len(parts) - start + 1 and parts[start - 1:] == other[start - 1 - len(parts):]:
-        start -= 1
     return parts[:start], parts[start:]
 
 
 def surname_forms(words: List[str]) -> List[str]:
-    """"De Luca", "de Luca", "Luca", nie der Zusatz allein. Ein Nachname, der nur so aussieht ("Le"), bleibt ganz."""
+    """"De Luca", "de Luca", "Von der Heide", "Luca", nie der Zusatz allein. Ein Nachname, der nur so aussieht ("Le"), bleibt ganz."""
     if all(w.casefold() in NAME_PARTICLES for w in words):
         return [" ".join(words)]
-    lower = [w.lower() if w.casefold() in NAME_PARTICLES else w for w in words]
-    return [" ".join(words), " ".join(lower), *(w for w in words if w.casefold() not in NAME_PARTICLES)]
+    lower = " ".join(w.lower() if w.casefold() in NAME_PARTICLES else w for w in words)
+    upper = " ".join(w.capitalize() if w.casefold() in NAME_PARTICLES else w for w in words)
+    return list(dict.fromkeys([" ".join(words), lower, lower[:1].upper() + lower[1:], upper,
+                               *(w for w in words if w.casefold() not in NAME_PARTICLES)]))
 
 
 def _generate_relative_tarnname(name: str, names: Dict[str, str], **options) -> str:
