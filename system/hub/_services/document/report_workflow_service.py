@@ -1015,17 +1015,21 @@ Interpersonelle Interaktionen:
         # Token erfasst -- mittlere Namensteile blieben komplett unanonymisiert.
         vorname_real = vorname_hint
         nachname_real = nachname_hint
+        extra_words: List[str] = []
         if not (vorname_real and nachname_real) and ", " in client_name:
             parts = client_name.split(", ", 1)
             if len(parts) == 2:
                 nachname_real, vorname_real = parts[0].strip(), parts[1].strip()
         if not (vorname_real and nachname_real) and len(real_parts) >= 2:
-            vorname_real, nachname_real = real_parts[0], " ".join(_anon.split_full_name(client_name)[1])
+            given, surname = _anon.split_full_name(client_name)
+            vorname_real, nachname_real = given[0], " ".join(surname)
+            extra_words.extend(given[1:])
 
         vorname_fake = tarn_parts[0]
         nachname_fake = tarn_parts[-1]
 
         if vorname_real and nachname_real:
+            extra_words.extend(nachname_real.split()[:-1])
             for real_val, fake_val, words in (
                     (vorname_real, vorname_fake, vorname_real.split()),
                     (nachname_real, nachname_fake, _anon.surname_forms(nachname_real.split()))):
@@ -1068,18 +1072,16 @@ Interpersonelle Interaktionen:
                     mappings["names"][parent_name] = parent_tarnname
                     mappings["names"][parent_name.upper()] = parent_tarnname.upper()
 
-                    # Mehrteilige Vor-/Nachnamen: alle Woerter ausser dem letzten
-                    # gelten als (ggf. mehrteiliger) Vorname, das letzte Wort als
-                    # Nachname -- faengt z.B. "Katarzyna Nowak Zielinska" vollstaendig,
-                    # statt wie zuvor nur "Katarzyna" und "Zielinska" einzeln.
+                    # Rufname und Nachname einzeln; "Nowak" in "Katarzyna Nowak Zielinska" folgt
+                    # unten mit eigenem Tarnnamen.
                     if len(parent_parts) >= 2 and len(parent_tarn_parts) >= 2:
                         vorname_fake_p = parent_tarn_parts[0]
                         nachname_fake_p = parent_tarn_parts[-1]
                         given, surname = _anon.split_full_name(parent_name)
-                        for word in given:
-                            if word not in mappings["names"]:
-                                mappings["names"][word] = vorname_fake_p
-                                mappings["names"][word.upper()] = vorname_fake_p.upper()
+                        extra_words.extend([*given[1:], *surname[:-1]])
+                        if given[0] not in mappings["names"]:
+                            mappings["names"][given[0]] = vorname_fake_p
+                            mappings["names"][given[0].upper()] = vorname_fake_p.upper()
                         for word in _anon.surname_forms(surname):
                             if word not in mappings["names"]:
                                 mappings["names"][word] = nachname_fake_p
@@ -1087,6 +1089,8 @@ Interpersonelle Interaktionen:
 
                     # Kein Klartext-Elternname im Log (sonst Leck ueber Konsolen-/Task-Output)
                     print(f"[INFO] Elternname anonymisiert -> {parent_tarnname}")
+
+        _anon.map_extra_name_words(mappings["names"], extra_words, excluded_name_parts)
 
         # Klienten-Adresse explizit anonymisieren
         if client_address and client_address not in wl:
