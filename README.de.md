@@ -4,6 +4,8 @@
 
 > Der Fluss, der alles vereint.
 
+> **Legacy-Status:** BACH ist als Altsystem mile200 eingefroren und bekommt nur noch Fehlerbehebungen. Weiterentwickelt wird in [open201miles/mile201](https://github.com/open201miles/mile201), dem lokalen Laufzeit-Host des open201miles-Ökosystems.
+
 [![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python)](https://python.org)
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-green)](LICENSE)
 [![Version](https://img.shields.io/badge/Version-v3.15.0-orange)](CHANGELOG.md)
