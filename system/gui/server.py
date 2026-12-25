@@ -8150,13 +8150,17 @@ async def api_save_inbox_config(payload: dict = Body(...)):
 
 @app.get("/api/steuer/dokumente/unlinked")
 
-async def api_steuer_unlinked_docs(username: str = "user", jahr: int = 2025):
+async def api_steuer_unlinked_docs(username: Optional[str] = None, jahr: int = 2025):
 
     """Liefert Dokumente, die noch nicht mit einem Posten verknüpft sind."""
 
     try:
 
         conn = get_bach_db() # Nutzt bach.db (Unified DB seit v1.1.84)
+
+        from hub.steuer import resolve_steuer_username
+
+        resolved_username = resolve_steuer_username(conn=conn, explicit=username)
 
         # In data/bach.db suchen
 
@@ -8170,7 +8174,7 @@ async def api_steuer_unlinked_docs(username: str = "user", jahr: int = 2025):
 
             ORDER BY hochgeladen_am DESC
 
-        """, (username, jahr)).fetchall()
+        """, (resolved_username, jahr)).fetchall()
 
         conn.close()
 
@@ -8236,7 +8240,16 @@ async def api_steuer_match_bank(payload: dict = Body(...)):
 
     camt_file = str(payload.get("camt_file") or "")
 
-    username = safe_cli_value(payload.get("username", "user"), field_name="Benutzername")
+    from hub.steuer import resolve_steuer_username
+
+    raw_username = payload.get("username")
+    if not raw_username or not str(raw_username).strip():
+        conn = get_bach_db()
+        try:
+            raw_username = resolve_steuer_username(conn=conn)
+        finally:
+            conn.close()
+    username = safe_cli_value(raw_username, field_name="Benutzername")
 
     try:
         jahr = int(payload.get("jahr", 2025))

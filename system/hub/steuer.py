@@ -29,6 +29,7 @@ steuer batch posten      Mehrere Posten fuer einen Beleg (JSON/interaktiv)
 steuer batch belege      Mehrere Belege mit Posten im Batch (JSON-Datei)
 steuer batch help        Batch-Hilfe anzeigen
 """
+import os
 import sys
 import json
 import shutil
@@ -36,6 +37,51 @@ import sqlite3
 from pathlib import Path
 from datetime import datetime
 from .base import BaseHandler
+
+
+def resolve_steuer_username(db_path=None, explicit=None, conn=None) -> str:
+    """Bestimmt den Steuer-Benutzernamen zentral.
+
+    Reihenfolge:
+    1. Explizit uebergebener Name (z. B. CLI ``--user`` oder API-Parameter)
+    2. Umgebungsvariable ``BACH_USERNAME`` (falls gesetzt und nicht leer)
+    3. Einziger aktiver Eintrag in ``steuer_profile`` (falls genau einer existiert)
+    4. Fallback ``"user"`` (nur ohne eindeutiges Profil oder bei DB-Fehler)
+    """
+    if explicit is not None and str(explicit).strip():
+        return str(explicit).strip()
+    env_user = os.environ.get("BACH_USERNAME", "").strip()
+    if env_user:
+        return env_user
+
+    def _query_single_active(connection) -> str:
+        rows = connection.execute(
+            "SELECT username FROM steuer_profile WHERE COALESCE(aktiv, 1) = 1 LIMIT 2"
+        ).fetchall()
+        if len(rows) == 1 and rows[0][0] and str(rows[0][0]).strip():
+            return str(rows[0][0]).strip()
+        return ""
+
+    if conn is not None:
+        try:
+            found = _query_single_active(conn)
+            if found:
+                return found
+        except sqlite3.Error:
+            pass
+    elif db_path:
+        tmp_conn = None
+        try:
+            tmp_conn = sqlite3.connect(str(db_path))
+            found = _query_single_active(tmp_conn)
+            if found:
+                return found
+        except sqlite3.Error:
+            pass
+        finally:
+            if tmp_conn is not None:
+                tmp_conn.close()
+    return "user"
 
 
 from hub._services.ocean_stack_bridge import deprecated_legacy_bach
@@ -50,7 +96,17 @@ class SteuerHandler(BaseHandler):
         self.watch_dir = self.steuer_dir / "watch"
         self.templates_dir = self.steuer_dir / "templates"
         self.db_path = self._canonical_db
-        self.username = "user"  # Default, spaeter aus Config
+        self._username_override = None
+
+    @property
+    def username(self) -> str:
+        if self._username_override is not None and str(self._username_override).strip():
+            return str(self._username_override).strip()
+        return resolve_steuer_username(self.db_path)
+
+    @username.setter
+    def username(self, value: str) -> None:
+        self._username_override = value
 
     @staticmethod
     def _parse_posten_id(posten_id: str):
@@ -89,6 +145,16 @@ class SteuerHandler(BaseHandler):
         }
     
     def handle(self, operation: str, args: list, dry_run: bool = False) -> tuple:
+        user_arg = self._get_arg(args, "--user")
+        prev_override = self._username_override
+        if user_arg:
+            self._username_override = user_arg
+        try:
+            return self._dispatch(operation, args, dry_run)
+        finally:
+            self._username_override = prev_override
+
+    def _dispatch(self, operation: str, args: list, dry_run: bool = False) -> tuple:
         if operation == "help":
             return self._show_help()
         elif operation == "status":
@@ -321,7 +387,7 @@ Batch-Tools:
             return True, f"[DRY-RUN] Wuerde Steuerjahr {jahr} erstellen"
         
         # User-Parameter
-        user = self._get_arg(args, "--user") or "default"
+        user = self._get_arg(args, "--user") or self.username
         
         # Steuer-Kategorien (Hauptordner)
         (jahr_dir / "Außergewöhnliche Belastungen").mkdir(parents=True, exist_ok=True)

@@ -417,3 +417,114 @@ class TestAboPatterns:
         handler, _, _ = abo_env
         ok, msg = handler.handle("patterns", [])
         assert ok is True
+
+
+class TestAboScannerRegression:
+    """Regressionstests gegen Einzelkauf-Fehlalarme und harten 'user'-Default (T-20261224-834014627)."""
+
+    @staticmethod
+    def _create_steuer_tables(db_path):
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS steuer_profile (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                name TEXT,
+                aktiv INTEGER DEFAULT 1
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS steuer_posten (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                steuerjahr INTEGER NOT NULL,
+                rechnungssteller TEXT,
+                brutto REAL,
+                datum TEXT
+            )
+        """)
+        conn.commit()
+        conn.close()
+
+    @staticmethod
+    def _insert_rows(db_path, username, steuerjahr, vendor, entries):
+        conn = sqlite3.connect(str(db_path))
+        conn.executemany(
+            "INSERT INTO steuer_posten (username, steuerjahr, rechnungssteller, brutto, datum) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [(username, steuerjahr, vendor, amount, date) for amount, date in entries],
+        )
+        conn.commit()
+        conn.close()
+
+    def test_scan_rejects_single_purchase_clusters_and_detects_real_abos(self, abo_env, monkeypatch):
+        monkeypatch.delenv("BACH_USERNAME", raising=False)
+        handler, _, db_path = abo_env
+        self._create_steuer_tables(db_path)
+
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("INSERT INTO steuer_profile (username, name, aktiv) VALUES ('alex', 'Alex', 1)")
+        conn.execute(
+            "INSERT INTO abo_patterns (pattern, anbieter, kategorie) VALUES ('google workspace', 'Google Workspace', 'Cloud')"
+        )
+        conn.commit()
+        conn.close()
+
+        # 1) 12 Einzelkaeufe beim selben Haendler mit schwankenden Betraegen (monatlich verteilt)
+        amazon_orders = [
+            (amt, f"2025-{m:02d}-10")
+            for m, amt in enumerate([8.99, 49.00, 14.50, 129.99, 19.95, 34.20, 7.50, 88.00, 22.10, 61.40, 11.99, 45.00], 1)
+        ]
+        self._insert_rows(db_path, "alex", 2025, "Amazon", amazon_orders)
+
+        # 2) Gehaeufte Einzelkaeufe mit identischem Preis an aufeinanderfolgenden Tagen
+        temu_burst = [
+            (19.99, "2025-03-01"),
+            (19.99, "2025-03-01"),
+            (19.99, "2025-03-03"),
+            (19.99, "2025-03-05"),
+        ]
+        self._insert_rows(db_path, "alex", 2025, "Temu", temu_burst)
+
+        # 3) 2 identische Einzelkaeufe mit 3 Tagen Abstand
+        otto_two = [(29.90, "2025-06-01"), (29.90, "2025-06-04")]
+        self._insert_rows(db_path, "alex", 2025, "Otto", otto_two)
+
+        # 4) Pattern-Match, aber stark schwankende/unregelmaessige Rechnungen
+        gw_mixed = [
+            (12.00, "2025-01-01"),
+            (180.00, "2025-01-04"),
+            (12.00, "2025-02-15"),
+            (95.00, "2025-06-20"),
+            (12.00, "2025-06-21"),
+            (250.00, "2025-09-10"),
+        ]
+        self._insert_rows(db_path, "alex", 2025, "Google Workspace", gw_mixed)
+
+        # 5) Echtes Monatsabo mit kleiner Preisanpassung (ohne Pattern)
+        real_monthly = [
+            (12.99, f"2025-{m:02d}-01") if m < 12 else (13.99, "2025-12-01")
+            for m in range(1, 13)
+        ]
+        self._insert_rows(db_path, "alex", 2025, "RealCloud GmbH", real_monthly)
+
+        # 6) Echtes Quartalsabo (konstanter Betrag alle ~90 Tage)
+        real_quarterly = [
+            (49.00, "2025-01-15"),
+            (49.00, "2025-04-15"),
+            (49.00, "2025-07-15"),
+            (49.00, "2025-10-15"),
+        ]
+        self._insert_rows(db_path, "alex", 2025, "QuartalTool AG", real_quarterly)
+
+        # Scanner laeuft direkt ueber die Repo-Tools; base_path auf SYSTEM_ROOT setzen
+        handler.base_path = SYSTEM_ROOT
+        assert handler.username == "alex"
+        ok, msg = handler.handle("scan", ["--jahr", "2025"])
+        assert ok is True, msg
+
+        conn = sqlite3.connect(str(db_path))
+        detected = {row[0] for row in conn.execute("SELECT anbieter FROM abo_subscriptions").fetchall()}
+        conn.close()
+
+        assert detected == {"RealCloud GmbH", "QuartalTool AG"}

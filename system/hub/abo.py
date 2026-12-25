@@ -27,6 +27,7 @@ from ._services.alltag_import import (
 
 
 from hub._services.ocean_stack_bridge import deprecated_legacy_bach
+from hub.steuer import resolve_steuer_username
 
 
 def _norm(text) -> str:
@@ -48,7 +49,17 @@ class AboHandler(BaseHandler):
         self.data_dir = base_path / "data"
         self.user_db = self._canonical_db  # Unified DB seit v1.1.84
         self.patterns_file = base_path / "tools" / "abo" / "abo_patterns.json"
-        self.username = "user"  # Default
+        self._username_override = None
+
+    @property
+    def username(self) -> str:
+        if self._username_override is not None and str(self._username_override).strip():
+            return str(self._username_override).strip()
+        return resolve_steuer_username(self.user_db)
+
+    @username.setter
+    def username(self, value: str) -> None:
+        self._username_override = value
 
     @property
     def profile_name(self) -> str:
@@ -435,7 +446,9 @@ class AboHandler(BaseHandler):
             from abo_scanner import AboScanner
 
             scanner = AboScanner(self.user_db)
-            result = scanner.scan(self.username, steuerjahr, dry_run=dry_run)
+            user_arg = self._arg_value(args, "--user")
+            resolved_user = resolve_steuer_username(self.user_db, explicit=user_arg or self._username_override)
+            result = scanner.scan(resolved_user, steuerjahr, dry_run=dry_run)
 
             output = [
                 f"=== ABO-SCAN Steuerjahr {steuerjahr} ===",

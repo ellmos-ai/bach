@@ -16,7 +16,7 @@ from datetime import datetime
 BACH_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(BACH_ROOT))
 
-from hub.steuer import SteuerHandler
+from hub.steuer import SteuerHandler, resolve_steuer_username
 
 SCHEMA_SQL = (BACH_ROOT / "data" / "schema" / "schema_steuer.sql").read_text(encoding="utf-8")
 
@@ -762,3 +762,101 @@ class TestEnsureActiveYear:
         ok, year = handler._ensure_active_year("2023")
         assert ok
         assert year == "2024"
+
+
+# ================================================================
+# USERNAME RESOLUTION (T-20261224-834014627)
+# ================================================================
+
+class TestUsernameResolution:
+    @staticmethod
+    def _make_env(tmp_path, profiles):
+        system_dir = tmp_path / "system"
+        system_dir.mkdir(exist_ok=True)
+        steuer_dir = tmp_path / "user" / "steuer"
+        (steuer_dir / "profile").mkdir(parents=True, exist_ok=True)
+        (steuer_dir / "watch").mkdir(parents=True, exist_ok=True)
+        db_path = tmp_path / "bach.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(SCHEMA_SQL)
+        for username, aktiv in profiles:
+            conn.execute(
+                "INSERT INTO steuer_profile (username, name, aktiv) VALUES (?, ?, ?)",
+                (username, username.title(), aktiv),
+            )
+        conn.commit()
+        conn.close()
+        h = SteuerHandler(system_dir)
+        h.db_path = db_path
+        h.steuer_dir = steuer_dir
+        h.profile_dir = steuer_dir / "profile"
+        h.watch_dir = steuer_dir / "watch"
+        return h, db_path
+
+    def test_single_active_profile_used_instead_of_hardcoded_user(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("BACH_USERNAME", raising=False)
+        h, db_path = self._make_env(tmp_path, [("alex", 1)])
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "INSERT INTO steuer_dokumente (id, username, steuerjahr, dateiname, status) "
+            "VALUES (1, 'alex', 2025, 'Beleg_2025.pdf', 'ERFASST')"
+        )
+        conn.execute(
+            "INSERT INTO steuer_posten "
+            "(username, steuerjahr, dokument_id, postennr, bezeichnung, datum, brutto, netto, "
+            "liste, anteil, absetzbar_brutto, absetzbar_netto, rechnungssteller, dateiname) "
+            "VALUES ('alex', 2025, 1, 1, 'Fachbuch Test', '2025-05-01', 49.90, 41.93, "
+            "'WERBUNGSKOSTEN', 1.0, 49.90, 41.93, 'Verlag', 'Beleg_2025.pdf')"
+        )
+        conn.commit()
+        conn.close()
+
+        assert h.username == "alex"
+        ok, msg = h.handle("posten", ["list"])
+        assert ok is True
+        assert "Fachbuch Test" in msg
+
+    def test_inactive_profile_ignored(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("BACH_USERNAME", raising=False)
+        _, db_path = self._make_env(tmp_path, [("old_user", 0), ("alex", 1)])
+        assert resolve_steuer_username(db_path) == "alex"
+
+    def test_multiple_active_profiles_fall_back_to_user(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("BACH_USERNAME", raising=False)
+        _, db_path = self._make_env(tmp_path, [("alice", 1), ("bob", 1)])
+        assert resolve_steuer_username(db_path) == "user"
+
+    def test_no_profile_falls_back_to_user(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("BACH_USERNAME", raising=False)
+        _, db_path = self._make_env(tmp_path, [])
+        assert resolve_steuer_username(db_path) == "user"
+
+    def test_explicit_user_flag_and_env_override_profile(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("BACH_USERNAME", raising=False)
+        h, db_path = self._make_env(tmp_path, [("alex", 1)])
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "INSERT INTO steuer_profile (username, name, aktiv) VALUES ('other', 'Other', 0)"
+        )
+        conn.execute(
+            "INSERT INTO steuer_dokumente (id, username, steuerjahr, dateiname, status) "
+            "VALUES (1, 'other', 2025, 'Other.pdf', 'ERFASST')"
+        )
+        conn.execute(
+            "INSERT INTO steuer_posten "
+            "(username, steuerjahr, dokument_id, postennr, bezeichnung, datum, brutto, netto, "
+            "liste, anteil, absetzbar_brutto, absetzbar_netto, rechnungssteller, dateiname) "
+            "VALUES ('other', 2025, 1, 1, 'Sonderposten', '2025-05-01', 12.00, 10.08, "
+            "'WERBUNGSKOSTEN', 1.0, 12.00, 10.08, 'Shop', 'Other.pdf')"
+        )
+        conn.commit()
+        conn.close()
+
+        ok, msg = h.handle("posten", ["list", "--user", "other"])
+        assert ok is True
+        assert "Sonderposten" in msg
+        assert h.username == "alex"
+
+        monkeypatch.setenv("BACH_USERNAME", "envuser")
+        assert resolve_steuer_username(db_path) == "envuser"
+        assert resolve_steuer_username(db_path, explicit="manual") == "manual"
