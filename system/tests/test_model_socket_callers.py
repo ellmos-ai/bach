@@ -595,3 +595,192 @@ def test_startup_recovery_keeps_pending_pauses_visible(native_caller, monkeypatc
     output = capsys.readouterr().out
     assert "Recovery ausstehend" in output
     assert "kein Crash-Recovery" not in output
+
+
+def test_telegram_handle_message_warms_cold_connector_model_before_process(native_caller, monkeypatch):
+    from hub import compute_lock
+    from hub._services.chat import buddha_cold_start as cold, local_resource_reserve as reserve
+
+    control, runtime, backend, _ = native_caller
+    config = slots.load_slots_config()
+    config["slots"]["buddha_connector"].pop("enabled", None)
+    slots.save_slots_config(config)
+    migrate()
+
+    resident = {"value": False}
+    events = []
+
+    async def cold_aware_probe(_backend, model):
+        if resident["value"]:
+            return _reserve_receipt("ready", admitted=True, enforced=True, model=model)
+        return _reserve_receipt("waiting_memory_reserve", admitted=False, retryable=True, model=model)
+
+    async def fake_cold_probe(_backend, model, *, chat_id, slot_reader):
+        slot = slot_reader()
+        assert slot["id"] == "buddha_connector"
+        assert chat_id == "595767047"
+        events.append("probe_cold")
+        return {
+            "state": "ready",
+            "admitted": True,
+            "capacity_basis": "cold_start_monitored",
+            "cold_start": {"enabled": True, "max_load_seconds": 30},
+            "model": model,
+        }
+
+    async def fake_warm(_backend, model, *, chat_id, slot_reader, deadline=None, **_kwargs):
+        assert slot_reader()["id"] == "buddha_connector"
+        assert chat_id == "595767047"
+        assert deadline is not None
+        events.append("warm")
+        resident["value"] = True
+        return {"state": "loaded", "_deadline": deadline}
+
+    async def fake_process(prompt, chat_id, **_kwargs):
+        assert resident["value"] is True
+        assert prompt == "Hi bist du erreichbar Buddha ?"
+        assert chat_id == "595767047"
+        events.append("process")
+        return "Ja, bin da."
+
+    monkeypatch.setattr(reserve, "probe", cold_aware_probe)
+    monkeypatch.setattr(runtime, "probe_chat_cold_start", fake_cold_probe, raising=False)
+    monkeypatch.setattr(runtime, "warm_chat_ollama_model", fake_warm, raising=False)
+    monkeypatch.setattr(runtime, "process", fake_process)
+    monkeypatch.setattr(compute_lock, "get_fackel_preference", lambda **_kw: "ollama")
+    monkeypatch.setattr(cold, "_COOLDOWN", {"until": 0.0})
+    monkeypatch.setattr(control, "_owner_check", lambda _update: True)
+    monkeypatch.setattr(control, "_compute_lock_enabled", lambda *_args: False)
+    monkeypatch.setattr(control, "_keep_typing", AsyncMock())
+    monkeypatch.setattr(control, "_pending_actions", {})
+
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=595767047),
+        message=SimpleNamespace(text="Hi bist du erreichbar Buddha ?", reply_text=AsyncMock()),
+    )
+    asyncio.run(control.handle_message(update, object()))
+
+    assert events == ["probe_cold", "warm", "process"]
+    update.message.reply_text.assert_awaited_once_with("Ja, bin da.")
+
+
+def test_telegram_handle_message_fails_fast_when_cold_start_unavailable(native_caller, monkeypatch):
+    from hub._services.chat import local_resource_reserve as reserve
+
+    control, runtime, _backend, _ = native_caller
+    migrate()
+
+    async def blocked_probe(_backend, model):
+        return _reserve_receipt("waiting_memory_reserve", admitted=False, retryable=True, model=model)
+
+    process = AsyncMock()
+    warm = AsyncMock(side_effect=AssertionError("warmup must not run when cold start is denied"))
+    monkeypatch.setattr(reserve, "probe", blocked_probe)
+    monkeypatch.setattr(runtime, "probe_chat_cold_start", AsyncMock(return_value={
+        "state": "waiting_memory_reserve", "admitted": False}), raising=False)
+    monkeypatch.setattr(runtime, "warm_chat_ollama_model", warm, raising=False)
+    monkeypatch.setattr(runtime, "process", process)
+    monkeypatch.setattr(control, "_owner_check", lambda _update: True)
+    monkeypatch.setattr(control, "_compute_lock_enabled", lambda *_args: False)
+    monkeypatch.setattr(control, "_keep_typing", AsyncMock())
+    monkeypatch.setattr(control, "_pending_actions", {})
+
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=595767047),
+        message=SimpleNamespace(text="Hi Buddha", reply_text=AsyncMock()),
+    )
+    asyncio.run(control.handle_message(update, object()))
+
+    process.assert_not_awaited()
+    warm.assert_not_called()
+    assert "Speicherreserve" in update.message.reply_text.await_args.args[0]
+
+
+def test_telegram_handle_message_resumes_auto_paused_compute_jobs_if_warmup_fails(native_caller, monkeypatch):
+    from hub._services.chat import local_resource_reserve as reserve
+
+    control, runtime, _backend, _ = native_caller
+    migrate()
+
+    async def blocked_probe(_backend, model):
+        return _reserve_receipt("waiting_memory_reserve", admitted=False, retryable=True, model=model)
+
+    process = AsyncMock()
+    resumed_calls = []
+    monkeypatch.setattr(reserve, "probe", blocked_probe)
+    monkeypatch.setattr(runtime, "probe_chat_cold_start", AsyncMock(return_value={
+        "state": "ready", "admitted": True, "capacity_basis": "cold_start_monitored",
+        "cold_start": {"enabled": True, "max_load_seconds": 30}}), raising=False)
+    monkeypatch.setattr(runtime, "warm_chat_ollama_model",
+                        AsyncMock(return_value={"state": "cold_start_aborted"}), raising=False)
+    monkeypatch.setattr(runtime, "process", process)
+    monkeypatch.setattr(control, "_owner_check", lambda _update: True)
+    monkeypatch.setattr(control, "_compute_lock_enabled", lambda *_args: True)
+    monkeypatch.setattr(control, "check_compute_active", lambda **_kw: (True, {"active_compute_jobs": [{"pid": 101}]}))
+    monkeypatch.setattr(control, "get_fackel_preference", lambda: "ollama")
+    monkeypatch.setattr(control, "pause_compute_jobs", lambda _status: [101])
+    monkeypatch.setattr(control, "resume_compute_jobs", lambda pids: resumed_calls.append(list(pids)) or list(pids))
+    monkeypatch.setattr(control, "has_pending_compute_pauses", lambda: False)
+    monkeypatch.setattr(control, "write_session_flag", lambda *_a, **_kw: None)
+    monkeypatch.setattr(control, "set_inferenz_active", lambda *_a, **_kw: None)
+    monkeypatch.setattr(control, "_keep_typing", AsyncMock())
+    monkeypatch.setattr(control, "_pending_actions", {})
+
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=595767047),
+        message=SimpleNamespace(text="Hi Buddha", reply_text=AsyncMock()),
+    )
+    asyncio.run(control.handle_message(update, object()))
+
+    process.assert_not_awaited()
+    assert resumed_calls == [[101]]
+    replies = [call.args[0] for call in update.message.reply_text.await_args_list]
+    assert any("nicht sicher laden" in msg for msg in replies)
+    assert any("Bestätigt fortgesetzt: 1 Compute-Jobs" in msg for msg in replies)
+
+
+def test_telegram_handle_message_aborts_if_binding_changed_during_warmup(native_caller, monkeypatch):
+    from hub._services.chat import local_resource_reserve as reserve
+
+    control, runtime, backend, _ = native_caller
+    migrate()
+
+    resident = {"value": False}
+
+    async def probe(_backend, model):
+        if resident["value"]:
+            return _reserve_receipt("ready", admitted=True, enforced=True, model=model)
+        return _reserve_receipt("waiting_memory_reserve", admitted=False, retryable=True, model=model)
+
+    async def warm(_backend, model, **_kwargs):
+        resident["value"] = True
+        return {"state": "loaded"}
+
+    orig_snapshot = control._snapshot_chat_backend
+
+    def mutated_snapshot(chat_id, **kwargs):
+        if kwargs.get("read_only"):
+            return backend, "other:model"
+        return orig_snapshot(chat_id, **kwargs)
+
+    process = AsyncMock()
+    monkeypatch.setattr(reserve, "probe", probe)
+    monkeypatch.setattr(runtime, "probe_chat_cold_start", AsyncMock(return_value={
+        "state": "ready", "admitted": True, "capacity_basis": "cold_start_monitored",
+        "cold_start": {"enabled": True, "max_load_seconds": 30}}), raising=False)
+    monkeypatch.setattr(runtime, "warm_chat_ollama_model", warm, raising=False)
+    monkeypatch.setattr(control, "_snapshot_chat_backend", mutated_snapshot)
+    monkeypatch.setattr(runtime, "process", process)
+    monkeypatch.setattr(control, "_owner_check", lambda _update: True)
+    monkeypatch.setattr(control, "_compute_lock_enabled", lambda *_args: False)
+    monkeypatch.setattr(control, "_keep_typing", AsyncMock())
+    monkeypatch.setattr(control, "_pending_actions", {})
+
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=595767047),
+        message=SimpleNamespace(text="Hi Buddha", reply_text=AsyncMock()),
+    )
+    asyncio.run(control.handle_message(update, object()))
+
+    process.assert_not_awaited()
+    assert "Modellbindung hat sich beim Laden geändert" in update.message.reply_text.await_args.args[0]
