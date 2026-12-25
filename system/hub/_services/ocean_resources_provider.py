@@ -12,7 +12,8 @@ import sys
 from importlib import metadata, util
 from pathlib import Path
 from threading import RLock
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from . import repo_names
 
@@ -88,7 +89,7 @@ def _load_verified(names):
         if direct.get("dir_info", {}).get("editable") is True:
             if url.scheme != "file" or url.netloc not in {"", "localhost"} or url.query or url.fragment:
                 raise PipelineProviderUnavailable("resource_provider_provenance_mismatch")
-            root = Path(unquote(url.path))
+            root = Path(url2pathname(url.path))
             if not root.is_absolute() or root.resolve() != root:
                 raise PipelineProviderUnavailable("resource_provider_provenance_mismatch")
             if _git(root, "remote", "get-url", "origin").removesuffix(".git") not in _SOURCES:
@@ -103,7 +104,7 @@ def _load_verified(names):
                 raise PipelineProviderUnavailable("resource_provider_provenance_mismatch")
             root = Path(dist.locate_file("ocean_resources/__init__.py")).resolve().parents[1]
         package = root / "ocean_resources"
-        actual = {str(p.relative_to(root)): p for p in package.rglob("*")
+        actual = {p.relative_to(root).as_posix(): p for p in package.rglob("*")
                   if p.is_file() and p.suffix in {".py", ".json"}}
         if set(actual) != set(expected["files"]):
             raise PipelineProviderUnavailable("resource_provider_content_mismatch")
