@@ -3,6 +3,7 @@ from functools import partial
 from hashlib import sha256
 import importlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -37,7 +38,17 @@ def core_file(tmp_path, monkeypatch):
 
 @pytest.fixture
 def core_repository(tmp_path, monkeypatch):
+    from hub._services.chat import worker_write_guard
     from hub._services.chat.worker_repo_registry import ENROLLED_SCHEMA, registry_path, source_clone_path
+
+    native_git_env = worker_write_guard._scope_git_env
+
+    def isolated_test_git_env():
+        env = native_git_env()
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        return env
+
+    monkeypatch.setattr(worker_write_guard, "_scope_git_env", isolated_test_git_env)
 
     root = tmp_path.resolve()
     home = root / "home"
@@ -57,7 +68,7 @@ def core_repository(tmp_path, monkeypatch):
     _git(["config", "user.name", "Core Fixture"], source)
     _git(["config", "user.email", "core-fixture@example.invalid"], source)
     _git(["remote", "add", "origin", TEST_ORIGIN], source)
-    (source / "README.md").write_text("Synthetic Core task source\n", encoding="utf-8")
+    (source / "README.md").write_text("Synthetic Core task source\n", encoding="utf-8", newline="\n")
     _git(["add", "README.md"], source)
     _git(["-c", "commit.gpgsign=false", "commit", "-m", "Synthetic Core task source"], source)
     source_sha = _git(["rev-parse", "HEAD"], source).stdout.strip()
@@ -238,7 +249,15 @@ def test_core_worker_acquires_exact_bound_tasks_and_advances(
 
         def is_alive(self):
             return getattr(self, "active", False)
-    monkeypatch.setattr(control.threading, "Thread", SynchronousThread)
+    real_threading = control.threading
+
+    class _ThreadingProxy:
+        Thread = SynchronousThread
+
+        def __getattr__(self, name):
+            return getattr(real_threading, name)
+
+    monkeypatch.setattr(control, "threading", _ThreadingProxy())
     version = slots_config.always_on_startup_snapshot(core_file)["configuration_version"]
     rejected, status = control.start_worker_execution(
         CORE, start_request_id="1" * 32, expected_configuration_version="0" * 64)
