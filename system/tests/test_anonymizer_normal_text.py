@@ -1065,3 +1065,44 @@ def test_genitive_comes_back_exactly(old, cover, text):
 
     masked, _count = _apply_replacements(text, [(old, cover)])
     assert old not in masked and _apply_replacements(masked, [(cover, old)])[0] == text
+
+
+@pytest.mark.parametrize("text, gone", [
+    ("Er wohnt im Birkenring 12 Hinterhaus.", ["Birkenring"]),
+    ("Anschrift: Birkenring 12 Hinterhaus, 79541 Lörrach", ["Birkenring", "79541", "Lörrach"]),
+    ("Birkenring 12 Hinterhaus 2. OG links, 79541 Lörrach", ["Birkenring", "79541", "Lörrach"]),
+    ("Birkenstraße 12, Hinterhaus, 79541 Lörrach", ["Birkenstraße", "79541", "Lörrach"]),
+])
+def test_house_part_does_not_hide_the_address(direct, text, gone):
+    masked, restored, _ = direct(text)
+    assert not [value for value in gone if value in masked], masked
+    assert restored == text
+
+
+@pytest.mark.parametrize("text", [
+    "Sportplatz 2 Runden gelaufen.", "Sportplatz 2 Hausaufgaben erledigt.", "Arbeitsplatz 3 Haus 2 ist frei.",
+    "Lernfeld 4 Eingangstest", "Im Spielfeld 2 Tore geschossen.",
+])
+def test_counted_place_words_stay(direct, text):
+    assert direct(text)[0] == text
+
+
+@pytest.mark.parametrize("text", [
+    "Kontakt: Mareike Sonntag, Lindenweg 4, Tel. 07621 123456, Schulbegleitung Integrationskraft Gruppe Vormittag",
+    "Mareike Sonntag, Lindenweg 4, 79541 Lörrach, Tel. 07621 123456, erreichbar montags mittwochs freitags vormittags",
+    "Ansprechpartnerin Mareike Sonntag, Lindenweg 4, Tel. 07621 123456, Diagnose Autismus, Therapie Logopädie",
+    "Tel. 07621 123456, Petra von Sonntag, Bereichsleitung, Frühförderung, Beratung, Diagnostik",
+])
+def test_name_in_a_contact_line_with_other_content_is_replaced(direct, text):
+    """Die Namenserkennung meldet hier nichts, die Zeile wird wegen des Inhalts nicht als Ganzes ersetzt."""
+    masked, restored, _ = direct(text)
+    assert "Mareike" not in masked and "Petra" not in masked and "Sonntag" not in masked
+    assert text.rsplit(", ", 1)[1] in masked
+    assert restored == text
+
+
+def test_content_in_a_contact_line_is_no_name(direct):
+    text = "Diagnose Autismus, Tel. 07621 123456, Medikation Risperidon, Therapie Logopädie, Gruppe Vormittag"
+    masked, restored, _ = direct(text)
+    assert masked.startswith("Diagnose Autismus, ") and masked.endswith(text.split(", ", 2)[2])
+    assert restored == text
