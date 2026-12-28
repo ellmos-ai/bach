@@ -44,6 +44,7 @@ Erstellt: 2026-01-27
 """
 
 import itertools
+import io
 import json
 import os
 import re
@@ -1385,14 +1386,19 @@ def _contextual_sensitive_values(text: str, whitelist: Iterable[str] = ()) -> Di
 # HINWEIS: Deckt NICHT den Fall zweier direkt aneinandergereihter PLZ/Ort-Angaben
 # in einer Zelle ab (OCR-Artefakt bei zusammengefuehrten Tabellenspalten) --
 # dort bleibt nur die erste Ort-Angabe erfasst, siehe workflow_foerderbericht.md.
+# "Birkenring 12 Hinterhaus, 79541 Lörrach": gehört zur Anschrift, anders als "Sportplatz 2 Runden".
+_HOUSE_PART = (
+    r'(?:(?:hinter|vorder|seiten|garten|neben|quer|rück)(?:haus|gebäude|flügel|eingang)|(?:erd|ober|unter|dach)geschoss|'
+    r'souterrain|aufgang|eingang|wohnung|whg\.?|haus|(?:\d{1,2}\.[ \t]*)?(?:og|ug|eg|dg|stock|etage))(?![\wäöüß])'
+)
 STREET_PATTERN = re.compile(
     r'(?<!\w)(?:'
     # Hausnummer + opt. Zusatz; "Musterstr. 12 statt" endet nach der 12. "Sportplatz 2 Runden" und
     # "Radweg 3 km" sind keine Anschriften, "str.", "straße", "gasse" und "allee" sind eindeutig.
     r'[A-ZÄÖÜ][a-zäöüß]{0,59}(?:(?:str\.|stra(?:ß|ss)e|gasse|allee)[ \t]*\d{1,4}(?:[ \t]?[a-z](?![a-zäöüß]))?(?![\da-zäöüß])|'
     r'(?:weg|platz|ring|damm|ufer|berg|tal|hof|feld|wiese|grund|rain|steig|pfad)[ \t]*'
-    r'\d{1,4}(?:[ \t]?[a-z](?![a-zäöüß]))?(?![\da-zäöüß])(?![ \t]*(?:(?:km|mal|min|x)\b|(?-i:[A-ZÄÖÜ][a-zäöüß]))))'
-    r'(?:[ \t]*,[ \t]*\d{5}[ \t]+[A-ZÄÖÜ][a-zäöüß]+(?:[ \t\-](?-i:[A-ZÄÖÜ])[a-zäöüß]+)?)?'  # optional ", PLZ Ort"
+    r'\d{1,4}(?:[ \t]?[a-z](?![a-zäöüß]))?(?![\da-zäöüß])(?![ \t]*(?:(?:km|mal|min|x)\b|(?!' + _HOUSE_PART + r')(?-i:[A-ZÄÖÜ][a-zäöüß]))))'
+    r'(?:(?:[ \t]*,?[ \t]*' + _HOUSE_PART + r'(?:[ \t]+(?:links|rechts|mitte|\d{1,3}|[a-z])(?![\wäöüß]))?){0,3}[ \t]*,[ \t]*\d{5}[ \t]+[A-ZÄÖÜ][a-zäöüß]+(?:[ \t\-](?-i:[A-ZÄÖÜ])[a-zäöüß]+)?)?'  # optional ", PLZ Ort"
     r')',
     re.IGNORECASE
 )
@@ -1505,6 +1511,42 @@ TABLE_ROW_NAME_PATTERN = re.compile(
     r'^([A-ZÄÖÜ][a-zäöüß]+(?:[\s\-][A-ZÄÖÜ][a-zäöüß]+){1,3})\s*[|\t]',
     re.MULTILINE
 )
+
+_CONTACT_PERSON_LABEL = re.compile(
+    r"(?i)^(?:(?:notfall)?kontakt(?:person)?|ansprechpartner(?:in)?|ansprechperson|bezugsperson|name|(?:kindes)?(?:mutter|vater)|"
+    r"eltern(?:teil)?|sorgeberechtigte[rn]?|betreuer(?:in)?|leitung)(?![\wäöüß])[ \t]*:?[ \t]*"
+)
+_FULL_NAME = re.compile(
+    r"[A-ZÄÖÜ][a-zäöüß]+(?:-[A-ZÄÖÜ][a-zäöüß]+)?"
+    r"(?:[ \t]+(?:(?:von|van|der|den|de|zu|zur|zum|da|di|del|al|el|la|le)[ \t]+){0,2}[A-ZÄÖÜ][a-zäöüß]+(?:-[A-ZÄÖÜ][a-zäöüß]+)?){1,3}"
+)
+
+
+def _contact_line_names(text: str) -> List[str]:
+    """Vor- und Nachname in einer Kontaktzeile, auch wenn die Namenserkennung sie übersieht.
+
+    "Kontakt: Mareike Sonntag, Lindenweg 4, Tel. ..., Schulbegleitung ...": Steht viel Inhalt daneben, wird nicht die
+    ganze Zeile ersetzt, und der Name bliebe stehen. Gesucht wird nur hinter einer Beschriftung, im ersten Feld der
+    Zeile oder mit bekanntem Vornamen; "Tel. ..., Diagnose Autismus" bleibt.
+    """
+    names: List[str] = []
+    for line in text.splitlines():
+        if not (PHONE_PATTERN.search(line) or EMAIL_PATTERN.search(line) or _labeled_phones(line)
+                or _find_street_addresses(line)):
+            continue
+        for index, field in enumerate(re.split(r"[,;]", line)):
+            field = field.strip()
+            value = _CONTACT_PERSON_LABEL.sub("", field)
+            if not _FULL_NAME.fullmatch(value) or _find_street_addresses(value):
+                continue
+            words = value.split()
+            # "Diagnose Autismus", "Praxis Ergotherapie" sind keine Namen, "Mareike Sonntag" schon.
+            common = any(_is_common_german_word(word, text) and word.casefold() not in _CALENDAR_WORDS for word in words)
+            if (words[0].casefold() in DEUTSCHE_VORNAMEN_M | DEUTSCHE_VORNAMEN_W
+                    or (index == 0 or value != field) and not common):
+                _append_unique(names, value)
+    return names
+
 
 # Private E-Mail-Domains (nicht-berufliche)
 _PRIVATE_EMAIL_DOMAINS = {
@@ -2676,6 +2718,11 @@ _PHONE_LABEL = re.compile(r"(?i)(?:(?<![^\W\d_])(?:tel|mobil)|telefon|telefax|fa
                           r"(?:nummern?|nr|n|liste)?(?![^\W\d_])")
 
 
+def _load_workbook(path: Path):
+    """Aus dem Speicher laden: openpyxl hält die Datei sonst offen, und Windows löscht eine abgewiesene Ausgabe nicht."""
+    return openpyxl.load_workbook(io.BytesIO(path.read_bytes()), data_only=False)
+
+
 def _numeric_phones(sheet) -> Dict[str, str]:
     """
     {"B2": "0746112345"}: Telefonnummern, die Excel als Zahl 746112345 gespeichert hat.
@@ -2864,6 +2911,10 @@ class DocumentAnonymizer:
             if cleaned and cleaned not in found["table_row_names"]:
                 if not any(pattern.fullmatch(cleaned) for pattern in _whitelist_patterns(allowed)):
                     found["table_row_names"].append(cleaned)
+
+        for name in _contact_line_names(text):
+            if not any(pattern.fullmatch(name) for pattern in _whitelist_patterns(allowed)):
+                _append_unique(found["table_row_names"], name)
 
         # Generische Personennamen-Erkennung (spaCy NER, DE+EN) -- Hauptmechanismus
         # fuer unbekannte Drittpersonen; faengt auch Namen und Schreibvarianten,
@@ -3254,7 +3305,7 @@ class DocumentAnonymizer:
                     raise RuntimeError("openpyxl ist nicht verfügbar")
                 # Read formula source as well as ordinary cells. Cached formula
                 # results may be missing or stale and can hide embedded PII.
-                wb = openpyxl.load_workbook(str(path), data_only=False)
+                wb = _load_workbook(path)
                 extracted_lines = []
                 for sheet in wb.worksheets:
                     extracted_lines.append(sheet.title)
@@ -3941,7 +3992,7 @@ class DocumentAnonymizer:
             return False, 0
 
         try:
-            wb = openpyxl.load_workbook(str(path))
+            wb = _load_workbook(path)
         except Exception:
             return False, 0
 
