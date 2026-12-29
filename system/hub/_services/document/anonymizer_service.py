@@ -58,7 +58,7 @@ from functools import lru_cache
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import unquote_plus
+from urllib.parse import unquote, unquote_plus
 
 # AES-Verschluesselung
 try:
@@ -173,6 +173,8 @@ class AnonymProfile:
     # Ephemeral identities from the pre-scan. These are used only by the
     # strict output gate and are deliberately not persisted in the key file.
     identity_terms: List[str] = field(default_factory=list)
+    word_names: List[str] = field(default_factory=list)  # wortgleiche Teilnamen, nur als Name ersetzen
+    skipped_officials: int = 0  # von der Titel-Ausnahme uebersprungene Eintraege; nur beim Anlegen gesetzt
 
 
 @dataclass
@@ -183,6 +185,7 @@ class AnonymResult:
     skipped_files: int = 0
     errors: List[str] = field(default_factory=list)
     replacements_total: int = 0
+    removed_images: int = 0  # entfernte eingebettete Bilder (Logo, Signatur)
 
 
 @dataclass
@@ -592,6 +595,63 @@ def map_extra_name_words(names: Dict[str, str], words: Iterable[str], excluded_n
         names.setdefault(word.upper(), fake.upper())
 
 
+def add_person_parts(names: Dict[str, str], name: str, fake: str, skip: Iterable[str] = ()) -> List[str]:
+    """Vor- und Nachname einer weiteren Person einzeln zuordnen.
+
+    Liefert die uebrigen Bestandteile (weitere Vornamen, vordere Nachnamensteile, Haelften von Doppelnamen),
+    die ueber map_extra_name_words einen eigenen Tarnnamen bekommen.
+    """
+    words = re.sub(rf"^{_TITLE_CHAIN}", "", name).split()  # Titel sind keine Namen
+    tarn = fake.split()
+    if len(words) < 2 or len(tarn) < 2:
+        return []
+    given, surname = split_full_name(" ".join(words))
+    if given[0].casefold() in NAME_PARTICLES:  # "von Kranewitter": kein Vorname
+        given, surname = [], words
+    # "von Kranewitter" behaelt seinen Zusatz, sonst kaeme "Kranewitter" allein als "von Kranewitter" zurueck.
+    forms = [(w, " ".join([*w.split()[:-1], tarn[-1]])) for w in surname_forms(surname)]
+    for word, part in [*((w, tarn[0]) for w in given[:1]), *forms]:
+        if word not in skip:
+            names.setdefault(word, part)
+            names.setdefault(word.upper(), part.upper())
+    halves = [half for word in words if "-" in word for half in word.split("-") if len(half) > 1]
+    return [word for word in (*given[1:], *surname[:-1], *halves) if word not in skip]
+
+
+# Namen, die auch gewoehnliche Woerter sind. ponytail: feste Liste; fehlt ein Wort, wird der Name ueberall ersetzt.
+_WORD_NAMES = frozenset("""alt april august bach berg braun busch ernst fest fischer frank frei freitag frieden froh
+    am an bauer lange müller neu schneider weber frühling fuchs gross groß gut hahn herbst horn jung juni juli kaiser klein koch könig kraft kurz lang liebe
+    mai mann may montag roth sauer schwarz sommer sonne sonntag stark stein stern vogel weiss weiß winter wolf""".split())
+# Anreden und Titel, auch hintereinander ("Frau Dr. med.", "Dipl.-Psych.").
+_TITLE_START = (r"(?:Frau|Herrn?|Fr\.|Hr\.|Dr\.(?:-Ing\.)?|Prof\.|PD"
+                r"|Dipl\.-[A-ZÄÖÜ][a-zäöü]+\.?(?:-[A-ZÄÖÜa-zäöü]+\.?)?)")
+_TITLE = rf"(?:{_TITLE_START}|(?:med|phil|jur|dent|rer|nat|habil)\.)"
+_TITLE_CHAIN = rf"(?:{_TITLE}\s+)+"
+_PERSON_TITLES = frozenset("frau herr herrn fr hr dr prof pd familie fam med phil jur dent nat habil dr.-ing".split())
+# Nach diesen Woertern ist ein wortgleicher Name das gewoehnliche Wort ("der Bauer", "im Sommer").
+_DETERMINERS = frozenset("""der die das den dem des ein eine einen einem einer eines kein keine keinen keinem im am
+    zum zur beim vom ins ans dieser diese dieses diesen diesem jeder jede jedes jeden jedem sein seine seinen seinem
+    ihr ihre ihren ihrem mein meine meinen meinem unser unsere unseren unserem""".split())
+
+
+def _is_word_name(word: str) -> bool:
+    return len(word) <= 2 or word.casefold() in _WORD_NAMES
+
+
+class _WordName(str):
+    """Suchbegriff, der nicht am Satzanfang und nicht nach einem Artikel als Name zaehlt, ausser nach einer Anrede."""
+
+
+def _names_a_person(match: "re.Match") -> bool:
+    previous = re.search(r"(\S+)[ \t]+$", match.string[max(0, match.start() - 40):match.start()])
+    word = previous.group(1).lstrip("([\"'„“") if previous else ""
+    title = word.casefold().rstrip(".")
+    if title in _PERSON_TITLES or title.startswith("dipl.-"):
+        return True
+    # Im Zweifel ersetzen: mitten im Satz und ohne Artikel davor.
+    return bool(word) and (word[-1].isalpha() or word[-1] in ",)") and title not in _DETERMINERS
+
+
 def _generate_relative_tarnname(name: str, names: Dict[str, str], **options) -> str:
     """Tarnname fuer eine weitere Person des Falls. ``names``: echte -> Tarnnamen, die schon vergeben sind.
 
@@ -792,6 +852,8 @@ def _replace_word_boundary(text: str, old: str, new: str, hold=str) -> Tuple[str
 
     def replace(match):
         nonlocal count
+        if isinstance(old, _WordName) and not _names_a_person(match):
+            return match.group(0)
         if any(start <= match.start() and match.end() <= end for start, end in email_spans):
             return match.group(0)
         count += 1
@@ -1676,8 +1738,8 @@ _NER_COMMON_HEADS = (
 # Anrede/Titel + Name: deterministisch, unabhaengig vom NER-Modell (NER verfehlt
 # Nachnamen, die auch Gattungsbegriffe sind, z. B. "Frau Beispiel").
 _TITLED_NAME_RE = re.compile(
-    r"(?<!\w)(?P<title>Frau|Herr|Fr\.|Hr\.|Dr\.(?:\s+(?:med|rer\.\s*nat|phil|jur|dent)\.)?|Prof\.(?:\s+Dr\.)?)"
-    r"\s+(?P<n1>[A-ZÄÖÜ][a-zäöüß]+(?:-[A-ZÄÖÜ][a-zäöüß]+)?)"
+    rf"(?<!\w)(?P<title>{_TITLE_START}(?:\s+{_TITLE})*)"
+    r"\s+(?!(?:Frau|Herrn?|Dr|Prof|PD|Dipl)\b)(?P<n1>[A-ZÄÖÜ][a-zäöüß]+(?:-[A-ZÄÖÜ][a-zäöüß]+)?)"
     r"(?:[ \t]+(?P<n2>[A-ZÄÖÜ][a-zäöüß]+(?:-[A-ZÄÖÜ][a-zäöüß]+)?))?"
 )
 
@@ -1761,6 +1823,8 @@ def _is_common_german_word(name: str, text: str = "") -> bool:
 def _is_non_person_ner_candidate(name: str, text: str = "") -> bool:
     """Reject law codes and generic German labels even if a model says PERSON."""
     if re.search(r"(?i)(?:§|\bSGB\b|\bBGB\b)", name):
+        return True
+    if re.fullmatch(rf"{_TITLE}(?:\s+{_TITLE})*", name.strip()):
         return True
     if _TITLED_NAME_RE.fullmatch(name.strip()):
         return False  # "Frau Vogel", "Herr Hartung"
@@ -2139,6 +2203,7 @@ def encrypt_key_file(profile: AnonymProfile, output_path: str, password: str) ->
         "tarnname": profile.tarnname,
         "fake_geburtsdatum": profile.fake_geburtsdatum,
         "mappings": profile.mappings,
+        "word_names": profile.word_names,
         "created": profile.created or datetime.now().isoformat(),
         # Task #801: Amtspersonen-Whitelist mitspeichern, damit Decrypt +
         # spaetere Anonymisierungen mit demselben Schluessel sie kennen.
@@ -2201,6 +2266,7 @@ def decrypt_key_file(key_path: str, password: str) -> AnonymProfile:
         created=data.get("created", ""),
         version=data.get("version", 1),
         whitelist=data.get("whitelist", []),
+        word_names=data.get("word_names", []),
     )
 
 
@@ -2254,6 +2320,8 @@ _EML_SENSITIVE_HEADERS = (
     "from", "to", "cc", "bcc", "reply-to", "sender", "subject",
     "resent-from", "resent-to", "resent-cc", "return-path",
 )
+_EML_KEPT_HEADERS = frozenset(_EML_SENSITIVE_HEADERS) | {
+    "date", "mime-version", "content-type", "content-transfer-encoding", "content-disposition"}
 # Header, deren Vorhandensein eine "echte" E-Mail belegt (Fail-closed-Kriterium:
 # unlesbarer Muelleingang duerfe nicht als "erfolgreich anonymisiert" durchgehen)
 _EML_VALIDITY_HEADERS = (
@@ -2271,14 +2339,62 @@ def eml_date(value) -> str:
 _EML_CONTAINERS = ("multipart/mixed", "multipart/alternative", "multipart/related")
 
 
+def _html_readings(markup: str) -> List[str]:
+    """Der sichtbare Text eines HTML-Teils, mit und ohne Wortgrenze an den Tags."""
+    return [html.unescape(re.sub(r"<[^>]+>", gap, markup)) for gap in ("", " ")]
+
+
+def _eml_html_readings(path: Path) -> List[str]:
+    message = _BytesParser(policy=_email_policy.default).parsebytes(path.read_bytes())
+    return [reading for part in message.walk() if part.get_content_type() == "text/html"
+            for reading in _html_readings(part.get_content())]
+
+
+_IMAGE_TAG = re.compile(r"""<(?:img|v:imagedata)\b(?:"[^"]*"|'[^']*'|[^'">])*>""", re.IGNORECASE)
+
+
+def _inline_images(message) -> list:
+    """Eingebettete Bilder (Logo, Signatur): inline oder per cid im HTML eingebunden, nie ein Anhang."""
+    cids = {unquote(cid) for part in message.walk() if part.get_content_type() == "text/html"
+            for cid in re.findall(r"""(?i)cid:([^"'\s>)]+)""", part.get_content())}
+    return [part for part in message.walk()
+            if part is not message and part.get_content_maintype() == "image"
+            and part.get_content_disposition() != "attachment"
+            and (part.get_content_disposition() == "inline" or str(part.get("Content-ID", "")).strip("<> ") in cids)]
+
+
+def _strip_inline_images(path: Path) -> int:
+    """Entfernt eingebettete Bilder samt Verweis, alt-Text und Dateiname; liefert ihre Anzahl."""
+    message = _BytesParser(policy=_email_policy.default).parsebytes(path.read_bytes())
+    images = _inline_images(message)
+    if not images:
+        return 0
+    names = {image.get_filename() for image in images} - {None, ""}
+    for part in message.walk():
+        if part.is_multipart():
+            part.set_payload([child for child in part.get_payload() if child not in images])
+        elif part.get_content_maintype() == "text" and part.get_content_disposition() != "attachment":
+            text = part.get_content()
+            new = _IMAGE_TAG.sub(lambda m: "" if "cid:" in m.group(0).lower() else m.group(0), text)
+            new = re.sub(r"(?i)\[cid:[^\]]*\]", "", new)
+            new = re.sub(r"""(?i)cid:[^"'\s>)\]]+""", "cid:", new)  # die Kennung traegt oft den Dateinamen
+            for name in names:
+                new = new.replace(name, "")
+            if new != text:
+                part.set_content(new, subtype=part.get_content_subtype())
+    path.write_bytes(message.as_bytes(policy=_email_policy.default))
+    return len(images)
+
+
 def _unread_content_reason(path: Path) -> str:
     """Grund, falls die Datei Teile enthaelt, die weder gelesen noch ersetzt werden; sonst ""."""
     suffix = path.suffix.lower()
     try:
         if suffix == ".eml":
             message = _BytesParser(policy=_email_policy.default).parsebytes(path.read_bytes())
+            images = _inline_images(message)  # werden vor dem Lesen entfernt
             for part in message.walk():
-                if part.get_content_type() in _EML_CONTAINERS and part.is_multipart():
+                if (part.get_content_type() in _EML_CONTAINERS and part.is_multipart()) or part in images:
                     continue
                 if (part.get_content_type() not in ("text/plain", "text/html")
                         or part.get_content_disposition() == "attachment" or part.get_filename() is not None):
@@ -2355,6 +2471,8 @@ def _extract_eml_text(filepath: str) -> str:
                 continue
             if isinstance(payload, str):
                 lines.append(payload)
+                if part.get_content_subtype() == "html":
+                    lines.append(_html_readings(payload)[1])
 
     return "\n".join(lines)
 
@@ -2879,6 +2997,8 @@ class DocumentAnonymizer:
         3. Schluessel wird AES-verschluesselt gespeichert
     """
 
+    _removed_images = 0  # je Aufruf von anonymize_file_with_output
+
     def __init__(self):
         self._progress = ProgressInfo()
         self._used_names: set = set()
@@ -3100,10 +3220,9 @@ class DocumentAnonymizer:
                 remainder = name
                 for pattern in known_name_patterns:
                     remainder = pattern.sub(" ", remainder)
+                # Titel samt Punkt entfernen, sonst bleibt "Dr" aus "Frau Dr." als Name uebrig.
                 remainder = re.sub(
-                    r"(?i)\b(?:und|oder|sowie|frau|herr|fr\.|hr\.|dr\.|prof\.)\b",
-                    " ", remainder,
-                )
+                    rf"(?i)(?<![\w-])(?:{_TITLE}|(?:und|oder|sowie|frau|herrn?|dr|prof)\b)", " ", remainder)
                 words = re.findall(r"[A-ZÄÖÜ][a-zäöüß]+(?:-[A-ZÄÖÜ][a-zäöüß]+)?", remainder)
                 words = [word for word in words if not _is_common_german_word(word, remainder)]
                 name = " ".join(words)
@@ -3236,6 +3355,9 @@ class DocumentAnonymizer:
             mappings["names"][real_parts[-1]] = tarn_parts[-1]  # Nachname
 
         # Weitere Namen (nur wenn nicht auf Whitelist und keine Amtsperson)
+        own_keys = set(mappings["names"])
+        extra_words: List[str] = []
+        skipped_officials = 0
         if weitere_namen:
             for name in weitere_namen:
                 # Check ob explizit whitelisted
@@ -3244,7 +3366,7 @@ class DocumentAnonymizer:
 
                 # Gap 2620c: Titel-Anrede zerlegen, z.B. "Frau Beispiel" ->
                 # Phrase "Frau Beispiel" UND Nachname "Beispiel" alleinstehend.
-                m = re.match(r"^(?:Frau|Herr|Dr\.|Prof\.)\s+(.+)$", name)
+                m = re.match(rf"^{_TITLE_CHAIN}(.+)$", name)
                 if m:
                     title_fake = _generate_relative_tarnname(
                         name, mappings["names"], excluded_name_parts=excluded_name_parts)
@@ -3255,19 +3377,30 @@ class DocumentAnonymizer:
                         bare_fake = _generate_relative_tarnname(
                             bare, mappings["names"], excluded_name_parts=excluded_name_parts)
                         mappings["names"][bare] = bare_fake
+                        extra_words += add_person_parts(mappings["names"], bare, bare_fake, whitelist_set)
                     continue
 
                 # Check ob Amtsperson durch Titel (z.B. "Dr. Meyer" -> "Dr." ist Title)
                 is_amtsperson = any(title in name for title in titles)
                 if is_amtsperson:
+                    skipped_officials += 1
                     continue
 
                 fake = _generate_relative_tarnname(
                     name, mappings["names"], excluded_name_parts=excluded_name_parts)
                 mappings["names"][name] = fake
+                ordered = " ".join(reversed(name.split(", ", 1))) if ", " in name else name
+                extra_words += add_person_parts(mappings["names"], ordered, fake, whitelist_set)
 
+        if skipped_officials:
+            print(f"[WARN] {skipped_officials} Eintraege aus weitere_namen wegen der Titel-Ausnahme uebersprungen; "
+                  "sie werden nicht ersetzt.")
+        map_extra_name_words(mappings["names"], extra_words, excluded_name_parts)
         for name, fake in list(mappings["names"].items()):  # Überschriften: "WENDLINGER, BEN"
             mappings["names"].setdefault(name.upper(), fake.upper())
+
+        word_names = sorted(word for word in set(mappings["names"]) - own_keys - set(weitere_namen or [])
+                            if _is_word_name(word))
 
         # Geburtsdatum
         mappings["dates"][geburtsdatum] = fake_geb
@@ -3291,6 +3424,8 @@ class DocumentAnonymizer:
             self._add_scanned_mappings(mappings, scanned_data, excluded_name_parts, whitelist_set)
 
         return AnonymProfile(
+            word_names=word_names,
+            skipped_officials=skipped_officials,
             client_id=client_id,
             tarnname=tarnname,
             fake_geburtsdatum=fake_geb,
@@ -3556,6 +3691,7 @@ class DocumentAnonymizer:
         Returns:
             (success, replacement_count, output_path)
         """
+        self._removed_images = 0
         reason = _unread_content_reason(Path(filepath))
         if reason:
             print(f"[WARN] Datei abgelehnt: {reason}")  # ohne Dateinamen, der kann identifizieren
@@ -3565,6 +3701,10 @@ class DocumentAnonymizer:
         # Direct and multi-file processing share the same detector so additions
         # to scan_text_for_sensitive_data cannot silently bypass this path.
         try:
+            if Path(filepath).suffix.lower() == ".eml":
+                self._removed_images = _strip_inline_images(Path(filepath))
+                if self._removed_images:
+                    print(f"[WARN] {self._removed_images} eingebettete Bilder wurden entfernt.")
             text = self.extract_text_from_file_strict(filepath)
         except Exception:
             # Callers copy the input into the output location before this
@@ -3585,6 +3725,10 @@ class DocumentAnonymizer:
             self._scan_identity_terms(scanned, profile.whitelist, text)
         ))
 
+        left = [word for word in profile.word_names
+                if any(not _names_a_person(m) for m in _term_pattern(word, ignore_case=False).finditer(text))]
+        if left:
+            print(f"[WARN] {len(left)} wortgleiche Namen stehen auch ohne Namensbezug im Text und bleiben dort stehen.")
         return self._apply_profile_to_file_with_output(filepath, profile)
 
     def _apply_profile_to_file(self, filepath: str, profile: AnonymProfile) -> tuple[bool, int]:
@@ -3628,6 +3772,10 @@ class DocumentAnonymizer:
             post_text = None
         if post_text is not None and output_path.suffix.lower() in (".docx", ".xlsx"):
             post_text += "\n" + _external_link_targets(output_path)
+        if post_text is not None and output_path.suffix.lower() == ".eml":
+            replacements = self._sorted_replacements(profile)  # durch Tags geteilte Namen
+            if any(_apply_replacements(r, replacements)[1] for r in _eml_html_readings(output_path)):
+                post_text = None
         if post_text is None or self._has_unmasked_sensitive_findings(post_text, profile):
             output_path.unlink(missing_ok=True)
             if output_path != path:
@@ -3736,6 +3884,7 @@ class DocumentAnonymizer:
                 produced.append(dest_file)  # Erst die erfolgreiche Exklusivkopie beweist Eigentum.
 
                 success, count, output_file = self.anonymize_file_with_output(str(dest_file), profile)
+                result.removed_images += self._removed_images
                 produced.append(output_file)
                 if not success or output_file is None:
                     # Nicht anonymisiert: keine Rohkopie im Ziel zuruecklassen
@@ -3934,7 +4083,9 @@ class DocumentAnonymizer:
             for variant in _spelling_variants(key):
                 if variant.strip().lower() not in wl_lower:
                     all_replacements.setdefault(variant, value)
-        return sorted(all_replacements.items(), key=lambda x: len(x[0]), reverse=True)
+        ordered = sorted(all_replacements.items(), key=lambda x: len(x[0]), reverse=True)
+        guarded = set(profile.word_names)
+        return [(_WordName(old) if old in guarded else old, new) for old, new in ordered]
 
     def _anonymize_eml(self, path: Path, profile: AnonymProfile) -> Tuple[bool, int]:
         """
@@ -3986,6 +4137,10 @@ class DocumentAnonymizer:
 
         # 2) Textkoerper + Anlage-DATEINAMEN (Anlagen-Inhalte bleiben unberuehrt)
         for part in msg.walk():
+            # Was niemand liest (Received, X-..., Vor- und Nachspann), geht nicht mit hinaus.
+            for name in {key for key in part.keys() if key.lower() not in _EML_KEPT_HEADERS}:
+                del part[name]
+            part.preamble = part.epilogue = None
             fn = part.get_filename()
             if fn:
                 # Dateinamen-Ersetzung inkl. Unterstrich-/Zusammenschreib-Varianten
@@ -4010,7 +4165,8 @@ class DocumentAnonymizer:
                     try:
                         part.set_content(new_payload, subtype=part.get_content_subtype())
                     except Exception:
-                        continue
+                        path.unlink(missing_ok=True)
+                        return False, 0
                     count += n
 
         try:
@@ -4204,6 +4360,11 @@ class DocumentAnonymizer:
             term for mapping in profile.mappings.values() for term in mapping if term
         }
         identity_terms.update(getattr(profile, "identity_terms", []) or [])
+        word_names = set(profile.word_names)
+        for url in re.findall(r"(?i)\b(?:https?|mailto|file):[^\s)>\]\"'\u241e]+", text):
+            joined = re.sub(r"[\W_]", "", url).casefold()
+            if any(len(t.split()) > 1 and re.sub(r"[\W_]", "", t).casefold() in joined for t in identity_terms):
+                return True
         for term in identity_terms:
             if not term or re.fullmatch(r"\[[A-Z0-9_ -]{1,80}_ANON\]", term, re.IGNORECASE):
                 continue
@@ -4214,6 +4375,8 @@ class DocumentAnonymizer:
                     if any(start <= match.start() and match.end() <= end for start, end in safe_email_spans):
                         continue
                     if _is_everyday_word(match, term, profile):
+                        continue
+                    if term in word_names and not _names_a_person(match):
                         continue
                     return True
 

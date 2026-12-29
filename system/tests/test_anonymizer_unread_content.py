@@ -61,7 +61,7 @@ def refused(path: Path, word: str):
     assert not service().anonymize_file(str(path), profile())[0]
 
 
-@pytest.mark.parametrize("build", [with_text_attachment, with_attached_mail, with_inline_image])
+@pytest.mark.parametrize("build", [with_text_attachment, with_attached_mail])
 def test_mail_with_attachment_is_refused(tmp_path: Path, build):
     path = tmp_path / "post.eml"
     path.write_bytes(build().as_bytes())
@@ -196,3 +196,100 @@ def test_report_names_the_refused_file_and_goes_on(tmp_path: Path):
     assert any("Schreiben.eml" in w and "Anhang" in w for w in session.warnings), session.warnings
     output = [p.name for p in (workflow.base_path / "data_ano").rglob("*") if p.is_file()]
     assert "Protokoll.txt" in output and "Schreiben.eml" not in output, output
+
+
+def test_unread_headers_and_preamble_do_not_survive(tmp_path: Path):
+    message = mail()
+    message["X-Absender"] = NAME
+    message.add_alternative("<p>Gruss</p>", subtype="html")
+    message.preamble = f"Vorspann {NAME}"
+    message.epilogue = f"Nachspann {NAME}"
+    path = tmp_path / "post.eml"
+    path.write_bytes(message.as_bytes())
+
+    assert service().anonymize_file(str(path), profile())[0]
+    assert "Zwetschgenbaum" not in path.read_text(encoding="utf-8")
+
+
+def test_name_split_by_html_tags_fails_closed(tmp_path: Path):
+    message = mail()
+    message.add_alternative("<p>Zwetschgen<b></b>baum</p>", subtype="html")
+    path = tmp_path / "post.eml"
+    path.write_bytes(message.as_bytes())
+
+    assert not service().anonymize_file(str(path), profile())[0]
+
+
+PICTURE = "logo-zwetschgenbaum.png"
+
+
+def with_signature_logo(disposition="inline"):
+    message = mail()
+    message.set_content(f"Guten Tag {NAME}.\n[cid:{PICTURE}@kennung]\n")
+    message.add_alternative(f'<p>Guten Tag {NAME}.</p><img alt="{NAME} > Logo" src="cid:{PICTURE}@kennung">'
+                            f'<div style="background:url(cid:{PICTURE}@kennung)">Gruss</div>', subtype="html")
+    html_part = message.get_payload()[-1]
+    html_part.add_related(b"\x89PNG", maintype="image", subtype="png", cid=f"<{PICTURE}@kennung>",
+                          filename=PICTURE, disposition=disposition)
+    return message
+
+
+@pytest.mark.parametrize("disposition", ["inline", None])
+def test_signature_logo_is_removed_and_reported(tmp_path: Path, disposition, capsys):
+    message = with_signature_logo(disposition or "inline")
+    if disposition is None:  # nur ueber cid eingebunden
+        image = [p for p in message.walk() if p.get_content_maintype() == "image"][0]
+        del image["Content-Disposition"]
+    path = tmp_path / "post.eml"
+    path.write_bytes(message.as_bytes())
+    worker = service()
+
+    assert worker.unreadable_reason(path) == ""
+    assert worker.anonymize_file(str(path), profile())[0]
+
+    written = anon._BytesParser(policy=anon._email_policy.default).parsebytes(path.read_bytes())
+    assert not [p for p in written.walk() if p.get_content_maintype() == "image"]
+    text = " ".join(p.get_content() for p in written.walk() if p.get_content_maintype() == "text")
+    assert "Adalwin Tarnau" in text and "Gruss" in text
+    assert "<img" not in text and "Logo" not in text
+    assert "zwetschgenbaum" not in (path.read_text(encoding="utf-8") + text).casefold()
+    out = capsys.readouterr().out
+    assert "1 eingebettete" in out and PICTURE not in out
+
+
+def test_removed_images_are_counted_in_a_folder_run(tmp_path: Path):
+    source = tmp_path / "in"
+    source.mkdir()
+    (source / "post.eml").write_bytes(with_signature_logo().as_bytes())
+
+    result = service().anonymize_folder(str(source), profile(), "nur-fuer-den-test-2024", str(tmp_path / "out"))
+
+    assert result.anonymized_files == 1 and result.removed_images == 1, result.errors
+
+
+def test_attached_picture_is_still_refused(tmp_path: Path):
+    path = tmp_path / "post.eml"
+    path.write_bytes(with_signature_logo("attachment").as_bytes())
+
+    assert "Anhang" in service().unreadable_reason(path)
+    assert not service().anonymize_file(str(path), profile())[0]
+
+
+def test_picture_without_disposition_and_reference_is_refused(tmp_path: Path):
+    message = mail()
+    message.add_attachment(b"\x89PNG", maintype="image", subtype="png")
+    del message.get_payload()[-1]["Content-Disposition"]
+    path = tmp_path / "post.eml"
+    path.write_bytes(message.as_bytes())
+
+    assert not service().anonymize_file(str(path), profile())[0]
+
+
+def test_message_that_is_only_a_picture_is_refused(tmp_path: Path):
+    message = EmailMessage()
+    message["From"] = "stelle@amt.example"
+    message.set_content(b"\x89PNG", maintype="image", subtype="png", disposition="inline")
+    path = tmp_path / "post.eml"
+    path.write_bytes(message.as_bytes())
+
+    assert not service().anonymize_file(str(path), profile())[0]

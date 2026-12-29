@@ -1,5 +1,10 @@
 # BACH Changelog
 
+## Unreleased — Anonymisierer: einzelne Namensteile, Signatur-Logos, ungelesene Mail-Reste
+
+- Von weiteren Personen (`weitere_namen`) werden Vor- und Nachname auch allein ersetzt; wortgleiche Namen nur als Name. Titelketten werden nie als Name ersetzt. Von der Titel-Ausnahme übersprungene Einträge werden gezählt gemeldet.
+- `.eml`: Eingebettete Bilder werden samt Verweis entfernt und gezählt, statt die Mail abzulehnen. Ungelesene Kopfzeilen, Vor- und Nachspann werden entfernt; ein durch HTML-Tags geteilter Name lässt die Datei scheitern.
+
 ## Unreleased — Anonymisierer meldet keinen Erfolg mehr, wenn etwas ungelesen blieb
 
 - `.eml`/`.msg` mit Anhang, eingebettetem Bild oder angehängter Mail, PDF mit eingebetteter Datei und `.docx`/`.xlsx` mit fremden Teilen werden abgelehnt. Die Akte läuft ohne die Datei weiter und nennt sie mit Grund.
