@@ -58,6 +58,15 @@ if sys.platform == "darwin" and not (os.environ.get("BACH_LOCK_SCAN")
             os.environ["BACH_LOCK_SCAN"] = str(_scanner)
             break
 
+# Two packages are called ``llmauto``: the pinned MarbleRun distribution and the
+# legacy copy under system/tools. Several test modules put system/tools first on
+# sys.path, so whichever is imported first would win for the whole session. Load
+# the installed one here; test_chain_control loads the legacy copy on its own.
+try:
+    import llmauto.core.embedded  # noqa: F401
+except ImportError:
+    pass  # not installed: test_native_sequences reports it
+
 import pytest
 from tests._test_process_guard.native_scheduler_gate import guard_native_gate
 
