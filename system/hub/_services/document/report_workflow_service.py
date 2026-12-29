@@ -98,6 +98,8 @@ try:
         TARN_NACHNAMEN
     )
     from .document_pipeline import (
+        extraction_failed,
+        not_considered,
         DocumentPipeline as DocumentCollector,
         DocumentCategory,
         TextBundle,
@@ -140,6 +142,8 @@ except ImportError:
         TARN_NACHNAMEN
     )
     from document_pipeline import (
+        extraction_failed,
+        not_considered,
         DocumentPipeline as DocumentCollector,
         DocumentCategory,
         TextBundle,
@@ -1432,6 +1436,8 @@ Interpersonelle Interaktionen:
         collector = DocumentCollector()
         result = collector.scan_folder(str(scan_base))
 
+        self._add_warnings(session, not_considered(data_dir, result.documents, include_extended))
+
         # Anonymizer
         anonymizer = DocumentAnonymizer()
         anonym_profile = session.profile.to_anonym_profile()
@@ -1451,8 +1457,11 @@ Interpersonelle Interaktionen:
 
             # Anonymisieren + Dateinamen anonymisieren; Fehlschlag/Ausnahme entfernt
             # die eigenen Kopien (kein Klartext in data_ano). Ausnahmen laufen weiter nach oben.
-            if self._anonymize_copy(anonymizer, anonym_profile, session.profile, dest_file, ano_dir) is None:
+            final_path = self._anonymize_copy(anonymizer, anonym_profile, session.profile, dest_file, ano_dir)
+            if final_path is None:
                 complete &= self._report_left_out(session, anonymizer, doc.path)
+            else:
+                self._report_empty(session, collector, doc, final_path)
 
         session.anonymized = complete
         return result
@@ -1508,6 +1517,8 @@ Interpersonelle Interaktionen:
 
         print(f"[DEBUG] Scan von {source_folder}: {result.core_count} CORE, {result.stufe2_count} STUFE2, {result.extended_count} EXTENDED")
 
+        self._add_warnings(session, not_considered(Path(source_folder), result.documents, include_extended))
+
         # Anonymizer
         anonymizer = DocumentAnonymizer()
         anonym_profile = session.profile.to_anonym_profile()
@@ -1547,10 +1558,21 @@ Interpersonelle Interaktionen:
                 complete &= self._report_left_out(session, anonymizer, doc.path)
             else:
                 processed += 1
+                self._report_empty(session, collector, doc, final_path)
 
         print(f"[DEBUG] {processed} Dateien in data_ano/ verarbeitet")
         session.anonymized = complete
         return result
+
+    @staticmethod
+    def _add_warnings(session: WorkflowSession, warnings: List[str]) -> None:
+        session.warnings.extend(w for w in warnings if w not in session.warnings)
+
+    def _report_empty(self, session: WorkflowSession, collector, doc, output: Path) -> None:
+        """Anonymisiert, aber ohne lesbaren Text: fehlt im Bericht und wird deshalb genannt."""
+        text = collector._extract_text_from_file(output)
+        if extraction_failed(text):
+            self._add_warnings(session, [f"Nicht lesbar und deshalb ausgelassen: {doc.filename} (kein Text lesbar)"])
 
     @staticmethod
     def _report_left_out(session: WorkflowSession, anonymizer, source: Path) -> bool:
@@ -1723,6 +1745,12 @@ Interpersonelle Interaktionen:
             self.extract_bundle_text(session, from_data=not has_ano)
 
         bundle = session.bundle
+        if not getattr(bundle, "files_processed", 1):
+            raise PromptPrivacyError(
+                "Kein Dokument ließ sich lesen; es wird kein Bericht erstellt. "
+                "Die Gründe je Datei stehen in den Hinweisen.",
+                code="no_readable_documents",
+            )
         tarnname = session.profile.tarnname if session.profile else "Klient"
 
         # Wissensdatenbank-Kontext

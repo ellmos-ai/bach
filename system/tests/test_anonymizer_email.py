@@ -99,37 +99,21 @@ def test_anonymize_eml_headers_body_and_deanonymize_roundtrip(tmp_path):
     assert b"max.mustermann@beispiel.de" in raw_back
 
 
-def test_anonymize_eml_attachment_name_and_intact_payload(tmp_path):
-    """
-    Multipart: Anlage-DATEINAMEN werden ersetzt (auch Unterstrich-Schreibweise,
-    \b-Wortgrenzen greifen dort nicht), Anlagen-INHALTE bleiben intakt
-    (dokumentierte Grenze: Anlagen sind separate Dokumente).
-    """
+def test_anonymize_eml_with_attachment_is_refused(tmp_path):
+    """Anlagen werden weder gelesen noch ersetzt, also gilt die Mail nicht als anonymisiert."""
     path = tmp_path / "Anhangsmail.eml"
     m = EmailMessage()
     m["From"] = "Max Mustermann <max.mustermann@beispiel.de>"
     m["Subject"] = "Unterlagen"
     m.set_content("Bericht ueber Max Mustermann im Anhang.")
-    payload = b"PDFDATA-Bytes Max Mustermann"
     m.add_attachment(
-        payload, maintype="application", subtype="octet-stream",
+        b"PDFDATA-Bytes Max Mustermann", maintype="application", subtype="octet-stream",
         filename="Bericht_Max_Mustermann.pdf",
     )
     path.write_bytes(m.as_bytes())
 
-    ok, count = DocumentAnonymizer().anonymize_file(str(path), _make_profile())
-    assert ok
-
-    msg = BytesParser(policy=policy.default).parsebytes(path.read_bytes())
-    att = next(p for p in msg.walk() if p.get_filename())
-    assert att.get_filename() == "Bericht_Felix_Bergmann.pdf", (
-        f"Anlagenname nicht anonymisiert: {att.get_filename()!r}"
-    )
-    # Anlagen-Inhalt MUSS byteidentisch bleiben
-    assert att.get_payload(decode=True) == payload
-    # Body ebenfalls anonymisiert
-    body = msg.get_body(preferencelist=("plain",)).get_content()
-    assert "Felix Bergmann" in body
+    assert DocumentAnonymizer().anonymize_file(str(path), _make_profile()) == (False, 0)
+    assert not path.exists(), "Die nicht anonymisierte Arbeitskopie darf nicht liegen bleiben"
 
 
 def test_anonymize_eml_fail_closed_on_garbage(tmp_path):

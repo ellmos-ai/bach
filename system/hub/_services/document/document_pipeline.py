@@ -147,6 +147,37 @@ class ScanResult:
 CollectorResult = ScanResult
 
 
+_EXTRACTION_FAILURES = ("[FEHLER", "[DOCX-Fehler", "[PDF-Extraktion", "[.doc-Extraktion", "[Nicht unterstuetztes Format",
+                        "[openpyxl nicht", "[python-docx nicht", "[extract-msg nicht", "[OCR")
+
+
+def extraction_failed(text: str) -> bool:
+    """True, wenn aus einem Dokument kein Text kam (leer oder nur die Fehlermeldung eines Extraktors)."""
+    return not text.strip() or text.startswith(_EXTRACTION_FAILURES)
+
+
+def not_considered(folder: Path, documents, include_extended: bool) -> List[str]:
+    """Hinweiszeilen fuer alle Dateien unter folder, die nicht in den Bericht eingehen, bevor etwas gelesen wird."""
+    categories = {doc.path: doc.category.value for doc in documents}
+    lines = []
+    for path in sorted(folder.rglob("*")):
+        if not path.is_file() or path.name.startswith((".", "~$")) or path.name.lower() in ("thumbs.db", "desktop.ini"):
+            continue
+        category = categories.get(path)
+        if category is None and path.suffix.lower() in SUPPORTED_EXTENSIONS:
+            reason = "liegt außerhalb des Klientenordners"
+        elif category is None:
+            reason = f"Format {path.suffix.lower() or 'ohne Endung'} wird nicht gelesen"
+        elif category == "skip":
+            reason = "liegt in einem ausgenommenen Ordner"
+        elif category == "extended" and not include_extended:
+            reason = "als nachrangig eingestuft"
+        else:
+            continue
+        lines.append(f"Nicht berücksichtigt: {path.name} ({reason})")
+    return lines
+
+
 @dataclass
 class TextBundle:
     """Extrahiertes Text-Bundle."""
@@ -538,16 +569,8 @@ class DocumentPipeline:
                 continue
 
             text = self._extract_text_from_file(doc.path)
-            # Fehler-/Platzhalter-Texte ausschliessen (nicht ins LLM-Bundle leaken):
-            # [FEHLER ...], [PDF-Extraktion fehlgeschlagen ...], [.doc-Extraktion
-            # fehlgeschlagen ...], [Nicht unterstuetztes Format ...]
-            if (
-                not text
-                or text.startswith(
-                    ("[FEHLER", "[PDF-Extraktion", "[.doc-Extraktion",
-                     "[Nicht unterstuetztes Format")
-                )
-            ):
+            # Fehler-/Platzhalter-Texte ausschliessen (nicht ins LLM-Bundle leaken)
+            if extraction_failed(text):
                 continue
 
             text = anonymize_text(text)

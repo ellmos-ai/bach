@@ -550,6 +550,8 @@ class FoerderberichtPipeline:
         except Exception as e:
             result.success = False
             result.error = f"Fehler in '{result.step}': {e}"
+            if getattr(e, "code", "") == "no_readable_documents" and result.warnings:
+                result.error += chr(10) + chr(10).join(result.warnings)  # Dateinamen: nur lokale Ausgabe
 
         result.duration_s = time.time() - start_time
         # OneDrive bleibt pausiert bis finish_report fertig ist
@@ -690,7 +692,7 @@ class FoerderberichtPipeline:
         from hub._services.document.report_workflow_service import (
             ReportWorkflowService, TempAnonymProfile,
         )
-        from hub._services.document.document_pipeline import DocumentPipeline
+        from hub._services.document.document_pipeline import DocumentPipeline, extraction_failed, not_considered
 
         result.step = "prompt"
         subdirs = [d for d in sorted(data_roh.iterdir()) if d.is_dir() and not d.name.startswith(".")]
@@ -708,6 +710,10 @@ class FoerderberichtPipeline:
         )
         collector = DocumentPipeline()
         scan = collector.scan_folder(str(client_dir))
+        result.warnings = not_considered(data_roh, scan.documents, include_extended=True)
+        result.warnings += [f"Nicht lesbar und deshalb ausgelassen: {doc.filename} (kein Text lesbar)"
+                            for doc in scan.documents if doc.category.value != "skip"
+                            and extraction_failed(collector._extract_text_from_file(doc.path))]
         session.bundle = collector.extract_bundle(
             scan.documents, include_extended=True, anonym_profile=None
         )
@@ -731,6 +737,7 @@ class FoerderberichtPipeline:
             "original_name": client_name,
             "mappings": {},
             "fake_geburtsdatum": geburtsdatum,
+            "warnings": result.warnings,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         result.steps_completed.append(f"prompt (lokal, ohne Anonymisierung): {len(prompt)} Zeichen")
         result.output_path = prompt_file

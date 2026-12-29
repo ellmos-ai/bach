@@ -1,5 +1,12 @@
 # BACH Changelog
 
+## Unreleased — Anonymisierer meldet keinen Erfolg mehr, wenn etwas ungelesen blieb
+
+- `.eml`/`.msg` mit Anhang, eingebettetem Bild oder angehängter Mail, PDF mit eingebetteter Datei und `.docx`/`.xlsx` mit fremden Teilen werden abgelehnt. Die Akte läuft ohne die Datei weiter und nennt sie mit Grund.
+- Linkziele in `.xlsx` werden ersetzt. Die Rest-Prüfung liest zusätzlich die entkodierte Fassung (URL-Kodierung, HTML-Entities). Das Vorschaubild in `.docx` wird entfernt.
+- Jede Datei, die nicht in den Bericht eingeht (unbekanntes Format, ausgenommener Ordner, außerhalb des Klientenordners, kein lesbarer Text), steht mit Dateiname und Grund in den Hinweisen.
+- Ließ sich keine Datei lesen, bricht der Lauf mit dieser Liste ab und erzeugt keinen Bericht.
+
 ## Unreleased — Test für den Berichts-Starter läuft wieder und in der CI
 
 - `test_control_main_passes_configured_dependencies_without_starting_other_work` scheiterte seit der Einführung von `_control_only_mode` mit einem NameError. Aufgefallen ist es nicht, weil `system/tests/test_report_host_loader.py` nicht in der CI-Liste stand; jetzt steht die Datei dort. Kein Produktcode geändert.
