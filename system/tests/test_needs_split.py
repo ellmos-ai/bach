@@ -116,6 +116,27 @@ def test_marked_work_the_divider_cannot_take_is_not_reserved(task_db, binding, r
     assert chosen.task_id == marked
 
 
+@pytest.mark.parametrize("binding, rule", [
+    ({"assigned_slot": "worker"}, "require_assigned_slot"),
+    ({"required_model": "worker-model"}, "enforce_model_binding"),
+])
+def test_stored_global_rules_also_bind_the_divider(task_db, binding, rule):
+    from hub._services import worker_policy_settings as settings
+    marked = _marked_task(task_db)
+    column, value = next(iter(binding.items()))
+    task_db.execute(f"UPDATE tasks SET {column}=? WHERE id=?", (value, marked))
+    stored = settings._defaults()
+    stored["worker_selection"][rule] = True
+    settings._persist(task_db, settings.GLOBAL_KEY, stored, actor="test")
+    task_db.commit()
+    client = TaskLeaseClient(conn=task_db)
+    divider = {"id": "divider", "role_id": "task-divider", "model": "divider-model"}
+    worker = {"id": "worker", "sub_mode": "task_worker", "model": "worker-model",
+              "divider_available": True, "divider_slots": [divider]}
+    assert _acquire(client, marked, divider) is None
+    assert _acquire(client, marked, worker).task_id == marked
+
+
 @pytest.mark.parametrize("status, expected", [("running", "ordinary"), ("idle", "marked"), ("error", "marked")])
 def test_controller_passes_the_divider_state_to_the_selection(task_db, monkeypatch, status, expected):
     import hub._services.chat.telegram_chat as control

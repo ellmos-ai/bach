@@ -450,8 +450,13 @@ class WorkerLeaseBinding:
             return "needs_split"
         if needs_split and slot.get("role_id") != "task-divider" and slot.get("divider_available") is True:
             dividers = slot.get("divider_slots")
+            # Stored global and task rules bind the divider too; its own profile
+            # does not show them.
+            rules = {key: True for key in ("require_assigned_slot", "enforce_model_binding")
+                     if selection_policy[key]}
             if dividers is None or any(
-                    cls._selection_rejection_reason(snapshot, divider) is None for divider in dividers):
+                    cls._selection_rejection_reason(snapshot, {**divider, **rules}) is None
+                    for divider in dividers):
                 return "needs_split"
         if not cls._matches_slot(snapshot,slot,selection_policy=selection_policy):
             from .slots_config import pickup_filter_rejection
