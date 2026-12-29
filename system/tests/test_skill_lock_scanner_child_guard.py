@@ -27,7 +27,7 @@ def test_scanner_child_uses_configured_python_with_inherited_guard_environment(t
     def run(args, **kwargs):
         calls.append((args, kwargs))
         return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
-            "checked": str(target.parent.resolve()), "locks": [],
+            "checked": str(target.parent.resolve()), "locks": [], "hook_guards": [],
             "descendants_complete": True, "twin_status": "ok"}))
 
     monkeypatch.setattr(source.subprocess, "run", run)

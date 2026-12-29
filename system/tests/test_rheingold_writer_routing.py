@@ -91,7 +91,10 @@ def _history(conn, task_id=1):
 
 
 def _actions(conn, task_id=1):
-    return [row["action"] for row in _history(conn, task_id)]
+    """Audit outcomes: the action is always remote_write, the outcome is in field_changed."""
+    rows = _history(conn, task_id)
+    assert all(row["action"] == "remote_write" for row in rows)
+    return [row["field_changed"] for row in rows]
 
 
 def _monkeypatch_lead(monkeypatch, *, mutate_result, readback_result):

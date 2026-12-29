@@ -161,7 +161,8 @@ def _process_with_memory_hook(
     assert backend.calls
     messages = backend.calls[-1]
     assert messages and messages[0]["role"] == "system"
-    return messages[0]["content"]
+    # Late context is a separate message behind the stable prompt start (#692).
+    return "\n".join(message["content"] for message in messages)
 
 
 def test_synthetic_panel_and_reader_schemas_are_hash_bound() -> None:
