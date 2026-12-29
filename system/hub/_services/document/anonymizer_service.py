@@ -43,6 +43,7 @@ Version: 1.3.0 (Excel-Support + Dateinamen-Anonymisierung + E-Mail-Support .eml/
 Erstellt: 2026-01-27
 """
 
+import html
 import itertools
 import io
 import json
@@ -51,11 +52,13 @@ import re
 import secrets
 import string
 import unicodedata
+import zipfile
 from dataclasses import dataclass, field
 from functools import lru_cache
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import unquote_plus
 
 # AES-Verschluesselung
 try:
@@ -2265,6 +2268,63 @@ def eml_date(value) -> str:
     return moment.strftime("%d.%m.%Y %H:%M") if moment else str(value)
 
 
+_EML_CONTAINERS = ("multipart/mixed", "multipart/alternative", "multipart/related")
+
+
+def _unread_content_reason(path: Path) -> str:
+    """Grund, falls die Datei Teile enthaelt, die weder gelesen noch ersetzt werden; sonst ""."""
+    suffix = path.suffix.lower()
+    try:
+        if suffix == ".eml":
+            message = _BytesParser(policy=_email_policy.default).parsebytes(path.read_bytes())
+            for part in message.walk():
+                if part.get_content_type() in _EML_CONTAINERS and part.is_multipart():
+                    continue
+                if (part.get_content_type() not in ("text/plain", "text/html")
+                        or part.get_content_disposition() == "attachment" or part.get_filename() is not None):
+                    return ("E-Mail mit Anhang, eingebettetem Bild oder angehängter Mail; "
+                            "Anhänge werden noch nicht verarbeitet")
+                part.get_content()
+        elif suffix == ".msg" and MSG_AVAILABLE:
+            message = extract_msg.openMsg(str(path))
+            try:
+                if getattr(message, "attachments", None):
+                    return "E-Mail mit Anhang; Anhänge werden noch nicht verarbeitet"
+            finally:
+                message.close()
+        elif suffix == ".pdf" and PDF_AVAILABLE:
+            with path.open("rb") as handle:
+                reader = PdfReader(handle)
+                annotations = (ref.get_object() for page in reader.pages for ref in page.get("/Annots") or [])
+                if reader.attachments or any(a.get("/Subtype") == "/FileAttachment" for a in annotations):
+                    return "PDF mit Anhang; Anhänge werden noch nicht verarbeitet"
+        elif suffix in (".docx", ".xlsx"):
+            with zipfile.ZipFile(path) as archive:
+                for info in archive.infolist():
+                    name = info.filename.casefold()
+                    # Bilder (Logos) bleiben zulaessig; das Vorschaubild wird beim Schreiben entfernt.
+                    if (info.is_dir() or name.endswith((".xml", ".rels", ".vml"))
+                            or name.startswith(("word/media/", "xl/media/", "docprops/thumbnail"))
+                            or "/fonts/" in name or (suffix == ".xlsx" and "/printersettings/" in name)):
+                        continue
+                    return "enthält einen Teil, der nicht gelesen wird, z. B. eine eingebettete Datei"
+    except Exception:
+        return "nicht prüfbar, ob die Datei ungelesene Teile enthält"
+    return ""
+
+
+def _external_link_targets(path: Path) -> str:
+    """Linkziele aus allen .rels, auch neben den Tabellenblaettern; sie stehen in keinem Fliesstext."""
+    targets = []
+    with zipfile.ZipFile(path) as archive:
+        for name in archive.namelist():
+            if name.endswith(".rels"):
+                for tag in re.findall(r"<(?:\w+:)?Relationship\b[^>]*>", archive.read(name).decode("utf-8", "replace")):
+                    if 'TargetMode="External"' in tag:
+                        targets += re.findall(r'\bTarget="([^"]*)"', tag)
+    return "\n".join(targets)
+
+
 def _extract_eml_text(filepath: str) -> str:
     """
     Extrahiert Kopfzeilen + Textkoerper aus einer .eml-Datei.
@@ -3255,7 +3315,7 @@ class DocumentAnonymizer:
         """Grund in Nutzersprache, warum die Datei nicht lesbar ist; "" = lesbar."""
         try:
             self.extract_text_from_file_strict(str(filepath))
-            return ""
+            return _unread_content_reason(Path(filepath))
         except Exception as exc:
             detail = f"{exc} {exc.__cause__ or ''}"
         for marker, reason in (
@@ -3496,6 +3556,12 @@ class DocumentAnonymizer:
         Returns:
             (success, replacement_count, output_path)
         """
+        reason = _unread_content_reason(Path(filepath))
+        if reason:
+            print(f"[WARN] Datei abgelehnt: {reason}")  # ohne Dateinamen, der kann identifizieren
+            if Path(filepath).suffix.lower() in _WORKING_COPY_SUFFIXES:
+                Path(filepath).unlink(missing_ok=True)
+            return False, 0, None
         # Direct and multi-file processing share the same detector so additions
         # to scan_text_for_sensitive_data cannot silently bypass this path.
         try:
@@ -3560,6 +3626,8 @@ class DocumentAnonymizer:
             )
         except Exception:
             post_text = None
+        if post_text is not None and output_path.suffix.lower() in (".docx", ".xlsx"):
+            post_text += "\n" + _external_link_targets(output_path)
         if post_text is None or self._has_unmasked_sensitive_findings(post_text, profile):
             output_path.unlink(missing_ok=True)
             if output_path != path:
@@ -3756,6 +3824,10 @@ class DocumentAnonymizer:
         if profile.tarnname:
             for prop in ("author", "last_modified_by", "title", "subject", "keywords", "comments", "category"):
                 setattr(doc.core_properties, prop, "")
+
+            for rel_id, rel in list(doc.part.package.rels.items()):
+                if rel.reltype.endswith("/thumbnail"):
+                    del doc.part.package.rels[rel_id]  # Bild der ersten Seite, niemand kann es pruefen
 
         doc.save(str(path))
         return True, count
@@ -4018,6 +4090,8 @@ class DocumentAnonymizer:
             phones = _numeric_phones(sheet)
             for row in sheet.iter_rows():
                 for cell in row:
+                    if cell.hyperlink is not None and cell.hyperlink.target:
+                        cell.hyperlink.target = _apply_replacements(cell.hyperlink.target, sorted_replacements)[0]
                     if cell.comment is not None:  # verbundene Zellen lassen sich nicht beschreiben
                         cell.comment = None
                     if cell.coordinate in phones:
@@ -4087,6 +4161,10 @@ class DocumentAnonymizer:
     @staticmethod
     def _has_unmasked_sensitive_findings(text: str, profile: AnonymProfile) -> bool:
         """Strict output gate: mapped identities and hard identifiers only."""
+        # Auch hinter HTML-Entities und URL-Kodierung (Linkziele, alt/title, Kommentare) darf nichts stehen.
+        decoded = html.unescape(unquote_plus(text))
+        if decoded != text and DocumentAnonymizer._has_unmasked_sensitive_findings(decoded, profile):
+            return True
         # "BERUF" in "[BERUF_ANGEHOERIGE_001_ANON]" ist kein Rest aus der Akte.
         normalized_text = PLACEHOLDER_PATTERN.sub(
             lambda match: " " * len(match.group(0)), unicodedata.normalize("NFC", text))
