@@ -443,13 +443,16 @@ class WorkerLeaseBinding:
                 return reason
         except (KeyError,ValueError,TypeError,RuntimeError):
             return 'selection_policy_unavailable'
-        # Marked tasks belong to a running task divider (#2580); without one, any
-        # worker takes them and splits them itself.
+        # Marked tasks belong to a running task divider (#2580). Without one that
+        # can take the task, any worker takes it and splits it itself.
         needs_split = snapshot.get("needs_split")
         if needs_split is not None and (type(needs_split) is not int or needs_split < 0):
             return "needs_split"
         if needs_split and slot.get("role_id") != "task-divider" and slot.get("divider_available") is True:
-            return "needs_split"
+            dividers = slot.get("divider_slots")
+            if dividers is None or any(
+                    cls._selection_rejection_reason(snapshot, divider) is None for divider in dividers):
+                return "needs_split"
         if not cls._matches_slot(snapshot,slot,selection_policy=selection_policy):
             from .slots_config import pickup_filter_rejection
             return pickup_filter_rejection(snapshot,cls._effective_pickup_slot(snapshot,slot),selection_policy=selection_policy) or 'pickup_filter'
