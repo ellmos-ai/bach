@@ -621,9 +621,10 @@ def add_person_parts(names: Dict[str, str], name: str, fake: str, skip: Iterable
 # Namen, die auch gewoehnliche Woerter sind. ponytail: feste Liste; fehlt ein Wort, wird der Name ueberall ersetzt.
 _WORD_NAMES = frozenset("""alt april august bach berg braun busch ernst fest fischer frank frei freitag frieden froh
     am an bauer lange müller neu schneider weber frühling fuchs gross groß gut hahn herbst horn jung juni juli kaiser klein koch könig kraft kurz lang liebe
+    bald dorn engel herrlich profit richter
     mai mann may montag roth sauer schwarz sommer sonne sonntag stark stein stern vogel weiss weiß winter wolf""".split())
 # Anreden und Titel, auch hintereinander ("Frau Dr. med.", "Dipl.-Psych.").
-_TITLE_START = (r"(?:Frau|Herrn?|Fr\.|Hr\.|Dr\.(?:-Ing\.)?|Prof\.|PD"
+_TITLE_START = (r"(?:Frau(?!\w)|Herrn?(?!\w)|Fr\.|Hr\.|Dr\.(?:-Ing\.)?|Prof\.|PD(?!\w)"
                 r"|Dipl\.-[A-ZÄÖÜ][a-zäöü]+\.?(?:-[A-ZÄÖÜa-zäöü]+\.?)?)")
 _TITLE = rf"(?:{_TITLE_START}|(?:med|phil|jur|dent|rer|nat|habil)\.)"
 _TITLE_CHAIN = rf"(?:{_TITLE}\s+)+"
@@ -643,8 +644,9 @@ class _WordName(str):
 
 
 def _names_a_person(match: "re.Match") -> bool:
-    previous = re.search(r"(\S+)[ \t]+$", match.string[max(0, match.start() - 40):match.start()])
+    previous = re.search(r"([^\s<>]+)[ \t]+$", match.string[max(0, match.start() - 40):match.start()])
     word = previous.group(1).lstrip("([\"'„“") if previous else ""
+    word = re.sub(r"^.*[.!?](?=[A-ZÄÖÜ])", "", word)  # "angerufen.Der": HTML-Lesart ohne Tags
     title = word.casefold().rstrip(".")
     if title in _PERSON_TITLES or title.startswith("dipl.-"):
         return True
@@ -2363,27 +2365,64 @@ def _inline_images(message) -> list:
             and (part.get_content_disposition() == "inline" or str(part.get("Content-ID", "")).strip("<> ") in cids)]
 
 
+_CSS_DATA_IMAGE = re.compile(
+    r"""url\(\s*(?:"data:image/[^"]*"|'data:image/[^']*'|(?:&quot;|&#3[49];)?data:image/[^)\s]*)\s*\)""", re.IGNORECASE)
+_ATTR_DATA_IMAGE = re.compile(
+    r"""(\s(?:src|srcset|background|poster|href|xlink:href)\s*=\s*)(?:"data:image/[^"]*"|'data:image/[^']*'|data:image/[^\s>]*)""",
+    re.IGNORECASE)
+
+
+def _strip_html_images(markup: str) -> Tuple[str, int]:
+    """Entfernt cid- und data:-Bilder aus dem Markup, nie Fliesstext; liefert die Zahl der data:-Bilder."""
+    count = 0
+
+    def image(match):
+        nonlocal count
+        tag = match.group(0).lower()
+        if "data:image/" in tag:
+            count += 1
+            return ""
+        return "" if "cid:" in tag else match.group(0)
+
+    def attributes(match):
+        nonlocal count
+        tag, found = _ATTR_DATA_IMAGE.subn(r'\1""', match.group(0))
+        count += found
+        return tag
+
+    def cid(match):  # die Kennung traegt oft den Dateinamen
+        return re.sub(r"""(?i)cid:[^"'\s>)\]]+""", "cid:", match.group(0))
+
+    markup, found = _CSS_DATA_IMAGE.subn("url()", _IMAGE_TAG.sub(image, markup))
+    count += found
+    markup = re.sub(r"<[^>]*>", attributes, markup)
+    return re.sub(r"(?i)<[^>]*>|url\([^)]*\)", cid, markup), count
+
+
 def _strip_inline_images(path: Path) -> int:
-    """Entfernt eingebettete Bilder samt Verweis, alt-Text und Dateiname; liefert ihre Anzahl."""
+    """Entfernt eingebettete Bilder samt Verweis, auch data:-Bilder; liefert ihre Anzahl.
+
+    Fliesstext bleibt Zeichen fuer Zeichen erhalten: Ein Bild heisst schnell "Bild" oder wie eine Person.
+    """
     message = _BytesParser(policy=_email_policy.default).parsebytes(path.read_bytes())
     images = _inline_images(message)
-    if not images:
-        return 0
-    names = {image.get_filename() for image in images} - {None, ""}
+    count, changed = len(images), bool(images)
     for part in message.walk():
         if part.is_multipart():
             part.set_payload([child for child in part.get_payload() if child not in images])
         elif part.get_content_maintype() == "text" and part.get_content_disposition() != "attachment":
             text = part.get_content()
-            new = _IMAGE_TAG.sub(lambda m: "" if "cid:" in m.group(0).lower() else m.group(0), text)
-            new = re.sub(r"(?i)\[cid:[^\]]*\]", "", new)
-            new = re.sub(r"""(?i)cid:[^"'\s>)\]]+""", "cid:", new)  # die Kennung traegt oft den Dateinamen
-            for name in names:
-                new = new.replace(name, "")
+            if part.get_content_subtype() == "html":
+                new, found = _strip_html_images(text)
+                count += found
+            else:  # Platzhalter der Mailprogramme fuer das Bild
+                new = re.sub(r"(?i)\[(?:cid|image):[^\]\r\n]*\]", "", text) if images else text
             if new != text:
+                changed = True
                 part.set_content(new, subtype=part.get_content_subtype())
-    path.write_bytes(message.as_bytes(policy=_email_policy.default))
-    return len(images)
+    if changed:
+        path.write_bytes(message.as_bytes(policy=_email_policy.default))
+    return count
 
 
 def _unread_content_reason(path: Path) -> str:
@@ -3178,6 +3217,9 @@ class DocumentAnonymizer:
                 candidate = value.strip()
                 if field_name in ("ner_person_names", "table_row_names"):
                     candidate = _strip_whitelisted_spans(candidate, whitelist or []).strip()
+                    first, _, rest = candidate.partition(" ")
+                    if rest and first.casefold() in _DETERMINERS:  # "Ein Fuchs": kein Vorname
+                        candidate = rest
                     if (not candidate or not _looks_like_person_name(candidate)
                             or _is_common_german_word(candidate, source_text)
                             or _is_non_person_ner_candidate(candidate, source_text)):
@@ -3224,7 +3266,8 @@ class DocumentAnonymizer:
                 remainder = re.sub(
                     rf"(?i)(?<![\w-])(?:{_TITLE}|(?:und|oder|sowie|frau|herrn?|dr|prof)\b)", " ", remainder)
                 words = re.findall(r"[A-ZÄÖÜ][a-zäöüß]+(?:-[A-ZÄÖÜ][a-zäöüß]+)?", remainder)
-                words = [word for word in words if not _is_common_german_word(word, remainder)]
+                words = [word for word in words
+                         if word.casefold() not in _DETERMINERS and not _is_common_german_word(word, remainder)]
                 name = " ".join(words)
                 if not name or not _looks_like_person_name(name):
                     continue
@@ -4360,7 +4403,7 @@ class DocumentAnonymizer:
             term for mapping in profile.mappings.values() for term in mapping if term
         }
         identity_terms.update(getattr(profile, "identity_terms", []) or [])
-        word_names = set(profile.word_names)
+        word_names = {word.casefold() for word in profile.word_names}
         for url in re.findall(r"(?i)\b(?:https?|mailto|file):[^\s)>\]\"'\u241e]+", text):
             joined = re.sub(r"[\W_]", "", url).casefold()
             if any(len(t.split()) > 1 and re.sub(r"[\W_]", "", t).casefold() in joined for t in identity_terms):
@@ -4376,7 +4419,9 @@ class DocumentAnonymizer:
                         continue
                     if _is_everyday_word(match, term, profile):
                         continue
-                    if term in word_names and not _names_a_person(match):
+                    # Ein wortgleicher Name in Kleinschreibung ist das Wort ("wir warten lange"); auch in
+                    # entkodierten Fassungen und Linkzielen zaehlt dort nur der volle Name.
+                    if term.casefold() in word_names and (match.group(0)[:1].islower() or not _names_a_person(match)):
                         continue
                     return True
 

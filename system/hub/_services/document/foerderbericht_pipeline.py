@@ -706,6 +706,7 @@ class FoerderberichtPipeline:
         from hub._services.document.report_workflow_service import (
             ReportWorkflowService, TempAnonymProfile,
         )
+        from hub._services.document.anonymizer_service import _unread_content_reason
         from hub._services.document.document_pipeline import DocumentPipeline, extraction_failed, not_considered
 
         result.step = "prompt"
@@ -724,10 +725,13 @@ class FoerderberichtPipeline:
         )
         collector = DocumentPipeline()
         scan = collector.scan_folder(str(client_dir))
-        result.warnings = not_considered(client_dir, scan.documents, include_extended=True)
+        result.warnings = not_considered(data_roh, scan.documents, include_extended=True)
         result.warnings += [f"Nicht lesbar und deshalb ausgelassen: {doc.filename} (kein Text lesbar)"
                             for doc in scan.documents if doc.category.value != "skip"
                             and extraction_failed(collector._extract_text_from_file(doc.path))]
+        # Der lokale Weg liest nur den Text: Anhaenge und eingebettete Teile fehlen im Bericht.
+        result.notes = [f"{doc.filename}: nur der Text wurde gelesen ({reason})" for doc in scan.documents
+                        if doc.category.value != "skip" and (reason := _unread_content_reason(doc.path))]
         session.bundle = collector.extract_bundle(
             scan.documents, include_extended=True, anonym_profile=None
         )
@@ -752,6 +756,7 @@ class FoerderberichtPipeline:
             "mappings": {},
             "fake_geburtsdatum": geburtsdatum,
             "warnings": result.warnings,
+            "notes": result.notes,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         result.steps_completed.append(f"prompt (lokal, ohne Anonymisierung): {len(prompt)} Zeichen")
         result.output_path = prompt_file

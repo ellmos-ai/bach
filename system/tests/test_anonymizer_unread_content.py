@@ -5,7 +5,9 @@
 import sys
 import types
 import zipfile
+from email import policy
 from email.message import EmailMessage
+from email.parser import BytesParser
 from pathlib import Path
 
 import pytest
@@ -322,7 +324,7 @@ def test_every_file_that_is_left_out_is_named(tmp_path: Path, from_folder: bool)
         case.rename(workflow.base_path / "data_roh")
         workflow.anonymize_to_bundles(session, include_extended=True)
 
-    for name in ("Brief.rtf", "Foto.jpg", "Leer.txt", "Notiz.txt"):
+    for name in ("Brief.rtf", "Foto.jpg", "Leer.txt", "Ordner temp (1 Datei"):
         assert any(name in w for w in session.warnings), (name, session.warnings)
     assert not any("Protokoll.txt" in w for w in session.warnings), session.warnings
 
@@ -377,3 +379,83 @@ def test_hints_file_has_two_groups():
     assert text.index("Ausgelassene Dateien") < text.index("Foto.jpg")
     assert text.index("Verarbeitet, aber bitte prüfen") < text.index("Post.eml")
     assert "Ausgelassene" not in _hints_text([], ["x"])
+
+
+def test_local_mode_names_files_beside_the_client_folder(tmp_path: Path):
+    from hub._services.document.foerderbericht_pipeline import FoerderberichtPipeline
+
+    folder = tmp_path / "data_roh" / "Muster, Max"
+    folder.mkdir(parents=True)
+    (folder / "Protokoll.txt").write_text("Der Termin fand statt.", encoding="utf-8")
+    (tmp_path / "data_roh" / "Lose.txt").write_text("Vermerk.", encoding="utf-8")
+    (tmp_path / "data_roh" / "Lose.jpg").write_bytes(b"x")
+
+    result = FoerderberichtPipeline(base_path=tmp_path).prepare_prompt(anonymize=False, client_name="Max Muster")
+
+    assert result.success, result.error
+    assert all(any(name in w for w in result.warnings) for name in ("Lose.txt", "Lose.jpg")), result.warnings
+
+
+BODY = "Das Bildungsamt prüft das Bild.\nBericht.png und Anna.png liegen bei, e wie immer.\n"
+HTML = "<p>Das Bildungsamt prüft das Bild.</p>{img}<p>Bericht.png, Anna.png, cid:nur-text und [cid:x] bleiben.</p>\n"
+
+
+@pytest.mark.parametrize("name", ["Bild", "e", "Bericht.png", "Anna.png"])
+def test_removing_a_picture_leaves_every_other_character(tmp_path: Path, name: str):
+    message = EmailMessage()
+    message["From"] = "stelle@amt.example"
+    message.set_content(BODY + f"[image: {name}]\n[cid:{name}@amt]\n")
+    message.add_alternative(HTML.format(img=f'<img src="cid:{name}@amt" alt="{name}">'), subtype="html")
+    message.get_payload()[1].add_related(b"\x89PNG", maintype="image", subtype="png", cid=f"<{name}@amt>",
+                                         filename=name, disposition="inline")
+    path = tmp_path / "post.eml"
+    path.write_bytes(message.as_bytes())
+
+    assert anon._strip_inline_images(path) == 1
+    plain, markup = _texts(path)
+    assert plain == BODY + "\n\n"
+    assert markup == HTML.format(img="")
+
+
+def test_data_pictures_are_removed_and_counted(tmp_path: Path):
+    style = "<style>body {{ background-image: {url}; color: red }}</style>"
+    text = "<p>Hallo, data:image/png steht hier nur als Text.</p>\n"
+    message = EmailMessage()
+    message["From"] = "stelle@amt.example"
+    message.set_content(
+        style.format(url="url('data:image/png;base64,AAAA')")
+        + '<img src="data:image/png;base64,BBBB" alt="Logo">'
+        + '<div style="background:url(data:image/gif;base64,CCCC)">x</div>'
+        + '<table background="data:image/png;base64,DDDD"></table>' + text, subtype="html")
+    path = tmp_path / "post.eml"
+    path.write_bytes(message.as_bytes())
+
+    assert anon._strip_inline_images(path) == 4
+    (markup,) = _texts(path)
+    assert not any(data in markup for data in ("AAAA", "BBBB", "CCCC", "DDDD", "Logo"))
+    assert markup == (style.format(url="url()") + '<div style="background:url()">x</div>'
+                      + '<table background=""></table>' + text)
+
+
+def _texts(path: Path) -> list:
+    message = BytesParser(policy=policy.default).parsebytes(path.read_bytes())
+    return [part.get_content() for part in message.walk() if part.get_content_maintype() == "text"]
+
+
+def test_local_mode_names_an_attachment_and_skips_hidden_folders(tmp_path: Path):
+    from hub._services.document.foerderbericht_pipeline import FoerderberichtPipeline
+
+    folder = tmp_path / "data_roh" / "Muster, Max"
+    (folder / ".sync").mkdir(parents=True)
+    (folder / "temp").mkdir()
+    (folder / "Protokoll.txt").write_text("Der Termin fand statt.", encoding="utf-8")
+    (folder / "Post.eml").write_bytes(with_text_attachment().as_bytes())
+    (folder / ".sync" / "status.dat").write_bytes(b"x")
+    for name in ("a.txt", "b.txt", "c.jpg"):
+        (folder / "temp" / name).write_text("Entwurf", encoding="utf-8")
+
+    result = FoerderberichtPipeline(base_path=tmp_path).prepare_prompt(anonymize=False, client_name="Max Muster")
+
+    assert result.success, result.error
+    assert any("Post.eml" in n and "Anhang" in n for n in result.notes), result.notes
+    assert result.warnings == ["Nicht berücksichtigt: Ordner Muster, Max/temp (3 Dateien, ausgenommener Ordner)"], result.warnings

@@ -3,7 +3,8 @@
 ## Unreleased — Anonymisierer: einzelne Namensteile, Signatur-Logos, ungelesene Mail-Reste
 
 - Von weiteren Personen (`weitere_namen`) werden Vor- und Nachname auch allein ersetzt; wortgleiche Namen nur als Name. Titelketten werden nie als Name ersetzt. Von der Titel-Ausnahme übersprungene Einträge werden gezählt gemeldet.
-- `.eml`: Eingebettete Bilder werden samt Verweis entfernt und gezählt, statt die Mail abzulehnen. Ungelesene Kopfzeilen, Vor- und Nachspann werden entfernt; ein durch HTML-Tags geteilter Name lässt die Datei scheitern.
+- `.eml`: Eingebettete Bilder werden samt Verweis entfernt und gezählt, statt die Mail abzulehnen. Ungelesene Kopfzeilen, Vor- und Nachspann werden entfernt; ein durch HTML-Tags geteilter Name lässt die Datei scheitern. `data:`-Bilder werden mit entfernt, der Fließtext bleibt unverändert. Titel brauchen eine Wortgrenze (Herrmann, Frauke); kleingeschriebene wortgleiche Namen lehnen keine Datei ab.
+- Der Weg ohne Anonymisierung nennt Dateien, aus denen nur der Text gelesen wurde; ausgenommene Ordner stehen als eine Zeile mit Anzahl in den Hinweisen, versteckte Ordner gar nicht.
 - Die `.hinweise.txt` trennt „Ausgelassene Dateien“ von „Verarbeitet, aber bitte prüfen“ (entfernte Bilder je Mail). Bei Hinweisen bleiben die Ausgangsdateien erhalten.
 
 ## Unreleased — Anonymisierer meldet keinen Erfolg mehr, wenn etwas ungelesen blieb

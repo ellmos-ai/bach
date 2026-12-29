@@ -159,22 +159,28 @@ def extraction_failed(text: str) -> bool:
 def not_considered(folder: Path, documents, include_extended: bool) -> List[str]:
     """Hinweiszeilen fuer alle Dateien unter folder, die nicht in den Bericht eingehen, bevor etwas gelesen wird."""
     categories = {doc.path: doc.category.value for doc in documents}
-    lines = []
+    excluded = {path.parent for path, category in categories.items() if category == "skip"}
+    lines, folders = [], {}
     for path in sorted(folder.rglob("*")):
-        if not path.is_file() or path.name.startswith((".", "~$")) or path.name.lower() in ("thumbs.db", "desktop.ini"):
+        relative = path.relative_to(folder)
+        if (not path.is_file() or path.name.startswith("~$") or path.name.lower() in ("thumbs.db", "desktop.ini")
+                or any(part.startswith(".") for part in relative.parts)):
             continue
         category = categories.get(path)
+        if category == "skip" or (category is None and path.parent in excluded):
+            folders[relative.parent] = folders.get(relative.parent, 0) + 1
+            continue
         if category is None and path.suffix.lower() in SUPPORTED_EXTENSIONS:
             reason = "liegt außerhalb des Klientenordners"
         elif category is None:
             reason = f"Format {path.suffix.lower() or 'ohne Endung'} wird nicht gelesen"
-        elif category == "skip":
-            reason = "liegt in einem ausgenommenen Ordner"
         elif category == "extended" and not include_extended:
             reason = "als nachrangig eingestuft"
         else:
             continue
         lines.append(f"Nicht berücksichtigt: {path.name} ({reason})")
+    lines += [f"Nicht berücksichtigt: Ordner {name.as_posix()} ({count} {'Datei' if count == 1 else 'Dateien'}, "
+              "ausgenommener Ordner)" for name, count in folders.items()]
     return lines
 
 

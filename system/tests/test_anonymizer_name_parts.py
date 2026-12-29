@@ -1,6 +1,9 @@
 """Von weiteren Personen wird jeder Namensbestandteil erkannt, auch wenn er allein steht."""
 
 import sys
+from email import policy
+from email.message import EmailMessage
+from email.parser import BytesParser
 from pathlib import Path
 
 import pytest
@@ -133,3 +136,50 @@ def test_skipped_officials_are_reported_without_names(capsys):
     assert profile.skipped_officials == 1
     out = capsys.readouterr().out
     assert "1 Eintr" in out and "Kranewitter" not in out
+
+
+@pytest.mark.parametrize("name", ["Herrmann", "Herrlich", "Pdarsky", "Frauke Lindner", "Ida Frauendorf"])
+def test_names_that_start_like_a_title_stay_whole(name: str):
+    mappings = {"names": {"Quirin": "Adalwin"}}
+    service()._add_scanned_mappings(mappings, {"ner_person_names": [f"Quirin und {name}"]})
+
+    assert name in mappings["names"], mappings["names"]
+
+
+# Nachname -> Satz mit demselben Wort in seiner gewoehnlichen Bedeutung ("" = keins)
+SURNAMES = {
+    "Herrmann": "", "Herrlich": "Das Wetter war herrlich.", "Herrndorf": "", "Frauendorf": "", "Frauenholz": "",
+    "Frauke": "", "Drews": "", "Drechsler": "", "Profit": "Der Profit war klein.", "Profe": "", "Medick": "",
+    "Meder": "", "Pdarsky": "", "Dentler": "", "Naterer": "", "Juraschek": "", "Philipp": "", "Habila": "",
+    "Dorn": "Ein dorn steckte im Finger.", "Lange": "Wir warten lange.", "Neu": "Sie ist neu hier.",
+    "Klein": "Das Heft ist klein.", "Kurz": "Er blieb nur kurz.", "Gut": "Das ging gut.", "Bald": "Bis bald.",
+    "Sommer": "Im Sommer war es warm.", "Winter": "Der Winter kam.", "Freitag": "Am Freitag ist frei.",
+    "Mai": "Im Mai blüht es.", "Engel": "Sie malte einen Engel.", "König": "Der König lacht.",
+    "Vogel": "Ein Vogel sang.", "Wolf": "Der Wolf heult.", "Stein": "Er warf einen Stein.",
+    "Bauer": "Der Bauer pflügt.", "Schwarz": "Die Tafel ist schwarz.", "Weiß": "Die Wand ist weiß.",
+    "Stark": "Der Wind war stark.", "Koch": "Der Koch rief.", "Fuchs": "Ein Fuchs lief vorbei.",
+    "Richter": "Der Richter kam.", "Frank": "Er sprach frank und frei.",
+}
+
+
+@pytest.mark.parametrize("surname, ordinary", SURNAMES.items())
+@pytest.mark.parametrize("suffix", [".txt", ".eml"])
+def test_surname_is_replaced_and_its_word_never_blocks(tmp_path: Path, surname: str, ordinary: str, suffix: str):
+    text = f"Frau {surname} kam heute.\nGestern hat {surname} angerufen.\n{ordinary}\n"
+    profile = service().create_profile("Quirin Zwetschgenbaum", "01.01.2015", weitere_namen=[f"Ottilie {surname}"])
+    path = tmp_path / f"a{suffix}"
+    if suffix == ".txt":
+        path.write_text(text, encoding="utf-8")
+    else:
+        message = EmailMessage()
+        message["From"] = "stelle@amt.example"
+        message.set_content(text)
+        message.add_alternative("".join(f"<p>{line}</p>" for line in text.splitlines()), subtype="html")
+        path.write_bytes(message.as_bytes())
+
+    assert service().anonymize_file(str(path), profile)[0]
+    out = path.read_text(encoding="utf-8") if suffix == ".txt" else "".join(
+        part.get_content() for part in BytesParser(policy=policy.default).parsebytes(path.read_bytes()).walk()
+        if part.get_content_maintype() == "text")
+    assert f"Frau {surname}" not in out and f"hat {surname} angerufen" not in out, out
+    assert ordinary in out, out
