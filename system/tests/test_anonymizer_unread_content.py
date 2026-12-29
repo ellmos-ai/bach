@@ -6,10 +6,12 @@ import shutil
 import sys
 import types
 import zipfile
+import re
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -520,3 +522,72 @@ def test_a_refused_file_has_a_reason_without_the_name(tmp_path: Path):
     (folder / "a.txt").write_text("x", encoding="utf-8")
     ReportWorkflowService._report_left_out(session, refused_by, folder / "a.txt")
     assert any("gewöhnliches Wort" in w for w in session.warnings), session.warnings
+
+def greedy_model(monkeypatch):
+    """Namensmodell, das wie das echte ueber Zeilen, Zellen und Spalten hinweg liest."""
+    span = re.compile(r"Ottilie Kranewitter(?:\s+(?:Logop\u00e4die|Quirin Moosgruber))?|Ottilie\s+Kranewitter")
+
+    def model(text):
+        ents = [SimpleNamespace(label_="PER", text=m.group(0), start_char=m.start(), end_char=m.end())
+                for m in span.finditer(text)]
+        return SimpleNamespace(ents=ents)
+
+    model.max_length = 10**6
+    monkeypatch.setattr(anon, "SPACY_AVAILABLE", True)
+    monkeypatch.setattr(anon, "NER_MODELS", ("fake",))
+    monkeypatch.setattr(anon, "_get_spacy_model", lambda name: model)
+    monkeypatch.setattr(anon, "_spacy_model_cache", {})
+
+
+def _mail_with(tmp_path: Path, markup: str):
+    """Markup danach und die gelernten Namen; eine zweite Datei der Akte darf das Wort nicht verlieren."""
+    message = mail()
+    message.add_alternative(markup + "\n", subtype="html")
+    path = tmp_path / "post.eml"
+    path.write_bytes(message.as_bytes())
+    anonymizer, person = service(), profile()
+    assert anonymizer.anonymize_file(str(path), person)[0]
+    second = tmp_path / "zweite.txt"
+    second.write_text("Die Logop\u00e4die findet dienstags statt.", encoding="utf-8")
+    assert anonymizer.anonymize_file(str(second), person)[0]
+    assert second.read_text(encoding="utf-8") == "Die Logop\u00e4die findet dienstags statt."
+    return _texts(path)[1], " ".join(person.mappings["names"])
+
+
+@pytest.mark.parametrize("markup", [
+    "<ul><li>{n}</li><li>{w}</li></ul>", "<table><tr><td>{n}</td><td>{w}</td></tr></table>",
+    "<p>{n}</p><p>{w}</p>", "<div>{n}</div><div>{w}</div>", "<p>{n}<br>{w}</p>"])
+def test_the_word_after_a_name_stays(tmp_path: Path, monkeypatch, markup):
+    greedy_model(monkeypatch)
+    out, learned = _mail_with(tmp_path, markup.format(n="Ottilie Kranewitter", w="Logop\u00e4die"))
+    assert "Kranewitter" not in out and "Logop\u00e4die" in out, out
+    assert "Logop" not in learned, learned
+
+
+def test_two_names_in_neighbouring_cells_are_both_replaced(tmp_path: Path, monkeypatch):
+    greedy_model(monkeypatch)
+    out, _ = _mail_with(tmp_path, "<table><tr><td>Ottilie Kranewitter</td><td>Quirin Moosgruber</td></tr></table>")
+    assert "Kranewitter" not in out and "Moosgruber" not in out, out
+
+
+def test_a_name_split_by_inline_tags_is_refused_not_leaked(tmp_path: Path, monkeypatch):
+    greedy_model(monkeypatch)
+    message = mail()
+    message.add_alternative("<p><b>Ottilie</b> <i>Kranewitter</i> kam.</p>\n", subtype="html")
+    path = tmp_path / "post.eml"
+    path.write_bytes(message.as_bytes())
+    assert not service().anonymize_file(str(path), profile())[0]
+
+
+def test_local_mode_names_an_embedded_picture(tmp_path: Path):
+    from hub._services.document.foerderbericht_pipeline import FoerderberichtPipeline
+
+    folder = tmp_path / "data_roh" / "Muster, Max"
+    folder.mkdir(parents=True)
+    (folder / "Post.eml").write_bytes(with_signature_logo().as_bytes())
+
+    result = FoerderberichtPipeline(base_path=tmp_path).prepare_prompt(anonymize=False, client_name="Max Muster")
+
+    assert result.success, result.error
+    assert any("Post.eml" in note and "Bild" in note for note in result.notes), result.notes
+
