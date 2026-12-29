@@ -1432,7 +1432,8 @@ class TaskLeaseClient:
                 columns = predicates["columns"]
                 # Legacy isolated schemas need not have created_at.
                 total = conn.execute(f"SELECT COUNT(*) FROM tasks WHERE {where}").fetchone()[0]
-                order = ("CASE UPPER(TRIM(priority)) "
+                order = "COALESCE(needs_split, 0) DESC, " if "needs_split" in columns else ""
+                order += ("CASE UPPER(TRIM(priority)) "
                          "WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN '1' THEN 1 WHEN 'HIGH' THEN 1 WHEN 'HOCH' THEN 1 WHEN 'KRITISCH' THEN 1 "
                          "WHEN 'P2' THEN 2 WHEN '2' THEN 2 WHEN 'MEDIUM' THEN 2 WHEN 'MITTEL' THEN 2 WHEN 'WICHTIG' THEN 2 "
                          "WHEN 'P3' THEN 3 WHEN '3' THEN 3 WHEN 'LOW' THEN 3 WHEN 'NIEDRIG' THEN 3 WHEN 'NORMAL' THEN 3 "

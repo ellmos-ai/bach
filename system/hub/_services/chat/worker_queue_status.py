@@ -12,7 +12,7 @@ REJECTIONS = frozenset({
     "pickup_category", "pickup_priority", "pickup_tags", "excluded_tag",
     "repository_capability_missing", "repository_unverified", "repository_not_allowed",
     "repository_changed",
-    "ownership", "deferred_version", "changed_selection", "held", "not_claimable",
+    "ownership", "needs_split", "deferred_version", "changed_selection", "held", "not_claimable",
     "dependencies_unfinished", "dependencies_missing", "dependencies_invalid", "status_not_claimable",
     "creator_priority", "stale_task_version", "already_held_by_caller",
     "completion_guard", "conflict", "unresolved_tool_trace",
@@ -113,7 +113,7 @@ def queue_waiting_activity(raw):
     labels = {
         "pickup_category": "Kategorie", "pickup_priority": "Priorität",
         "pickup_tags": "erforderliche Tags", "excluded_tag": "ausgeschlossene Tags",
-        "pickup_filter": "Auswahlfilter", "slot_binding": "Slot", "model_binding": "Modell",
+        "pickup_filter": "Auswahlfilter", "slot_binding": "Slot", "model_binding": "Modell", "needs_split": "Zerlegung erforderlich",
         "explicit_slot_required": "Slotzuweisung fehlt", "selection_policy_unavailable": "Auswahlpolicy ungeprüft", "ownership": "Zuständigkeit",
         "deferred_version": "unveränderte Rückgabe", "changed_selection": "Task geändert",
         "held": "fremde Lease", "not_claimable": "Status/Abhängigkeiten",
