@@ -350,3 +350,16 @@ async def test_provider_cloud_route_is_unavailable_without_ner(monkeypatch):
                              route_id="cloud_attested_route_1", route_ref="x" * 32,
                              allow_fallback=False, local_only=False)
     assert sent == []
+
+
+def test_api_shows_check_notes_in_the_warning_field(api, monkeypatch):
+    from types import SimpleNamespace
+
+    def anonymize(self, session, include_extended=False):
+        session.notes.append("Aus Post.eml wurde 1 eingebettetes Bild entfernt.")
+        return SimpleNamespace(core_count=0, stufe2_count=0, extended_count=0)
+
+    monkeypatch.setattr(rws.ReportWorkflowService, "anonymize_to_bundles", anonymize)
+    sid = _session(api)
+    res = api.post(f"/api/report/session/{sid}/anonymize", json={}).json()
+    assert "Bitte prüfen: Aus Post.eml wurde 1 eingebettetes Bild entfernt." in res["warnings"], res
