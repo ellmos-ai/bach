@@ -1,5 +1,9 @@
 # BACH Changelog
 
+## Unreleased — Test für den Berichts-Starter läuft wieder und in der CI
+
+- `test_control_main_passes_configured_dependencies_without_starting_other_work` scheiterte seit der Einführung von `_control_only_mode` mit einem NameError. Aufgefallen ist es nicht, weil `system/tests/test_report_host_loader.py` nicht in der CI-Liste stand; jetzt steht die Datei dort. Kein Produktcode geändert.
+
 ## Unreleased — Förderbericht: Nachweis der Rückübersetzung vor dem Cloud-Aufruf
 
 - `BachDocumentAnonymizerPort` kennt `verify_restore_ready`. Der Förderplaner verlangt die Funktion im Cloud-Modus, bevor pseudonymisierter Text das Gerät verlässt. Der Anschluss prüft, dass Lauf, Quellen und Belege genau zu den ausgegebenen Fassungen passen, und fragt dann den Wirt, ob die lokale Zuordnung vollständig und umkehrbar ist. Jede Abweichung sperrt den Lauf.

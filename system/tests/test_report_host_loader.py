@@ -90,7 +90,7 @@ def test_exception_never_logs_private_content(monkeypatch, capsys, caplog, phase
 def test_control_main_passes_configured_dependencies_without_starting_other_work():
     # Execute the actual main function alone; avoid importing the Telegram runtime.
     source = Path(__file__).resolve().parents[1] / "hub/_services/chat/telegram_chat.py"
-    tree = ast.parse(source.read_text())
+    tree = ast.parse(source.read_text(encoding="utf-8"))
     main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
     calls = []
     dependencies = {"document_reader": object()}
@@ -100,6 +100,8 @@ def test_control_main_passes_configured_dependencies_without_starting_other_work
     try:
         namespace = {
             "CONFIG": {"reports": config()},
+            # Control-only: der Telegram-Import entfällt, geprüft wird nur die Übergabe.
+            "_control_only_mode": lambda: True,
             "start_control_api": lambda **kwargs: (calls.append(kwargs) or None),
         }
         exec(compile(ast.Module(body=[main], type_ignores=[]), str(source), "exec"), namespace)
