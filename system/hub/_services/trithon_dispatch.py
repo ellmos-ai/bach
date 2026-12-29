@@ -365,9 +365,28 @@ def execute_intent_v1(
         evidence_with_fence["host"] = host
         receipt = generate_receipt(run, assignment, outcome, evidence_with_fence)
 
-        # 6b. Outcome für Lease-Release bestimmen; Release erfolgt im finally-Block
-        #     (fail-closed: bei Backendfehlern wird der Lease in jedem Fall zurückgegeben).
+        # 6b. Task per Lease-Release abschließen. Verweigert die Task-DB das (fremde
+        #     Übernahme, neuer Fence), ist der Lauf nicht erfolgreich. Bei Backendfehlern
+        #     gibt der finally-Block den Lease zurück.
         outcome_val = "done" if outcome.get("status") == "done" else "return"
+        task_version = lease_ack.task_version
+        try:
+            client.release(
+                ticket.task_id,
+                lease_id=lease_id,
+                fence=fence,
+                task_version=task_version,
+                outcome=outcome_val,
+                result_ref=f"run:{run_id}",
+                note=f"Trithon dispatch receipt {receipt.signature}",
+            )
+        except LeaseDeniedError as exc:
+            lease_held = False
+            finish_assignment(assignment, status="interrupted",
+                              reason=f"lease_release_failed_{exc.reason}", path=str(ticket.slots_path))
+            return dict(success=False, status="release_failed", reason=exc.reason,
+                        ticket_id=ticket.ticket_id, task_id=ticket.task_id,
+                        assignment_id=assignment.assignment_id, run_id=run_id)
 
         # Ledger is evidence only; terminal receipt follows authoritative release.
         dispatch_to_ticket_master(ticket, receipt)
