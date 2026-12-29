@@ -4,11 +4,14 @@
 
 - Von weiteren Personen (`weitere_namen`) werden Vor- und Nachname auch allein ersetzt; wortgleiche Namen nur als Name. Titelketten werden nie als Name ersetzt. Von der Titel-Ausnahme übersprungene Einträge werden gezählt gemeldet.
 - `.eml`: Eingebettete Bilder werden samt Verweis entfernt und gezählt, statt die Mail abzulehnen. Ungelesene Kopfzeilen, Vor- und Nachspann werden entfernt; ein durch HTML-Tags geteilter Name lässt die Datei scheitern.
+- Die `.hinweise.txt` trennt „Ausgelassene Dateien“ von „Verarbeitet, aber bitte prüfen“ (entfernte Bilder je Mail). Bei Hinweisen bleiben die Ausgangsdateien erhalten.
 
 ## Unreleased — Anonymisierer meldet keinen Erfolg mehr, wenn etwas ungelesen blieb
 
 - `.eml`/`.msg` mit Anhang, eingebettetem Bild oder angehängter Mail, PDF mit eingebetteter Datei und `.docx`/`.xlsx` mit fremden Teilen werden abgelehnt. Die Akte läuft ohne die Datei weiter und nennt sie mit Grund.
 - Linkziele in `.xlsx` werden ersetzt. Die Rest-Prüfung liest zusätzlich die entkodierte Fassung (URL-Kodierung, HTML-Entities). Das Vorschaubild in `.docx` wird entfernt.
+- Jede Datei, die nicht in den Bericht eingeht (unbekanntes Format, ausgenommener Ordner, außerhalb des Klientenordners, kein lesbarer Text), steht mit Dateiname und Grund in den Hinweisen.
+- Ließ sich keine Datei lesen, bricht der Lauf mit dieser Liste ab und erzeugt keinen Bericht.
 
 ## Unreleased — Test für den Berichts-Starter läuft wieder und in der CI
 

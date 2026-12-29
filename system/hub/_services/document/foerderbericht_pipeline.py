@@ -65,6 +65,13 @@ class PipelineResult:
     duration_s: float = 0.0
     steps_completed: List[str] = field(default_factory=list)  # geht im Chat-Werkzeug an das Modell
     warnings: List[str] = field(default_factory=list)  # mit Dateinamen, nur fuer die lokale Ausgabe
+    notes: List[str] = field(default_factory=list)  # verarbeitet, aber bitte pruefen; ebenfalls mit Dateinamen
+
+
+def _hints_text(warnings: List[str], notes: List[str]) -> str:
+    """Inhalt der .hinweise.txt: was fehlt, getrennt von dem, was verarbeitet wurde und geprueft werden sollte."""
+    groups = [("Ausgelassene Dateien", warnings), ("Verarbeitet, aber bitte prüfen", notes)]
+    return "\n\n".join("\n".join([title, *lines]) for title, lines in groups if lines) + "\n"
 
 
 class PipelineError(Exception):
@@ -494,6 +501,7 @@ class FoerderberichtPipeline:
             data_ano = self.base_path / "data_ano"
             ano_count = len(list(data_ano.rglob("*"))) if data_ano.exists() else 0
             result.warnings = list(session.warnings)
+            result.notes = list(session.notes)
             result.steps_completed.append(
                 f"anonymisierung: {ano_count} Dateien, "
                 f"{getattr(anon_result, 'core_count', '?')} CORE"
@@ -537,6 +545,7 @@ class FoerderberichtPipeline:
                 "mappings": profile.mappings,
                 "fake_geburtsdatum": profile.fake_geburtsdatum,
                 "warnings": result.warnings,
+                "notes": result.notes,
             }
             session_file = data_bundled / "session_info.json"
             session_file.write_text(
@@ -550,6 +559,8 @@ class FoerderberichtPipeline:
         except Exception as e:
             result.success = False
             result.error = f"Fehler in '{result.step}': {e}"
+            if getattr(e, "code", "") == "no_readable_documents" and result.warnings:
+                result.error += chr(10) + chr(10).join(result.warnings)  # Dateinamen: nur lokale Ausgabe
 
         result.duration_s = time.time() - start_time
         # OneDrive bleibt pausiert bis finish_report fertig ist
@@ -615,6 +626,7 @@ class FoerderberichtPipeline:
                 )
             session_info = json.loads(session_file.read_text(encoding="utf-8"))
             result.warnings = result.warnings or session_info.get("warnings", [])
+            result.notes = result.notes or session_info.get("notes", [])
 
             # Session + Profil rekonstruieren
             result.step = "bericht"
@@ -649,18 +661,22 @@ class FoerderberichtPipeline:
             result.output_path = clean_dest
             result.steps_completed.append("bericht: erstellt")
             result.steps_completed.extend(f"bericht: Warnung: {w}" for w in session.warnings)
-            if result.warnings:  # session_info.json verschwindet beim Aufraeumen; Dateinamen nie in die Schritte
-                clean_dest.with_suffix(".hinweise.txt").write_text("\n".join(result.warnings) + "\n", encoding="utf-8")
+            if result.warnings or result.notes:  # session_info.json verschwindet beim Aufraeumen; Namen nie in die Schritte
+                clean_dest.with_suffix(".hinweise.txt").write_text(
+                    _hints_text(result.warnings, result.notes), encoding="utf-8")
                 result.steps_completed.append(
-                    f"hinweise: {len(result.warnings)} ausgelassen, Namen und Gruende neben dem Bericht (.hinweise.txt)")
+                    f"hinweise: {len(result.warnings)} ausgelassen, {len(result.notes)} zu pruefen, "
+                    "Namen und Gruende neben dem Bericht (.hinweise.txt)")
 
             # Cleanup
             if auto_cleanup:
                 result.step = "cleanup"
-                # Eine ausgelassene Datei steckt nicht im Bericht; data_roh/ ist vielleicht ihr einziger Ort.
-                self._cleanup_pipeline(session, workflow, keep_raw=bool(result.warnings))
+                # Ausgelassene Dateien und entfernte Bilder stecken nicht im Bericht; data_roh/ ist vielleicht ihr
+                # einziger Ort.
+                keep_raw = bool(result.warnings or result.notes)
+                self._cleanup_pipeline(session, workflow, keep_raw=keep_raw)
                 result.steps_completed.append(
-                    "cleanup: erledigt" + (", data_roh bleibt wegen ausgelassener Dateien" if result.warnings else ""))
+                    "cleanup: erledigt" + (", data_roh bleibt wegen der Hinweise" if keep_raw else ""))
 
             result.success = True
 
@@ -690,7 +706,7 @@ class FoerderberichtPipeline:
         from hub._services.document.report_workflow_service import (
             ReportWorkflowService, TempAnonymProfile,
         )
-        from hub._services.document.document_pipeline import DocumentPipeline
+        from hub._services.document.document_pipeline import DocumentPipeline, extraction_failed, not_considered
 
         result.step = "prompt"
         subdirs = [d for d in sorted(data_roh.iterdir()) if d.is_dir() and not d.name.startswith(".")]
@@ -708,6 +724,10 @@ class FoerderberichtPipeline:
         )
         collector = DocumentPipeline()
         scan = collector.scan_folder(str(client_dir))
+        result.warnings = not_considered(client_dir, scan.documents, include_extended=True)
+        result.warnings += [f"Nicht lesbar und deshalb ausgelassen: {doc.filename} (kein Text lesbar)"
+                            for doc in scan.documents if doc.category.value != "skip"
+                            and extraction_failed(collector._extract_text_from_file(doc.path))]
         session.bundle = collector.extract_bundle(
             scan.documents, include_extended=True, anonym_profile=None
         )
@@ -731,6 +751,7 @@ class FoerderberichtPipeline:
             "original_name": client_name,
             "mappings": {},
             "fake_geburtsdatum": geburtsdatum,
+            "warnings": result.warnings,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         result.steps_completed.append(f"prompt (lokal, ohne Anonymisierung): {len(prompt)} Zeichen")
         result.output_path = prompt_file

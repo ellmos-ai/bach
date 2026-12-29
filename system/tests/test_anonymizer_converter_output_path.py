@@ -14,6 +14,7 @@ werden durch synthetische Texte ersetzt, Pfadlogik und Dateioperationen sind ech
 
 import hashlib
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,14 @@ def _profile():
         fake_geburtsdatum="07.04.2014",
         mappings={"names": {"Max Mustermann": "Felix Bergmann"}, "dates": {"02.03.2014": "07.04.2014"}},
     )
+
+
+@pytest.fixture(autouse=True)
+def _msg_without_attachments(monkeypatch):
+    """Die Attrappen-Bytes sind keine echte .msg: die Anhangpruefung bekommt eine Mail ohne Anhang."""
+    message = types.SimpleNamespace(attachments=[], close=lambda: None)
+    monkeypatch.setattr(anonymizer_service, "extract_msg",
+                        types.SimpleNamespace(openMsg=lambda path: message), raising=False)
 
 
 def _fake_extractors(monkeypatch):
