@@ -1597,6 +1597,9 @@ Interpersonelle Interaktionen:
         reason = anonymizer.unreadable_reason(source)
         warning = (f"Nicht lesbar und deshalb ausgelassen: {source.name} ({reason})" if reason
                    else f"Nicht anonymisiert, aus data_ano entfernt: {source.name}")
+        category = "" if reason else getattr(anonymizer, "rejection_reason", "")
+        if category:
+            warning += f" ({category})"
         if warning not in session.warnings:
             session.warnings.append(warning)
         return bool(reason)

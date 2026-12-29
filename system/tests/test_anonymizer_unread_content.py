@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Nichts Ungelesenes darf als Erfolg durchgehen; eine abgelehnte Datei wird mit Grund genannt."""
 
+import shutil
 import sys
 import types
 import zipfile
@@ -321,7 +322,7 @@ def test_every_file_that_is_left_out_is_named(tmp_path: Path, from_folder: bool)
     if from_folder:
         workflow.anonymize_to_bundles_from_folder(session, str(case), include_extended=True)
     else:
-        case.rename(workflow.base_path / "data_roh")
+        shutil.copytree(case, workflow.base_path / "data_roh", dirs_exist_ok=True)
         workflow.anonymize_to_bundles(session, include_extended=True)
 
     for name in ("Brief.rtf", "Foto.jpg", "Leer.txt", "Ordner temp (1 Datei"):
@@ -356,7 +357,7 @@ def test_pipeline_aborts_and_lists_the_files_when_nothing_is_readable(tmp_path: 
 
 def test_file_beside_the_client_folder_is_named_with_the_right_reason(tmp_path: Path):
     case, workflow, session = _case(tmp_path, {"Lose.txt": b"Vermerk.", "Akte/Protokoll.txt": b"Der Termin fand statt."})
-    case.rename(workflow.base_path / "data_roh")
+    shutil.copytree(case, workflow.base_path / "data_roh", dirs_exist_ok=True)
     workflow.anonymize_to_bundles(session, include_extended=True)
 
     assert any("Lose.txt" in w and "außerhalb" in w for w in session.warnings), session.warnings
@@ -459,3 +460,63 @@ def test_local_mode_names_an_attachment_and_skips_hidden_folders(tmp_path: Path)
     assert result.success, result.error
     assert any("Post.eml" in n and "Anhang" in n for n in result.notes), result.notes
     assert result.warnings == ["Nicht berücksichtigt: Ordner Muster, Max/temp (3 Dateien, ausgenommener Ordner)"], result.warnings
+
+
+def test_a_name_candidate_never_crosses_a_tag(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(anon, "detect_person_names_ner",
+                        lambda text, **kwargs: ["Ottilie Kranewitter", "Text.</p", "span>Termin"])
+    monkeypatch.setattr(anon, "_confirmed_names", lambda names, text: names)
+    message = mail()
+    message.add_alternative("<p>Ottilie Kranewitter steht im <span>Text.</p>\n", subtype="html")
+    path = tmp_path / "post.eml"
+    path.write_bytes(message.as_bytes())
+
+    assert service().anonymize_file(str(path), profile())[0]
+    markup = _texts(path)[1]
+    assert "steht im <span>Text.</p>" in markup and "Kranewitter" not in markup, markup
+
+
+def test_only_brackets_that_belong_to_a_removed_picture_go(tmp_path: Path):
+    keep = "[image: siehe Anlage 3]\n[cid: Aktenzeichen 7]\n"
+    message = EmailMessage()
+    message["From"] = "stelle@amt.example"
+    message.set_content(keep + "[image: logo.png]\n[cid:logo@amt]\n[image: Wappen]\n")
+    message.add_alternative('<img src="cid:logo@amt" alt="Wappen">\n', subtype="html")
+    message.get_payload()[1].add_related(b"\x89PNG", maintype="image", subtype="png", cid="<logo@amt>",
+                                         filename="logo.png", disposition="inline")
+    path = tmp_path / "post.eml"
+    path.write_bytes(message.as_bytes())
+
+    assert anon._strip_inline_images(path) == 1
+    assert _texts(path)[0] == keep + "\n\n\n"
+
+
+def test_data_pictures_in_object_and_wrapped_href_are_removed(tmp_path: Path):
+    message = EmailMessage()
+    message["From"] = "stelle@amt.example"
+    message.set_content('<object data="data:image/png;base64,AAAA"></object>'
+                        '<a href="\ndata:image/png;base64,BBBB">x</a>\n', subtype="html")
+    path = tmp_path / "post.eml"
+    path.write_bytes(message.as_bytes())
+
+    assert anon._strip_inline_images(path) == 2
+    (markup,) = _texts(path)
+    assert "AAAA" not in markup and "BBBB" not in markup, markup
+
+
+def test_a_refused_file_has_a_reason_without_the_name(tmp_path: Path):
+    from hub._services.document.report_workflow_service import ReportWorkflowService
+
+    person = service().create_profile("Quirin Zwetschgenbaum", "01.01.2015", weitere_namen=["Ida Reich"])
+    folder = tmp_path / "in"
+    folder.mkdir()
+    (folder / "a.txt").write_text("Frau Reich kam. Sie ist reich.\n", encoding="utf-8")
+    refused_by = service()
+    assert not refused_by.anonymize_file(str(folder / "a.txt"), person)[0]
+    assert "gewöhnliches Wort" in refused_by.rejection_reason
+    assert "reich" not in refused_by.rejection_reason.casefold()
+
+    session = ReportWorkflowService(base_path=tmp_path / "work").start_session()
+    (folder / "a.txt").write_text("x", encoding="utf-8")
+    ReportWorkflowService._report_left_out(session, refused_by, folder / "a.txt")
+    assert any("gewöhnliches Wort" in w for w in session.warnings), session.warnings
