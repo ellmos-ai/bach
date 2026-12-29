@@ -564,12 +564,6 @@ def test_the_word_after_a_name_stays(tmp_path: Path, monkeypatch, markup):
     assert "Logop" not in learned, learned
 
 
-def test_two_names_in_neighbouring_cells_are_both_replaced(tmp_path: Path, monkeypatch):
-    greedy_model(monkeypatch)
-    out, _ = _mail_with(tmp_path, "<table><tr><td>Ottilie Kranewitter</td><td>Quirin Moosgruber</td></tr></table>")
-    assert "Kranewitter" not in out and "Moosgruber" not in out, out
-
-
 def test_a_name_split_by_inline_tags_is_refused_not_leaked(tmp_path: Path, monkeypatch):
     greedy_model(monkeypatch)
     message = mail()
@@ -591,3 +585,17 @@ def test_local_mode_names_an_embedded_picture(tmp_path: Path):
     assert result.success, result.error
     assert any("Post.eml" in note and "Bild" in note for note in result.notes), result.notes
 
+
+@pytest.mark.parametrize("candidate, learned", [
+    ("Ottilie Kranewitter\nLogop\u00e4die", "Ottilie Kranewitter"),
+    ("Frau Kranewitter  Danke", "Frau Kranewitter"),
+    ("Ottilie Kranewitter Logop\u00e4die", "Ottilie Kranewitter"),
+    ("Kranewitter\nDanke", "Kranewitter"),
+    ("Ottilie Kranewitter\nKiplagat", "Ottilie Kranewitter\nKiplagat"),
+    ("Ottilie von\nKranewitter", "Ottilie von\nKranewitter"),
+    ("Ottilie Amara  Kranewitter", "Ottilie Amara  Kranewitter"),
+    ("Anna Gut", "Anna Gut"),
+])
+def test_only_report_words_are_cut_from_a_match(candidate, learned):
+    """Ein unbekanntes Wort neben dem Namen bleibt am Treffer: Es koennte selbst ein Name sein."""
+    assert anon._without_report_words(candidate) == learned

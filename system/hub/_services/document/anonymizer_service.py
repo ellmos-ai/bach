@@ -1575,7 +1575,7 @@ def _institution_name_end(value: str) -> str:
 # einzige automatische Erkennung fuer unbekannte Drittpersonen (z.B. andere
 # Kinder in Gruppenprotokollen), die sonst nirgends erfasst werden.
 TABLE_ROW_NAME_PATTERN = re.compile(
-    r'^([A-ZÄÖÜ][a-zäöüß]+(?:(?:[^\S\r\n\t]|-)[A-ZÄÖÜ][a-zäöüß]+){1,3})\s*[|\t]',
+    r'^([A-ZÄÖÜ][a-zäöüß]+(?:[\s\-][A-ZÄÖÜ][a-zäöüß]+){1,3})\s*[|\t]',
     re.MULTILINE
 )
 
@@ -1944,20 +1944,33 @@ def ner_ready() -> Tuple[bool, str]:
     return True, ""
 
 
-# Zeile, Zelle oder Spalte; im HTML stehen Tags als Leerzeichen und ergeben ebenfalls zwei davon
-_NAME_BREAK = re.compile("[\\r\\n\\t]+|[ \\u00a0]{2,}")
+# Uebliche Woerter aus Foerderberichten; nur sie werden neben einem Namen nie mitgelernt
+_REPORT_WORDS = frozenset("""
+anamnese beobachtung bericht danke diagnose diagnostik einzelförderung elterngespräch empfehlung entwicklungsbericht
+ergotherapie fazit feinmotorik förderziel förderziele frühförderung grobmotorik gruppe gut heilpädagogik hilfeplan
+kindergarten kommunikation konzentration logopädie motorik pause physiotherapie schule selbstständigkeit sprache
+sprachverständnis teilhabe unterricht verhalten verlauf wahrnehmung ziel
+montag dienstag mittwoch donnerstag freitag samstag sonntag
+""".split())
 
 
-def _name_pieces(candidate: str) -> List[str]:
-    """Ein Treffer ueber eine Zeile, Zelle oder Spalte hinweg: Beginnt er mit einem vollen Namen, zaehlen nur volle Namen.
+def _without_report_words(candidate: str) -> str:
+    """Schneidet Berichtswoerter von den Raendern eines Treffers ("Ottilie Kranewitter  Logopaedie").
 
-    Sonst verschwaende das Wort dahinter ("Logopaedie") mit. In jedem anderen Fall bleibt der Treffer ganz, denn
-    dann ist es womoeglich ein geteilter Name, und ein weggelassener Teil bliebe unbemerkt stehen.
+    Alles andere bleibt: Zu viel Ersetztes holt der Ruecktausch zurueck, ein stehen gebliebener Name bleibt
+    unbemerkt. Steht nur ein Wort daneben und nur ein Leerzeichen dazwischen ("Anna Gut"), kann es der
+    Nachname sein und bleibt.
     """
-    known = DEUTSCHE_VORNAMEN_M | DEUTSCHE_VORNAMEN_W
-    parts = [part.strip() for part in _NAME_BREAK.split(candidate) if part.strip()]
-    full = [part for part in parts if " " in part and not all(word.lower() in known for word in part.split())]
-    return full if full and full[0] == parts[0] else [candidate.strip()]
+    tokens = re.split(r"(\s+)", candidate.strip())
+    names = [i for i in range(0, len(tokens), 2)
+             if tokens[i].strip(".,;:!?()[]{}\"'-").lower() not in _REPORT_WORDS]
+    if not names:
+        return candidate.strip()
+    first, last = names[0], names[-1]
+    apart = all(len(gap) > 1 or gap != " " for gap in (tokens[first - 1:first] + tokens[last + 1:last + 2]))
+    if first == last and not apart:
+        return candidate.strip()
+    return "".join(tokens[first:last + 1])
 
 
 def detect_person_names_ner(text: str, whitelist: Optional[List[str]] = None) -> List[str]:
@@ -1999,8 +2012,10 @@ def detect_person_names_ner(text: str, whitelist: Optional[List[str]] = None) ->
             doc = nlp(chunk)
             chunk_names = set()
             allowed_spans = _whitelist_spans(chunk, whitelist_values)
-            for ent, name in ((ent, part) for ent in doc.ents if ent.label_ in _NER_PERSON_LABELS
-                              for part in _name_pieces(ent.text)):
+            for ent in doc.ents:
+                if ent.label_ not in _NER_PERSON_LABELS:
+                    continue
+                name = _without_report_words(ent.text)
                 if not name or any(ch.isdigit() for ch in name):
                     continue
                 if name.lower() in wl_lower or any(
@@ -2558,8 +2573,7 @@ def _extract_eml_text(filepath: str) -> str:
             if isinstance(payload, str):
                 lines.append(payload)
                 if part.get_content_subtype() == "html":
-                    # Zwischen zwei Block-Tags stehen schon zwei Leerzeichen; ein Umbruch ist nur ein Tag
-                    lines.append(_html_readings(re.sub("(?i)<(?:br|hr)(?![a-z])[^>]*>", "  ", payload))[1])
+                    lines.append(_html_readings(payload)[1])
 
     return "\n".join(lines)
 
@@ -3174,7 +3188,7 @@ class DocumentAnonymizer:
         # Personennamen in Tabellenzeilen (z.B. Teilnehmerlisten in Gruppenprotokollen)
         table_names = TABLE_ROW_NAME_PATTERN.findall(text)
         for name in table_names:
-            cleaned = name.strip()
+            cleaned = _without_report_words(name)
             if cleaned and cleaned not in found["table_row_names"]:
                 if not any(pattern.fullmatch(cleaned) for pattern in _whitelist_patterns(allowed)):
                     found["table_row_names"].append(cleaned)
