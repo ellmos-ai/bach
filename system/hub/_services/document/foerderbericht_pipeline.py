@@ -710,7 +710,7 @@ class FoerderberichtPipeline:
         )
         collector = DocumentPipeline()
         scan = collector.scan_folder(str(client_dir))
-        result.warnings = not_considered(client_dir, scan.documents, include_extended=True)
+        result.warnings = not_considered(data_roh, scan.documents, include_extended=True)
         result.warnings += [f"Nicht lesbar und deshalb ausgelassen: {doc.filename} (kein Text lesbar)"
                             for doc in scan.documents if doc.category.value != "skip"
                             and extraction_failed(collector._extract_text_from_file(doc.path))]

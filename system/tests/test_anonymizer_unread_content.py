@@ -261,3 +261,18 @@ def test_file_beside_the_client_folder_is_named_with_the_right_reason(tmp_path: 
     workflow.anonymize_to_bundles(session, include_extended=True)
 
     assert any("Lose.txt" in w and "außerhalb" in w for w in session.warnings), session.warnings
+
+
+def test_local_mode_names_files_beside_the_client_folder(tmp_path: Path):
+    from hub._services.document.foerderbericht_pipeline import FoerderberichtPipeline
+
+    folder = tmp_path / "data_roh" / "Muster, Max"
+    folder.mkdir(parents=True)
+    (folder / "Protokoll.txt").write_text("Der Termin fand statt.", encoding="utf-8")
+    (tmp_path / "data_roh" / "Lose.txt").write_text("Vermerk.", encoding="utf-8")
+    (tmp_path / "data_roh" / "Lose.jpg").write_bytes(b"x")
+
+    result = FoerderberichtPipeline(base_path=tmp_path).prepare_prompt(anonymize=False, client_name="Max Muster")
+
+    assert result.success, result.error
+    assert all(any(name in w for w in result.warnings) for name in ("Lose.txt", "Lose.jpg")), result.warnings
