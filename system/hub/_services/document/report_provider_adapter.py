@@ -883,6 +883,7 @@ class BachDocumentAnonymizerPort:
         receipt_authority: Any,
         service: Any = None,
         restore_report: Any = None,
+        verify_restore_ready: Any = None,
     ) -> None:
         if service is None:
             from hub._services.document.anonymizer_service import DocumentAnonymizer
@@ -893,7 +894,14 @@ class BachDocumentAnonymizerPort:
         self._profile_factory = profile_factory
         self._receipt_authority = receipt_authority
         self._restore_report = restore_report
+        self._restore_proof = verify_restore_ready
+        if not (callable(restore_report) and callable(verify_restore_ready)):
+            # Providers probe this name before offering the cloud mode. Without a host that can really
+            # restore the report, the method must be absent instead of failing late in ``finish``.
+            self.verify_restore_ready = None
         self._verified_reads: dict[tuple[str, str], dict[str, str]] = {}
+        # run_id -> receipt_ref -> (source_ref, source_revision) of every artifact released to the provider
+        self._released_receipts: dict[str, dict[str, tuple[str, str]]] = {}
 
     async def anonymize(self, file: Mapping[str, Any], *, run_id: str) -> dict[str, Any]:
         safe_run_id = _opaque(run_id, "run_id")
@@ -1161,6 +1169,9 @@ class BachDocumentAnonymizerPort:
             content_bytes = content.encode("utf-8") if isinstance(content, str) else content
             if hashlib.sha256(content_bytes).hexdigest() != verified["output_sha256"]:
                 raise ReportHostPortError("artifact_integrity_failed")
+            self._released_receipts.setdefault(safe_run_id, {})[verified["receipt_ref"]] = (
+                verified["source_ref"], verified["source_revision"],
+            )
             return content
         except ReportHostPortError:
             raise
@@ -1176,6 +1187,46 @@ class BachDocumentAnonymizerPort:
             return {"verified": data.get("verified") is True}
         except Exception:
             return {"verified": False, "reason_code": "coverage_unverified"}
+
+    async def verify_restore_ready(
+        self, *, run_id: str, subject_ref: str, source_revisions: Any, receipt_refs: Any
+    ) -> dict[str, Any]:
+        """Prove before any cloud call that this run's pseudonyms can be translated back.
+
+        The port checks that the binding names exactly the artifacts it released for this run. Whether
+        the local inverse mapping exists and is unambiguous is answered by the host; its answer must
+        repeat the binding. Anything else fails closed without private details.
+        """
+        if not (callable(self._restore_report) and callable(self._restore_proof)):
+            raise ReportHostPortError("anonymization_unsupported")
+        safe_run_id = _opaque(run_id, "run_id")
+        safe_subject_ref = _opaque(subject_ref, "subject_ref")
+        receipts = _artifact_ref_list(receipt_refs)
+        if not isinstance(source_revisions, (list, tuple)) or any(
+            not isinstance(item, (list, tuple)) or len(item) != 2 for item in source_revisions
+        ):
+            raise ReportContractError("invalid_source_revisions")
+        sources = tuple(
+            (_opaque(ref, "source_ref"), _opaque(revision, "source_revision"))
+            for ref, revision in source_revisions
+        )
+        if (not receipts or len(receipts) != len(sources)
+                or len({ref for ref, _ in sources}) != len(sources)
+                or dict(zip(receipts, sources)) != self._released_receipts.get(safe_run_id)):
+            raise ReportHostPortError("anonymization_unsupported")
+        binding = {
+            "run_id": safe_run_id,
+            "subject_ref": safe_subject_ref,
+            "source_revisions": sources,
+            "receipt_refs": receipts,
+        }
+        try:
+            proof = _wire(await _resolve(self._restore_proof(**binding)))
+        except Exception:
+            raise ReportHostPortError("anonymization_unsupported") from None
+        if proof.get("verified") is not True or proof != {**binding, "verified": True}:
+            raise ReportHostPortError("anonymization_unsupported")
+        return {**binding, "verified": True}
 
     async def restore_report(self, report: Mapping[str, Any], receipt_refs: Any, *, run_id: str) -> Any:
         if not callable(self._restore_report):
@@ -1193,6 +1244,7 @@ class BachDocumentAnonymizerPort:
     async def delete_run_artifacts(self, run_id: str, artifact_refs: Any) -> dict[str, Any]:
         safe_run_id = _opaque(run_id, "run_id")
         refs = _artifact_ref_list(artifact_refs)
+        self._released_receipts.pop(safe_run_id, None)
         return await _delete_run_artifacts(self._artifact_store, safe_run_id, refs)
 
 
@@ -1896,7 +1948,8 @@ def build_report_host_ports(
 
     anon = _trusted_config(
         anonymizer,
-        {"artifact_store", "profile_factory", "receipt_authority", "service", "restore_report"},
+        {"artifact_store", "profile_factory", "receipt_authority", "service", "restore_report",
+         "verify_restore_ready"},
         "anonymizer",
     )
     if anon is not None:
@@ -1909,6 +1962,7 @@ def build_report_host_ports(
         ports["anonymizer"] = BachDocumentAnonymizerPort(
             anon["artifact_store"], anon["profile_factory"], anon["receipt_authority"],
             service=anon.get("service"), restore_report=anon.get("restore_report"),
+            verify_restore_ready=anon.get("verify_restore_ready"),
         )
 
     if operator_confirmation is not None:

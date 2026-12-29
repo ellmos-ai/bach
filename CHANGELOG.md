@@ -1,5 +1,11 @@
 # BACH Changelog
 
+## Unreleased — Förderbericht: Nachweis der Rückübersetzung vor dem Cloud-Aufruf
+
+- `BachDocumentAnonymizerPort` kennt `verify_restore_ready`. Der Förderplaner verlangt die Funktion im Cloud-Modus, bevor pseudonymisierter Text das Gerät verlässt. Der Anschluss prüft, dass Lauf, Quellen und Belege genau zu den ausgegebenen Fassungen passen, und fragt dann den Wirt, ob die lokale Zuordnung vollständig und umkehrbar ist. Jede Abweichung sperrt den Lauf.
+- Die Funktion ist nur vorhanden, wenn der Wirt in der `anonymizer`-Konfiguration `restore_report` und das neue `verify_restore_ready` liefert. Sonst meldet der Förderplaner den Cloud-Modus sofort als nicht verfügbar, statt erst nach der Freigabe abzubrechen. Lokale und hybride Berichte brauchen sie nicht.
+- Tests in `system/tests/test_report_restore_ready.py`.
+
 ## Unreleased — Förderbericht: Abschluss wartet bis zu 45 Minuten
 
 - `FINISH_MAX_WAIT_DEFAULT` in `system/gui/api/report_provider.py` steigt von 900 auf 2700 Sekunden. Eine erfundene Akte mit 129.000 Zeichen brauchte mit dem lokalen Modell 804 Sekunden, mit einem Korrekturversuch 1273 Sekunden; nach 900 Sekunden meldete der Client „Ausgang unbekannt“, obwohl der Lauf weiterging. Das Warten endet wie bisher, sobald der Lauf abgeschlossen ist. `BACH_REPORT_FINISH_MAX_WAIT_SECONDS` gilt unverändert (30 bis 7200).
