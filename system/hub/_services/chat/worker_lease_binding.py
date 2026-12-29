@@ -443,6 +443,21 @@ class WorkerLeaseBinding:
                 return reason
         except (KeyError,ValueError,TypeError,RuntimeError):
             return 'selection_policy_unavailable'
+        # Marked tasks belong to a running task divider (#2580). Without one that
+        # can take the task, any worker takes it and splits it itself.
+        needs_split = snapshot.get("needs_split")
+        if needs_split is not None and (type(needs_split) is not int or needs_split < 0):
+            return "needs_split"
+        if needs_split and slot.get("role_id") != "task-divider" and slot.get("divider_available") is True:
+            dividers = slot.get("divider_slots")
+            # Stored global and task rules bind the divider too; its own profile
+            # does not show them.
+            rules = {key: True for key in ("require_assigned_slot", "enforce_model_binding")
+                     if selection_policy[key]}
+            if dividers is None or any(
+                    cls._selection_rejection_reason(snapshot, {**divider, **rules}) is None
+                    for divider in dividers):
+                return "needs_split"
         if not cls._matches_slot(snapshot,slot,selection_policy=selection_policy):
             from .slots_config import pickup_filter_rejection
             return pickup_filter_rejection(snapshot,cls._effective_pickup_slot(snapshot,slot),selection_policy=selection_policy) or 'pickup_filter'
@@ -710,7 +725,7 @@ class WorkerLeaseBinding:
                     selection_policy=policy_pin["policy"], review_grant=grant)
                 if reason:
                     observation.reject(reason if reason in {"slot_binding", "model_binding",
-                        "explicit_slot_required", "selection_policy_unavailable", "ownership", *_REPOSITORY_REJECTIONS} else "ownership")
+                        "explicit_slot_required", "selection_policy_unavailable", "needs_split", "ownership", *_REPOSITORY_REJECTIONS} else "ownership")
                     continue
                 observation.record["matched_count"] += 1
                 observation.record["attempted_count"] += 1

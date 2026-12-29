@@ -22,6 +22,8 @@ Testmodule die betroffenen Module importieren. Die Suite erzwingt ihre privaten
 Pfade; geerbte Shell- oder CI-Werte duerfen nie auf Produktivdaten zeigen.
 """
 
+import importlib.abc
+import importlib.util
 import os
 import re
 import shutil
@@ -57,6 +59,28 @@ if sys.platform == "darwin" and not (os.environ.get("BACH_LOCK_SCAN")
         if _scanner.is_file():
             os.environ["BACH_LOCK_SCAN"] = str(_scanner)
             break
+
+# The repository root has shims called bach.py and bach_api.py next to the real
+# modules in system/. pytest puts the root on sys.path as well, so the import order
+# of the session decided which one a test got. Always give tests the real modules.
+class _SystemModulesFirst(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if path is None and name in ("bach", "bach_api"):
+            return importlib.util.spec_from_file_location(
+                name, Path(__file__).resolve().parents[1] / f"{name}.py")
+        return None
+
+
+sys.meta_path.insert(0, _SystemModulesFirst())
+
+# Two packages are called ``llmauto``: the pinned MarbleRun distribution and the
+# legacy copy under system/tools. Several test modules put system/tools first on
+# sys.path, so whichever is imported first would win for the whole session. Load
+# the installed one here; test_chain_control loads the legacy copy on its own.
+try:
+    import llmauto.core.embedded  # noqa: F401
+except ImportError:
+    pass  # not installed: test_native_sequences reports it
 
 import pytest
 from tests._test_process_guard.native_scheduler_gate import guard_native_gate
@@ -539,6 +563,11 @@ def _guard_real_process_control(monkeypatch):
     real_os_kill = os.kill
 
     def guarded_run(args, *popenargs, **kwargs):
+        # The read-only lock scanner is started with -S for speed. Run it without,
+        # so that it inherits the safety guard like every other Python child.
+        if (isinstance(args, list) and len(args) > 2 and args[1] == "-S"
+                and Path(str(args[2])).name == "lock_scan.py"):
+            args = [args[0], *args[2:]]
         reason = _destructive_process_reason(args)
         if reason:
             raise RuntimeError(f"real {reason} blocked in test: {args!r}")

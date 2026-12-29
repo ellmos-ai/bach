@@ -278,6 +278,9 @@ class TestCliHelpers:
 
         monkeypatch.setattr(folders_module, "_handle_folders", fake_handle_folders)
 
+        # The CLI helper puts system/hub first on sys.path; hub/gui.py would then hide
+        # the gui package from every later test.
+        monkeypatch.setattr(sys, "path", sys.path[:])
         result = bach_cli._handle_folders("list", ["--json"])
 
         assert result == 0

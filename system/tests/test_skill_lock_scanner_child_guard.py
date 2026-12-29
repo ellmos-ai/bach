@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,7 +26,9 @@ def test_scanner_child_uses_configured_python_with_inherited_guard_environment(t
 
     def run(args, **kwargs):
         calls.append((args, kwargs))
-        return SimpleNamespace(returncode=0, stdout='{"locks": [], "twin_status": "ok"}', stderr="")
+        return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
+            "checked": str(target.parent.resolve()), "locks": [], "hook_guards": [],
+            "descendants_complete": True, "twin_status": "ok"}))
 
     monkeypatch.setattr(source.subprocess, "run", run)
     source.check_write_locks(target)
@@ -33,8 +36,9 @@ def test_scanner_child_uses_configured_python_with_inherited_guard_environment(t
     assert calls
     for args, kwargs in calls:
         assert args[0] == source.sys.executable
-        assert args[1:] == [str(scanner), "--check-dir", args[3], "--json"]
-        assert "-S" not in args
+        # macOS may wrap the scanner to read OneDrive placeholders.
+        assert args[args.index(str(scanner)) + 1:] == [
+            "--check-dir", str(target.parent), "--strict", "--json"]
         assert kwargs["env"]["BACH_LOCK_GUARD_TEST_SENTINEL"] == "inherited"
         assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
         assert kwargs["env"]["PYTHONDONTWRITEBYTECODE"] == "1"

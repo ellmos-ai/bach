@@ -15,8 +15,12 @@ import pytest
 SYSTEM_ROOT = Path(__file__).parent.parent
 TOOLS_ROOT = SYSTEM_ROOT / "tools"
 
-if str(TOOLS_ROOT) not in sys.path:
-    sys.path.insert(0, str(TOOLS_ROOT))
+# This file tests the legacy copy under system/tools. The pinned MarbleRun
+# distribution has the same package name, so set it aside for these imports and
+# put it back afterwards; the legacy modules import each other only at load time.
+_installed = {name: sys.modules.pop(name) for name in list(sys.modules)
+              if name.partition(".")[0] == "llmauto"}
+sys.path.insert(0, str(TOOLS_ROOT))
 
 from llmauto.core.state import ChainState  # noqa: E402
 from llmauto.modes.chain import (  # noqa: E402
@@ -25,6 +29,11 @@ from llmauto.modes.chain import (  # noqa: E402
     show_status,
 )
 from llmauto.modes import chain as chain_module  # noqa: E402
+
+assert Path(chain_module.__file__).is_relative_to(TOOLS_ROOT)
+for _name in [name for name in sys.modules if name.partition(".")[0] == "llmauto"]:
+    del sys.modules[_name]
+sys.modules.update(_installed)
 
 
 class TestChainControlState:

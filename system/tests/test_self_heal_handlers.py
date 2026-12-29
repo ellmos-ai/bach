@@ -731,7 +731,8 @@ def test_agent_start_uses_long_lived_windows_console_pid(tmp_path, monkeypatch):
     monkeypatch.setattr("hub.agent_launcher.sys.platform", "win32")
     monkeypatch.setattr("hub.agent_launcher.subprocess.Popen", fake_popen)
     monkeypatch.setattr(provider, "capture_process_create_time", lambda pid: 10.0)
-    monkeypatch.setattr("hub.agent_launcher.subprocess.CREATE_NEW_CONSOLE", subprocess.CREATE_NEW_CONSOLE)
+    # The constant only exists on Windows.
+    monkeypatch.setattr("hub.agent_launcher.subprocess.CREATE_NEW_CONSOLE", 0x10, raising=False)
 
     success, message = AgentLauncherHandler(base).handle("start", ["demo"])
 

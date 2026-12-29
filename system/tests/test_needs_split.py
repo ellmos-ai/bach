@@ -99,6 +99,63 @@ def test_next_worker_splits_when_no_divider_is_available(task_db):
     assert '"needs_split": 1' in prompt
 
 
+@pytest.mark.parametrize("binding, restriction", [
+    ({"assigned_slot": "worker"}, {"require_assigned_slot": True}),
+    ({"required_model": "worker-model"}, {"enforce_model_binding": True}),
+])
+def test_marked_work_the_divider_cannot_take_is_not_reserved(task_db, binding, restriction):
+    marked = _marked_task(task_db)
+    column, value = next(iter(binding.items()))
+    task_db.execute(f"UPDATE tasks SET {column}=? WHERE id=?", (value, marked))
+    task_db.commit()
+    divider = {"id": "divider", "role_id": "task-divider", "model": "divider-model"}
+    worker = {"id": "worker", "sub_mode": "task_worker", "model": "worker-model", "divider_available": True}
+    client = TaskLeaseClient(conn=task_db)
+    assert _acquire(client, marked, {**worker, "divider_slots": [divider]}) is None
+    chosen = _acquire(client, marked, {**worker, "divider_slots": [{**divider, **restriction}]})
+    assert chosen.task_id == marked
+
+
+@pytest.mark.parametrize("binding, rule", [
+    ({"assigned_slot": "worker"}, "require_assigned_slot"),
+    ({"required_model": "worker-model"}, "enforce_model_binding"),
+])
+def test_stored_global_rules_also_bind_the_divider(task_db, binding, rule):
+    from hub._services import worker_policy_settings as settings
+    marked = _marked_task(task_db)
+    column, value = next(iter(binding.items()))
+    task_db.execute(f"UPDATE tasks SET {column}=? WHERE id=?", (value, marked))
+    stored = settings._defaults()
+    stored["worker_selection"][rule] = True
+    settings._persist(task_db, settings.GLOBAL_KEY, stored, actor="test")
+    task_db.commit()
+    client = TaskLeaseClient(conn=task_db)
+    divider = {"id": "divider", "role_id": "task-divider", "model": "divider-model"}
+    worker = {"id": "worker", "sub_mode": "task_worker", "model": "worker-model",
+              "divider_available": True, "divider_slots": [divider]}
+    assert _acquire(client, marked, divider) is None
+    assert _acquire(client, marked, worker).task_id == marked
+
+
+@pytest.mark.parametrize("status, expected", [("running", "ordinary"), ("idle", "marked"), ("error", "marked")])
+def test_controller_passes_the_divider_state_to_the_selection(task_db, monkeypatch, status, expected):
+    import hub._services.chat.telegram_chat as control
+    marked = _marked_task(task_db)
+    ordinary = _insert_task(task_db, "Andere Arbeit")
+    task_db.execute("UPDATE tasks SET assigned_to='BACH'")
+    task_db.commit()
+    monkeypatch.setattr(control, "list_workers", lambda: [
+        {"id": "divider", "role_id": "task-divider", "enabled": True, "status": status}])
+    from hub._services import task_lease_client as lease_module
+    monkeypatch.setattr(lease_module, "get_lead_config", lambda: {"mode": "isolated"})
+    monkeypatch.setenv("BACH_TASK_LEASE_CREATOR_WINDOW", "0")
+    monkeypatch.setattr(control, "_native_task_client", lambda: TaskLeaseClient(conn=task_db))
+    ctrl = control._WorkerControl("worker", review_turn=False)
+    monkeypatch.setitem(control._WORKER_CONTROLS, "worker", ctrl)
+    chosen = control._acquire_worker_task(ctrl, {"id": "worker", "sub_mode": "task_worker"}, "physical-worker")
+    assert chosen.task_id == {"marked": marked, "ordinary": ordinary}[expected]
+
+
 def test_decompose_clears_marker_without_changing_assignment(task_db):
     task_id = _marked_task(task_db)
     client = TaskLeaseClient(conn=task_db)

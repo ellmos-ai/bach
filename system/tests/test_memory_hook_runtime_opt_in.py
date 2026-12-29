@@ -54,6 +54,11 @@ def _runtime(monkeypatch, backend=None):
     return runtime, backend, hook_calls
 
 
+def _sent(backend, call: int) -> str:
+    """Everything the model received; the hook context is a separate late message (#692)."""
+    return "\n".join(message["content"] for message in backend.calls[call])
+
+
 _UNSET = object()
 
 
@@ -103,7 +108,7 @@ def test_native_core_opt_in_appends_hook_once_after_profile_persona(tmp_path, mo
 
     assert answer == "fixture-answer"
     assert hook_calls == [("Frage", "profile-core-opt-in")]
-    prompt = backend.calls[0][0]["content"]
+    prompt = _sent(backend, 0)
     assert prompt.index("PERSONA SYSTEMPROMPT") < prompt.index("--- MEMORY-HOOK ---")
     assert prompt.index("--- MEMORY-HOOK ---") < prompt.index("MEMORY-HOOK-FIXTURE")
 
@@ -121,7 +126,7 @@ def test_profile_custom_prompt_defaults_off_and_untrusted_input_cannot_enable(tm
 
     assert answer == "fixture-answer"
     assert hook_calls == []
-    prompt = backend.calls[0][0]["content"]
+    prompt = _sent(backend, 0)
     assert "PERSONA SYSTEMPROMPT" in prompt
     assert "MEMORY-HOOK" not in prompt
 
@@ -133,7 +138,7 @@ def test_unprofiled_legacy_chat_keeps_one_existing_hook_attachment(monkeypatch):
 
     assert answer == "fixture-answer"
     assert hook_calls == [("Legacyfrage", "legacy-chat")]
-    prompt = backend.calls[0][0]["content"]
+    prompt = _sent(backend, 0)
     assert prompt.index("--- MEMORY-HOOK ---") < prompt.index("MEMORY-HOOK-FIXTURE")
 
 
@@ -166,7 +171,7 @@ def test_dynamic_worker_uses_only_its_native_cas_opt_in(tmp_path, monkeypatch, o
 
     assert answer == "fixture-answer"
     assert hook_calls == ([("Workerfrage", worker["id"])] if opt_in else [])
-    prompt = backend.calls[0][0]["content"]
+    prompt = _sent(backend, 0)
     assert "DYNAMIC WORKER PERSONA" in prompt
     assert ("MEMORY-HOOK-FIXTURE" in prompt) is opt_in
     assert "Keine Werkzeuge verfügbar" in prompt
@@ -272,7 +277,7 @@ def test_real_profile_slot_route_isolated_and_revokes_opt_in_between_turns(tmp_p
     assert runtime.sessions[chat_b].profile_binding["agent_id"] == 2
     assert profile_a[1] != profile_b[1]
     assert hook_calls == [("Frage A", chat_a), ("Frage B", chat_b)]
-    prompt_a, prompt_b = backend.calls[0][0]["content"], backend.calls[1][0]["content"]
+    prompt_a, prompt_b = _sent(backend, 0), _sent(backend, 1)
     assert profile_a[1] in prompt_a and profile_b[1] not in prompt_a
     assert profile_b[1] in prompt_b and profile_a[1] not in prompt_b
     assert prompt_a.index(profile_a[1]) < prompt_a.index("--- MEMORY-HOOK ---")
@@ -312,7 +317,7 @@ def test_real_profile_slot_route_isolated_and_revokes_opt_in_between_turns(tmp_p
 
     assert answer_after_revoke == "fixture-answer"
     assert hook_calls == [("Frage A", chat_a), ("Frage B", chat_b)]
-    prompt_after_revoke = backend.calls[2][0]["content"]
+    prompt_after_revoke = _sent(backend, 2)
     assert profile_a[1].strip() in prompt_after_revoke
     assert "MEMORY-HOOK" not in prompt_after_revoke
     stored_a_after_revoke = store.load_state(chat_a)

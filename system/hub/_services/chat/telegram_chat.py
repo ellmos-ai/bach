@@ -1253,17 +1253,20 @@ def _execution_slot_reader(slot: dict, *, persistent_cloud_binding=None):
     return read
 
 
-def _task_divider_available():
+def _running_task_dividers():
+    """Slots of the running task dividers, or None when the worker list is unreadable."""
     try:
-        unavailable = {"deleted", "error", "expired", "paused", "stopping"}
-        return any(
-            worker.get("role_id") == "task-divider"
-            and worker.get("enabled", True) is not False
-            and worker.get("status") not in unavailable
-            for worker in list_workers()
-        )
+        return [worker for worker in list_workers()
+                if worker.get("role_id") == "task-divider"
+                and worker.get("enabled", True) is not False
+                and worker.get("status") == "running"]
     except Exception:
-        return True
+        return None
+
+
+def _task_divider_available():
+    dividers = _running_task_dividers()
+    return dividers is None or bool(dividers)
 
 
 def _observe_idle_model_retention(control, backend, model):
@@ -1431,11 +1434,12 @@ def _acquire_worker_task(control, slot, physical_worker_id):
                 "task_id": task_id, "reason": reason}):
             raise RuntimeError("Ablehnung der festen Task konnte nicht protokolliert werden")
 
-    selection_slot = dict(slot)
-    selection_slot["divider_available"] = _task_divider_available()
+    dividers = _running_task_dividers()
+    selection_slot = {**slot, "divider_available": dividers is None or bool(dividers),
+                      "divider_slots": dividers}
     try:
         selected = WorkerLeaseBinding.acquire_next(
-            client, slot, worker_id=lease_worker_id, host=host,
+            client, selection_slot, worker_id=lease_worker_id, host=host,
             review_route=review_route,
             review_requested_model=getattr(control, "_review_requested_model", None),
             generation=control.generation, is_current=is_current, stop_event=control.stop_event,
