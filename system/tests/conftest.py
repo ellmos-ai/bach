@@ -563,6 +563,11 @@ def _guard_real_process_control(monkeypatch):
     real_os_kill = os.kill
 
     def guarded_run(args, *popenargs, **kwargs):
+        # The read-only lock scanner is started with -S for speed. Run it without,
+        # so that it inherits the safety guard like every other Python child.
+        if (isinstance(args, list) and len(args) > 2 and args[1] == "-S"
+                and Path(str(args[2])).name == "lock_scan.py"):
+            args = [args[0], *args[2:]]
         reason = _destructive_process_reason(args)
         if reason:
             raise RuntimeError(f"real {reason} blocked in test: {args!r}")
