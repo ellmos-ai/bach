@@ -196,3 +196,68 @@ def test_report_names_the_refused_file_and_goes_on(tmp_path: Path):
     assert any("Schreiben.eml" in w and "Anhang" in w for w in session.warnings), session.warnings
     output = [p.name for p in (workflow.base_path / "data_ano").rglob("*") if p.is_file()]
     assert "Protokoll.txt" in output and "Schreiben.eml" not in output, output
+
+
+def _case(tmp_path: Path, files: dict):
+    from hub._services.document.report_workflow_service import ReportWorkflowService, TempAnonymProfile
+
+    case = tmp_path / "case"
+    for name, data in files.items():
+        target = case / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    workflow = ReportWorkflowService(base_path=tmp_path / "work")
+    session = workflow.start_session()
+    session.profile = TempAnonymProfile(tarnname="Adalwin Tarnau", fake_geburtsdatum="07.04.2014",
+                                        mappings={"names": {NAME: "Adalwin Tarnau"}}, original_name=NAME)
+    return case, workflow, session
+
+
+@pytest.mark.parametrize("from_folder", [True, False])
+def test_every_file_that_is_left_out_is_named(tmp_path: Path, from_folder: bool):
+    files = {"Protokoll.txt": b"Der Termin fand statt.", "Brief.rtf": b"{}", "Foto.jpg": b"x",
+             "Leer.txt": b"", "temp/Notiz.txt": b"Entwurf",
+             "Anlagen/Zusatz.txt": b"Weiterer Vermerk."}
+    case, workflow, session = _case(tmp_path, files)
+    if from_folder:
+        workflow.anonymize_to_bundles_from_folder(session, str(case), include_extended=True)
+    else:
+        case.rename(workflow.base_path / "data_roh")
+        workflow.anonymize_to_bundles(session, include_extended=True)
+
+    for name in ("Brief.rtf", "Foto.jpg", "Leer.txt", "Notiz.txt"):
+        assert any(name in w for w in session.warnings), (name, session.warnings)
+    assert not any("Protokoll.txt" in w for w in session.warnings), session.warnings
+
+
+def test_no_report_when_every_file_is_refused(tmp_path: Path):
+    from hub._services.document.report_workflow_service import PromptPrivacyError
+
+    case, workflow, session = _case(tmp_path, {"Schreiben.eml": with_text_attachment().as_bytes(), "Foto.jpg": b"x"})
+    workflow.anonymize_to_bundles_from_folder(session, str(case), include_extended=True)
+
+    with pytest.raises(PromptPrivacyError) as caught:
+        workflow.generate_prompt(session, cloud=False)
+    assert caught.value.code == "no_readable_documents" and "Schreiben" not in str(caught.value)
+
+
+def test_pipeline_aborts_and_lists_the_files_when_nothing_is_readable(tmp_path: Path):
+    from hub._services.document.foerderbericht_pipeline import FoerderberichtPipeline
+
+    folder = tmp_path / "data_roh" / "Muster, Max"
+    folder.mkdir(parents=True)
+    (folder / "Brief.rtf").write_bytes(b"{}")
+    (folder / "Leer.txt").write_bytes(b"")
+
+    result = FoerderberichtPipeline(base_path=tmp_path).prepare_prompt(anonymize=False, client_name="Max Muster")
+
+    assert not result.success and "Brief.rtf" in result.error and "Leer.txt" in result.error, result.error
+    assert not (tmp_path / "data_bundled" / "prompt.txt").exists()
+
+
+def test_file_beside_the_client_folder_is_named_with_the_right_reason(tmp_path: Path):
+    case, workflow, session = _case(tmp_path, {"Lose.txt": b"Vermerk.", "Akte/Protokoll.txt": b"Der Termin fand statt."})
+    case.rename(workflow.base_path / "data_roh")
+    workflow.anonymize_to_bundles(session, include_extended=True)
+
+    assert any("Lose.txt" in w and "außerhalb" in w for w in session.warnings), session.warnings
