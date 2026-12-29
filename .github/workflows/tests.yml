@@ -456,6 +456,7 @@ jobs:
             system/tests/test_prosync_race.py \
             system/tests/test_recurring_tasks.py \
             system/tests/test_reflection_handler.py \
+            system/tests/test_report_host_loader.py \
             system/tests/test_report_provider_doc_output.py \
             system/tests/test_report_restore_ready.py \
             system/tests/test_restore_handler.py \
