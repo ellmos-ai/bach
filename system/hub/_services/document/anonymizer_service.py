@@ -1575,7 +1575,7 @@ def _institution_name_end(value: str) -> str:
 # einzige automatische Erkennung fuer unbekannte Drittpersonen (z.B. andere
 # Kinder in Gruppenprotokollen), die sonst nirgends erfasst werden.
 TABLE_ROW_NAME_PATTERN = re.compile(
-    r'^([A-ZÄÖÜ][a-zäöüß]+(?:[\s\-][A-ZÄÖÜ][a-zäöüß]+){1,3})\s*[|\t]',
+    r'^([A-ZÄÖÜ][a-zäöüß]+(?:(?:[^\S\r\n\t]|-)[A-ZÄÖÜ][a-zäöüß]+){1,3})\s*[|\t]',
     re.MULTILINE
 )
 
@@ -1944,6 +1944,22 @@ def ner_ready() -> Tuple[bool, str]:
     return True, ""
 
 
+# Zeile, Zelle oder Spalte; im HTML stehen Tags als Leerzeichen und ergeben ebenfalls zwei davon
+_NAME_BREAK = re.compile("[\\r\\n\\t]+|[ \\u00a0]{2,}")
+
+
+def _name_pieces(candidate: str) -> List[str]:
+    """Ein Treffer ueber eine Zeile, Zelle oder Spalte hinweg: Beginnt er mit einem vollen Namen, zaehlen nur volle Namen.
+
+    Sonst verschwaende das Wort dahinter ("Logopaedie") mit. In jedem anderen Fall bleibt der Treffer ganz, denn
+    dann ist es womoeglich ein geteilter Name, und ein weggelassener Teil bliebe unbemerkt stehen.
+    """
+    known = DEUTSCHE_VORNAMEN_M | DEUTSCHE_VORNAMEN_W
+    parts = [part.strip() for part in _NAME_BREAK.split(candidate) if part.strip()]
+    full = [part for part in parts if " " in part and not all(word.lower() in known for word in part.split())]
+    return full if full and full[0] == parts[0] else [candidate.strip()]
+
+
 def detect_person_names_ner(text: str, whitelist: Optional[List[str]] = None) -> List[str]:
     """
     Erkennt Personennamen im Text via spaCy-NER (DE+EN kombiniert).
@@ -1983,10 +1999,8 @@ def detect_person_names_ner(text: str, whitelist: Optional[List[str]] = None) ->
             doc = nlp(chunk)
             chunk_names = set()
             allowed_spans = _whitelist_spans(chunk, whitelist_values)
-            for ent in doc.ents:
-                if ent.label_ not in _NER_PERSON_LABELS:
-                    continue
-                name = ent.text.strip()
+            for ent, name in ((ent, part) for ent in doc.ents if ent.label_ in _NER_PERSON_LABELS
+                              for part in _name_pieces(ent.text)):
                 if not name or any(ch.isdigit() for ch in name):
                     continue
                 if name.lower() in wl_lower or any(
@@ -2450,6 +2464,14 @@ def _strip_inline_images(path: Path) -> int:
     return count
 
 
+def _inline_picture_reason(path: Path) -> str:
+    """Hinweis fuer den lokalen Weg: Ein eingebettetes Bild liest dort niemand."""
+    if path.suffix.lower() != ".eml":
+        return ""
+    message = _BytesParser(policy=_email_policy.default).parsebytes(path.read_bytes())
+    return "eingebettetes Bild" if _inline_images(message) else ""
+
+
 def _unread_content_reason(path: Path) -> str:
     """Grund, falls die Datei Teile enthaelt, die weder gelesen noch ersetzt werden; sonst ""."""
     suffix = path.suffix.lower()
@@ -2536,7 +2558,8 @@ def _extract_eml_text(filepath: str) -> str:
             if isinstance(payload, str):
                 lines.append(payload)
                 if part.get_content_subtype() == "html":
-                    lines.append(_html_readings(payload)[1])
+                    # Zwischen zwei Block-Tags stehen schon zwei Leerzeichen; ein Umbruch ist nur ein Tag
+                    lines.append(_html_readings(re.sub("(?i)<(?:br|hr)(?![a-z])[^>]*>", "  ", payload))[1])
 
     return "\n".join(lines)
 

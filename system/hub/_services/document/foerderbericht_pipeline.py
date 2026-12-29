@@ -706,7 +706,7 @@ class FoerderberichtPipeline:
         from hub._services.document.report_workflow_service import (
             ReportWorkflowService, TempAnonymProfile,
         )
-        from hub._services.document.anonymizer_service import _unread_content_reason
+        from hub._services.document.anonymizer_service import _inline_picture_reason, _unread_content_reason
         from hub._services.document.document_pipeline import DocumentPipeline, extraction_failed, not_considered
 
         result.step = "prompt"
@@ -731,7 +731,7 @@ class FoerderberichtPipeline:
                             and extraction_failed(collector._extract_text_from_file(doc.path))]
         # Der lokale Weg liest nur den Text: Anhaenge und eingebettete Teile fehlen im Bericht.
         result.notes = [f"{doc.filename}: nur der Text wurde gelesen ({reason})" for doc in scan.documents
-                        if doc.category.value != "skip" and (reason := _unread_content_reason(doc.path))]
+                        if doc.category.value != "skip" and (reason := _unread_content_reason(doc.path) or _inline_picture_reason(doc.path))]
         session.bundle = collector.extract_bundle(
             scan.documents, include_extended=True, anonym_profile=None
         )

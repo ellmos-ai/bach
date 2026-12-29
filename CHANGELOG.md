@@ -4,6 +4,7 @@
 
 - Von weiteren Personen (`weitere_namen`) werden Vor- und Nachname auch allein ersetzt; wortgleiche Namen nur als Name. Titelketten werden nie als Name ersetzt. Von der Titel-Ausnahme übersprungene Einträge werden gezählt gemeldet.
 - `.eml`: Eingebettete Bilder werden samt Verweis entfernt und gezählt, statt die Mail abzulehnen. Ungelesene Kopfzeilen, Vor- und Nachspann werden entfernt; ein durch HTML-Tags geteilter Name lässt die Datei scheitern. `data:`-Bilder werden mit entfernt, der Fließtext bleibt unverändert. Titel brauchen eine Wortgrenze (Herrmann, Frauke); kleingeschriebene wortgleiche Namen lehnen keine Datei ab.
+- Ein Name reicht nicht mehr über eine Zeile, Zelle oder Spalte: Beginnt ein Treffer mit einem vollen Namen, verschwinden die Wörter dahinter nicht mehr mit (auch in der übrigen Akte). Ohne Anonymisierung wird ein eingebettetes Bild in einer Mail genannt.
 - Die Namenserkennung greift nie über eine HTML-Tag-Grenze (vorher konnte sie das Markup zerstören). Aus dem Textteil verschwinden nur Klammern, die zu einem entfernten Bild gehören; `<object data=…>` zählt mit. Eine abgelehnte Datei nennt ihren Grund als Kategorie ohne den Namen.
 - Der Weg ohne Anonymisierung nennt Dateien, aus denen nur der Text gelesen wurde; ausgenommene Ordner stehen als eine Zeile mit Anzahl in den Hinweisen, versteckte Ordner gar nicht.
 - Die `.hinweise.txt` trennt „Ausgelassene Dateien“ von „Verarbeitet, aber bitte prüfen“ (entfernte Bilder je Mail). Bei Hinweisen bleiben die Ausgangsdateien erhalten.
