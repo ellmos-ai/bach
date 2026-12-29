@@ -220,7 +220,7 @@ TARN_VORNAMEN = TARN_VORNAMEN_M + TARN_VORNAMEN_W
 
 # Haeufige deutsche Vornamen fuer Gender-Erkennung
 DEUTSCHE_VORNAMEN_M = {
-    "jaden", "max", "paul", "leon", "jonas", "felix", "lukas", "elias", "ben", "noah",
+    "max", "paul", "leon", "jonas", "felix", "lukas", "elias", "ben", "noah",
     "tim", "david", "jan", "finn", "niklas", "moritz", "julian", "erik", "tom", "luca",
     "michael", "thomas", "peter", "hans", "klaus", "christian", "andreas", "stefan",
     "markus", "daniel", "tobias", "sebastian", "florian", "matthias", "alexander",
@@ -228,7 +228,7 @@ DEUTSCHE_VORNAMEN_M = {
     "karl", "josef", "heinrich", "werner", "günter", "jürgen", "horst", "dieter",
     "harald", "helmut", "manfred", "bernhard", "gerhard", "rainer", "rolf", "walter",
     # Zusätzliche Namen für bessere Erkennung
-    "skaven", "kevin", "justin", "jason", "brandon", "tyler", "ryan", "kyle",
+    "kevin", "justin", "jason", "brandon", "tyler", "ryan", "kyle",
     "pascal", "dennis", "sven", "lars", "nils", "björn", "jens", "uwe", "kai"
 }
 
