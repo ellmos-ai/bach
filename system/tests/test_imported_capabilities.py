@@ -219,7 +219,7 @@ def test_interrater_reliability():
 
 def test_action_journal_rollback():
     with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_path = Path(tmp_dir)
+        tmp_path = Path(tmp_dir).resolve()  # macOS: /tmp is a symlink
         @contextmanager
         def isolated_fixture_lease(paths):
             assert all(path.is_relative_to(tmp_path) for path in paths)

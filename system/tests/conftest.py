@@ -22,6 +22,8 @@ Testmodule die betroffenen Module importieren. Die Suite erzwingt ihre privaten
 Pfade; geerbte Shell- oder CI-Werte duerfen nie auf Produktivdaten zeigen.
 """
 
+import importlib.abc
+import importlib.util
 import os
 import re
 import shutil
@@ -57,6 +59,19 @@ if sys.platform == "darwin" and not (os.environ.get("BACH_LOCK_SCAN")
         if _scanner.is_file():
             os.environ["BACH_LOCK_SCAN"] = str(_scanner)
             break
+
+# The repository root has shims called bach.py and bach_api.py next to the real
+# modules in system/. pytest puts the root on sys.path as well, so the import order
+# of the session decided which one a test got. Always give tests the real modules.
+class _SystemModulesFirst(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if path is None and name in ("bach", "bach_api"):
+            return importlib.util.spec_from_file_location(
+                name, Path(__file__).resolve().parents[1] / f"{name}.py")
+        return None
+
+
+sys.meta_path.insert(0, _SystemModulesFirst())
 
 # Two packages are called ``llmauto``: the pinned MarbleRun distribution and the
 # legacy copy under system/tools. Several test modules put system/tools first on

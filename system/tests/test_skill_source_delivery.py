@@ -308,14 +308,16 @@ def test_duplicate_pins_and_relative_write_roots_are_rejected(tmp_path, monkeypa
     with pytest.raises(ValueError, match="absolut"): source.user_skills_root()
 
 
-def test_ancestor_symlink_blocks_writes(tmp_path):
+def test_symlink_below_write_root_blocks_writes(tmp_path):
+    """The configured root may be reached through a symlink, nothing below it may be one."""
     actual = tmp_path / "actual"
     actual.mkdir()
-    link = tmp_path / "link"
-    try: link.symlink_to(actual, target_is_directory=True)
+    own = tmp_path / "own"
+    own.mkdir()
+    try: (own / "new-skill").symlink_to(actual, target_is_directory=True)
     except OSError: pytest.skip("Symlinks auf diesem Host nicht verfügbar")
     with pytest.raises(PermissionError):
-        source.save_skill("new-skill", "Ablauf", "0", roots=[], write_root=link / "nested", guard=lambda p: None)
+        source.save_skill("new-skill", "Ablauf", "0", roots=[], write_root=own, guard=lambda p: None)
     assert list(actual.iterdir()) == []
 
 
