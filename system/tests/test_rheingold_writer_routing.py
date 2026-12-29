@@ -121,7 +121,7 @@ def _monkeypatch_lead(monkeypatch, *, mutate_result, readback_result):
 
 def _call(conn, task_id=1, payload=None):
     """Ungebundener Aufruf: ``self`` wird vom neuen Code nicht genutzt."""
-    row = _get_task(conn, task_id)
+    row = dict(_get_task(conn, task_id))  # like every caller in hub/task.py
     return TaskManager._propagate_to_rheingold_lead(
         None, conn, task_id, row, payload or {"assigned_to": "worker-1"}
     )
