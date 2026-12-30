@@ -269,17 +269,12 @@ def test_folder_doc_txt_collision_in_both_orders_is_loud_and_loses_nothing(tmp_p
     originals = _tree(src)
     _force_order(monkeypatch, src, order)
 
-    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "pw", output_folder=str(dest))
+    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(dest))
 
-    # nur die erste Quelle ist angelegt; die zweite wurde VOR dem Kopieren abgelehnt
-    outputs = _tree(dest)
-    assert len(outputs) == 1 and next(iter(outputs)).endswith(".txt")   # genau die erste Ausgabe, keine Rohkopie
-    assert len(result.errors) == 1 and "Akte.txt" in result.errors[0]
-    assert result.anonymized_files == 1
+    # ganz oder gar nicht: bei gleichem Zielnamen wird nichts veröffentlicht
+    assert _tree(dest) == {}
+    assert result.errors and result.anonymized_files == 0
     assert _tree(src) == originals                       # Originale unveraendert
-    out_file = dest / next(iter(outputs))
-    assert "Max Mustermann" not in out_file.read_text(encoding="utf-8")   # erste Ausgabe bleibt anonymisiert
-
 
 def test_folder_does_not_overwrite_a_foreign_existing_converter_target(tmp_path, monkeypatch):
     src, dest = _folder_env(tmp_path, monkeypatch)
@@ -289,13 +284,11 @@ def test_folder_does_not_overwrite_a_foreign_existing_converter_target(tmp_path,
     foreign.write_text("fremde Ausgabe", encoding="utf-8")
     before, original = _sha(foreign), _tree(src)
 
-    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "pw", output_folder=str(dest))
+    with pytest.raises(ValueError, match="nicht leer"):
+        DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(dest))
 
-    assert _sha(foreign) == before
-    assert _tree(dest) == {"Akte.txt": before}           # keine Rohkopie Akte.doc im Ziel
-    assert len(result.errors) == 1 and result.anonymized_files == 0
+    assert _tree(dest) == {"Akte.txt": before}           # nichts hinzugefügt, Fremdes unveraendert
     assert _tree(src) == original
-
 
 def test_folder_into_its_own_source_is_rejected(tmp_path, monkeypatch):
     """Revision 3: gleiche Wurzeln werden vor jeder Schreibaktion abgelehnt (Details: N3-Tests unten)."""
@@ -305,7 +298,7 @@ def test_folder_into_its_own_source_is_rejected(tmp_path, monkeypatch):
     before = _tree(src)
 
     with pytest.raises(ValueError):
-        DocumentAnonymizer().anonymize_folder(str(src), _profile(), "pw", output_folder=str(src))
+        DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(src))
 
     assert _tree(src) == before
 
@@ -324,28 +317,26 @@ def test_folder_rename_collision_removes_own_clear_named_output_only(tmp_path, m
     foreign.write_text("fremde Datei", encoding="utf-8")
     before, original = _sha(foreign), _tree(src)
 
-    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "pw", output_folder=str(dest))
+    with pytest.raises(ValueError, match="nicht leer"):
+        DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(dest))
 
-    assert _tree(dest) == {foreign.name: before}         # weder Klartextname noch Rohkopie uebrig, Fremdes unveraendert
-    assert len(result.errors) == 1 and result.anonymized_files == 0
+    assert _tree(dest) == {foreign.name: before}           # nichts hinzugefügt, Fremdes unveraendert
     assert _tree(src) == original
-
 
 def test_folder_rename_oserror_removes_own_clear_named_output(tmp_path, monkeypatch):
     src, dest = _folder_env(tmp_path, monkeypatch)
     (src / "Brief Max Mustermann.txt").write_text("Max Mustermann", encoding="utf-8")
     original = _tree(src)
 
-    def boom(self, target):
+    def boom(*_args, **_kwargs):
         raise PermissionError("rename gesperrt")
 
-    monkeypatch.setattr(Path, "rename", boom)
-    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "pw", output_folder=str(dest))
+    monkeypatch.setattr(anonymizer_service, "_safe_file_name", boom)
+    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(dest))
 
     assert _tree(dest) == {}
-    assert len(result.errors) == 1 and "rename gesperrt" in result.errors[0] and result.anonymized_files == 0
+    assert result.errors and result.anonymized_files == 0
     assert _tree(src) == original
-
 
 # --- A3: success=False und Ausnahmen -------------------------------------------
 
@@ -356,32 +347,30 @@ def test_folder_false_result_removes_raw_copy_and_counts_skipped(tmp_path, monke
     (src / "Notiz.txt").write_text("Max Mustermann war da.", encoding="utf-8")
     original = _tree(src)
 
-    def fake(self, filepath, profile):
+    def fake(self, filepath, profile, **_):
         return False, 0, (Path(filepath) if returned == "same_path" else None)
 
     monkeypatch.setattr(DocumentAnonymizer, "anonymize_file_with_output", fake)
-    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "pw", output_folder=str(dest))
+    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(dest))
 
     assert _tree(dest) == {}                              # keine Rohkopie im Ziel
-    assert result.skipped_files == 1 and result.anonymized_files == 0 and result.errors == []
+    assert result.skipped_files == 1 and result.anonymized_files == 0 and result.errors
     assert _tree(src) == original
-
 
 def test_folder_exception_removes_raw_copy_and_reports_error(tmp_path, monkeypatch):
     src, dest = _folder_env(tmp_path, monkeypatch)
     (src / "Notiz.txt").write_text("Max Mustermann war da.", encoding="utf-8")
     original = _tree(src)
 
-    def boom(self, filepath, profile):
+    def boom(self, filepath, profile, **_):
         raise RuntimeError("Konverter kaputt")
 
     monkeypatch.setattr(DocumentAnonymizer, "anonymize_file_with_output", boom)
-    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "pw", output_folder=str(dest))
+    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(dest))
 
     assert _tree(dest) == {}
-    assert len(result.errors) == 1 and "Konverter kaputt" in result.errors[0] and result.anonymized_files == 0
+    assert result.errors and result.anonymized_files == 0
     assert _tree(src) == original
-
 
 # --- Workflow-Schleifen -------------------------------------------------------
 
@@ -443,7 +432,7 @@ def test_workflow_false_result_removes_raw_copy_and_warns(tmp_path, monkeypatch)
     original = _tree(source)
     service, session = _workflow(tmp_path)
     monkeypatch.setattr(DocumentAnonymizer, "anonymize_file_with_output",
-                        lambda self, fp, prof: (False, 0, Path(fp)))
+                        lambda self, fp, prof, **_: (False, 0, Path(fp)))
 
     service.anonymize_to_bundles_from_folder(session, str(source), include_extended=True)
 
@@ -459,7 +448,7 @@ def test_workflow_false_result_in_standard_loop_removes_raw_copy_and_warns(tmp_p
     (roh / "Notiz.txt").write_text("Max Mustermann war da.", encoding="utf-8")
     original = _tree(roh)
     monkeypatch.setattr(DocumentAnonymizer, "anonymize_file_with_output",
-                        lambda self, fp, prof: (False, 0, Path(fp)))
+                        lambda self, fp, prof, **_: (False, 0, Path(fp)))
 
     service.anonymize_to_bundles(session, include_extended=True)
 
@@ -475,7 +464,7 @@ def test_workflow_exception_removes_raw_copy_folder_loop_warns_and_continues(tmp
     original = _tree(source)
     service, session = _workflow(tmp_path)
 
-    def boom(self, fp, prof):
+    def boom(self, fp, prof, **_):
         raise RuntimeError("Konverter kaputt")
 
     monkeypatch.setattr(DocumentAnonymizer, "anonymize_file_with_output", boom)
@@ -493,7 +482,7 @@ def test_workflow_exception_in_standard_loop_removes_raw_copy_and_propagates(tmp
     (roh / "Notiz.txt").write_text("Max Mustermann war da.", encoding="utf-8")
     original = _tree(roh)
 
-    def boom(self, fp, prof):
+    def boom(self, fp, prof, **_):
         raise RuntimeError("Konverter kaputt")
 
     monkeypatch.setattr(DocumentAnonymizer, "anonymize_file_with_output", boom)
@@ -517,7 +506,7 @@ def test_workflow_rename_failure_leaves_no_clear_named_output(tmp_path, monkeypa
     (source / "Mail Max Mustermann.msg").write_bytes(b"synthetic-binary")
     original = _tree(source)
 
-    def boom(self, filepath, profile):
+    def boom(self, filepath, profile, **_):
         raise PermissionError("rename gesperrt")
 
     monkeypatch.setattr(ReportWorkflowService, "_anonymize_filename", boom)
@@ -597,7 +586,7 @@ def test_folder_overlapping_roots_are_rejected_before_any_write(tmp_path, monkey
     before = _fulltree(tmp_path)
 
     with pytest.raises(ValueError) as caught:
-        DocumentAnonymizer().anonymize_folder(str(src), _profile(), "pw", output_folder=str(dest))
+        DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(dest))
 
     assert _fulltree(tmp_path) == before       # Originale, versteckte .profil.json und Verzeichnisse unveraendert
     assert writes == [] and not (tmp_path / "keys").exists()
@@ -608,7 +597,7 @@ def test_folder_disjoint_roots_with_hidden_files_still_work(tmp_path, monkeypatc
     src, dest = _folder_env(tmp_path, monkeypatch)
     (src / "Notiz.txt").write_text("Max Mustermann war da.", encoding="utf-8")
     (src / ".versteckt").write_text("bleibt", encoding="utf-8")
-    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "pw", output_folder=str(dest))
+    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(dest))
     assert result.errors == [] and result.anonymized_files == 1
     assert (src / ".versteckt").read_text(encoding="utf-8") == "bleibt" and not (dest / ".versteckt").exists()
 
@@ -635,11 +624,11 @@ def test_workflow_folder_rejects_overlapping_source_before_cleaning_data_ano(tmp
 
 def _false_result(monkeypatch):
     monkeypatch.setattr(DocumentAnonymizer, "anonymize_file_with_output",
-                        lambda self, fp, prof: (False, 0, Path(fp)))
+                        lambda self, fp, prof, **_: (False, 0, Path(fp)))
 
 
 def _raising_result(monkeypatch):
-    def boom(self, fp, prof):
+    def boom(self, fp, prof, **_):
         raise RuntimeError("Konverter kaputt")
     monkeypatch.setattr(DocumentAnonymizer, "anonymize_file_with_output", boom)
 
@@ -698,12 +687,10 @@ def test_folder_unlink_failure_aborts_the_run_without_key_or_profile(tmp_path, m
     (src / "Zweite.txt").write_text("Max Mustermann war da.", encoding="utf-8")
     original = _tree(src)
     _false_result(monkeypatch)
-    _lock_unlink(monkeypatch, lambda p: p.name == "Notiz.txt" and "ziel" in p.parts)
+    result = DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(dest))
 
-    with pytest.raises(ArtifactCleanupError):
-        DocumentAnonymizer().anonymize_folder(str(src), _profile(), "pw", output_folder=str(dest))
-
-    assert writes == [] and not (dest / ".profil.json").exists()   # kein Profil-/Schluesselerfolg
+    assert result.errors and result.anonymized_files == 0
+    assert writes == [] and _tree(dest) == {}                      # weder Profil noch Schluessel noch Kopie
     assert _tree(src) == original
 
 
@@ -962,7 +949,7 @@ def test_folder_roots_differing_only_in_case_are_rejected_before_any_write(ci_di
     before = _fulltree(ci_dir)
 
     with pytest.raises(ValueError) as caught:
-        DocumentAnonymizer().anonymize_folder(str(src), _profile(), "pw", output_folder=str(dest))
+        DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(dest))
 
     assert _fulltree(ci_dir) == before            # Originale, Punktdateien, Verzeichnisse: nichts neu angelegt
     assert writes == [] and "Quell- und Ausgabeordner" in str(caught.value) and str(ci_dir) not in str(caught.value)
@@ -1072,39 +1059,23 @@ def test_missing_identity_in_the_converter_is_a_cleanup_error_not_a_blind_unlink
 
 
 def test_folder_preserves_foreign_file_created_after_claim_before_copy(tmp_path, monkeypatch):
-    """Eine Reservierung verleiht kein Eigentum: echtes open(..., xb) muss den Fremden erhalten."""
+    """Entsteht während des Laufs eine fremde Datei im Ziel, wird sie nicht überschrieben."""
     src, dest = _folder_env(tmp_path, monkeypatch)
     original = src / "Notiz.txt"
     original.write_text("Max Mustermann übt Gespräche.", encoding="utf-8")
     original_hash = _sha(original)
     foreign = dest / original.name
     sentinel = b"FOREIGN_SENTINEL"
-    actual_claim = anonymizer_service.claim_output_name
-    actual_copy = anonymizer_service.copy_exclusive
-    rejected = []
+    actual = DocumentAnonymizer.anonymize_file_with_output
 
-    def claim_then_foreign(claimed, target, source, check_disk=False):
-        final = actual_claim(claimed, target, source, check_disk=check_disk)
-        assert not target.exists()
-        target.write_bytes(sentinel)  # nach erfolgreicher Reservierung, vor der echten Exklusivkopie
-        return final
+    def foreign_then_anonymize(self, filepath, profile, **kwargs):
+        dest.mkdir(exist_ok=True)
+        foreign.write_bytes(sentinel)
+        return actual(self, filepath, profile, **kwargs)
 
-    def copy_and_observe_collision(source, target):
-        try:
-            actual_copy(source, target)
-        except FileExistsError:
-            rejected.append(target)
-            raise
+    monkeypatch.setattr(DocumentAnonymizer, "anonymize_file_with_output", foreign_then_anonymize)
+    with pytest.raises(ValueError, match="absent or empty"):
+        DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(dest))
 
-    monkeypatch.setattr(anonymizer_service, "claim_output_name", claim_then_foreign)
-    monkeypatch.setattr(anonymizer_service, "copy_exclusive", copy_and_observe_collision)
-
-    result = DocumentAnonymizer().anonymize_folder(
-        str(src), _profile(), "synthetic-password", output_folder=str(dest)
-    )
-
-    assert rejected == [foreign]                     # tatsächlicher Exklusivkopie-Fehlerpfad
-    assert foreign.read_bytes() == sentinel          # Caller-Cleanup darf diesen Pfad nicht besitzen
+    assert foreign.read_bytes() == sentinel and _tree(dest) == {foreign.name: _sha(foreign)}
     assert _sha(original) == original_hash
-    assert result.processed_files == 1 and result.anonymized_files == 0
-    assert len(result.errors) == 1

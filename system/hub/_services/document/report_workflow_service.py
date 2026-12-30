@@ -1612,7 +1612,9 @@ Interpersonelle Interaktionen:
         """
         produced: List[Optional[Path]] = [dest_file]
         try:
-            ok, _count, output_file = anonymizer.anonymize_file_with_output(str(dest_file), anonym_profile)
+            # rename=False: umbenannt wird nur hier, mit Zähler, damit zwei gleiche Namen beide ankommen.
+            ok, _count, output_file = anonymizer.anonymize_file_with_output(
+                str(dest_file), anonym_profile, rename=False)
             produced.append(output_file)
             if ok and output_file is not None:
                 return self._anonymize_filename(output_file, profile)
@@ -1624,15 +1626,16 @@ Interpersonelle Interaktionen:
 
     def _anonymize_filename(self, filepath: Path, profile: TempAnonymProfile) -> Path:
         """Anonymisiert Dateinamen."""
-        filename = filepath.stem
         suffix = filepath.suffix
 
-        # Dieselbe Liste wie fuer den Inhalt (Whitelist, Umschriften wie "Bericht_Joerg_Mueller", R6-3)
+        # Erst die Namensregel des Moduls (Umlaut-Umschriften, ohne Groß/klein, auch ohne Wortgrenze),
+        # dann wie bisher alle übrigen Zuordnungen (Telefon, Datum) über den Dateinamen
+        safe = _anon._safe_file_name(filepath.name, profile.to_anonym_profile())
         sorted_mappings = DocumentAnonymizer._sorted_replacements(profile.to_anonym_profile())
+        new_filename, _ = _anon._replace_in_filename(safe[:len(safe) - len(suffix)], sorted_mappings)
+        new_filename = re.sub(r'[\\/:*?"<>|]', "-", new_filename)
 
-        new_filename, changed = _anon._replace_in_filename(filename, sorted_mappings)
-
-        if changed:
+        if new_filename != filepath.stem:
             new_path = filepath.parent / f"{new_filename}{suffix}"
             
             # Handle duplicate filenames (Windows safety)

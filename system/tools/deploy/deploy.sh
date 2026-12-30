@@ -150,7 +150,7 @@ fi
 # anonymizer-modul: immer genau die Version aus requirements.txt
 ANON_T=$(grep -o "anonymizer.git@[0-9a-f]*" "$BACH_ROOT/requirements.txt" | cut -d@ -f2)
 "$PY" -m pip install -q --no-deps --force-reinstall "anonymizer-modul @ $ANON_URL@$ANON_T" 2>&1 | tail -2
-(cd "$BACH_ROOT/system" && "$PY" -c 'import sys; sys.path[:0] = [".", "hub"]; import hub._services.document.anonymizer_service; print("ANONYMIZER_OK")')
+(cd "$BACH_ROOT/system" && "$PY" -c 'import sys; sys.path.pop(0); sys.path += [".", "hub"]; import hub._services.document.anonymizer_service; print("ANONYMIZER_OK")')
 grep -o "task-master.git@[0-9a-f]*" "$BACH_ROOT/requirements.txt" | sed 's/^/PIN /' || true
 # --- Restart (docs-maintenance runs BACH and scheduler code in-process and needs the restart too) -------------------------
 # Fetch and install took a while; ask again right before the restart. A rerun of the phase is safe from here.

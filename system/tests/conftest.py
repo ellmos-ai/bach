@@ -693,3 +693,20 @@ def run_mcp_stdio():
         return asyncio.run(asyncio.wait_for(coro, timeout))
 
     return run
+
+
+@pytest.fixture(autouse=True)
+def _fixed_name_model(monkeypatch):
+    """anonymizer-modul arbeitet nie ohne Sprachmodell; Tests bekommen eines ohne Treffer.
+
+    Die Regel bleibt: Wer die Ablehnung oder bestimmte Treffer prüft, setzt das selbst und überschreibt diesen Stand.
+    """
+    try:
+        from anonymizer_modul import core
+    except ImportError:
+        return
+    if core.SPACY_AVAILABLE and core._get_spacy_model("de_core_news_lg") is not None:
+        return  # echtes Modell vorhanden: nichts ersetzen
+    monkeypatch.setattr(core, "SPACY_AVAILABLE", True)
+    monkeypatch.setattr(core, "_get_spacy_model", lambda _name: object())
+    monkeypatch.setattr(core, "detect_person_names_ner", lambda *_args, **_kwargs: [])

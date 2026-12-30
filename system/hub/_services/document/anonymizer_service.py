@@ -11,7 +11,10 @@ try:
     from bach_paths import DATA_DIR, KLIENTEN_DIR
 except ImportError:
     from hub.bach_paths import DATA_DIR, KLIENTEN_DIR
-from anonymizer_modul import core
+try:
+    from anonymizer_modul import core
+except ImportError as error:
+    raise ImportError("anonymizer-modul fehlt. Nächster Schritt: pip install -r requirements.txt") from error
 
 # Die drei Pfade von BACH: Schlüssel, globale Whitelist, Klientenordner
 _local = (Path(os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))) if os.name == "nt"

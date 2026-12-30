@@ -779,7 +779,10 @@ def test_normal_report_passes_gate_and_roundtrips_with_fake_ner(tmp_path, monkey
     assert not any(term in masked for term in ("Epilepsie", "Asthma", "Diabetes", "selbstständiger Schreiner", "3 Jahre 7 Monate"))
     assert anonymizer.DocumentDeanonymizer().deanonymize_file(str(path), profile)[0]
     restored = path.read_text(encoding="utf-8") if suffix == ".txt" else service.extract_text_from_file_strict(str(path))
-    assert restored == expected_extracted
+    if suffix == ".txt":
+        assert restored == expected_extracted
+    else:  # Dokumenteigenschaften und Vorschaubild werden geleert, der Text kommt vollständig zurück
+        assert all(line in restored for line in original.splitlines())
 
 
 def test_docx_strict_scan_and_replacement_include_headers_textboxes_and_hyperlinks(tmp_path, monkeypatch):

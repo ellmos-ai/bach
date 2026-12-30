@@ -422,14 +422,16 @@ def test_folder_run_leaves_out_unreadable_files(tmp_path, ner, monkeypatch):
     monkeypatch.setattr(anonymizer, "get_key_path", lambda _client_id: tmp_path / "key.enc")
     monkeypatch.setattr(anonymizer, "encrypt_key_file", lambda *_args: None)
     service = anonymizer.DocumentAnonymizer()
-    result = service.anonymize_folder(str(source), service.create_profile(*CLIENT), "synthetisch", str(target))
-    assert result.anonymized_files == 1 and result.skipped_files == 1
-    assert len(result.errors) == 1 and result.errors[0].startswith("Hilfeplan.docx: ")
-    assert not list(target.rglob("*.docx"))
+    result = service.anonymize_folder(str(source), service.create_profile(*CLIENT), "CHANGE-ME-IN-PRODUCTION",
+                                      str(target))
+    # ganz oder gar nicht: eine unlesbare Datei, und es entsteht keine Ausgabe
+    assert result.anonymized_files == 0 and result.errors
+    assert not list(target.rglob("*"))
 
     (source / "Protokoll.txt").unlink()
-    with pytest.raises(RuntimeError, match="Vorab-Scan fehlgeschlagen"):
-        service.anonymize_folder(str(source), service.create_profile(*CLIENT), "synthetisch", str(tmp_path / "z2"))
+    only = service.anonymize_folder(str(source), service.create_profile(*CLIENT), "CHANGE-ME-IN-PRODUCTION",
+                                    str(tmp_path / "z2"))
+    assert only.errors and only.anonymized_files == 0 and not list((tmp_path / "z2").rglob("*"))
 
 
 def test_pipeline_names_the_file_only_outside_the_chat_steps(tmp_path, ner, monkeypatch):

@@ -61,12 +61,21 @@ def refused(path: Path, word: str):
     assert not service().anonymize_file(str(path), profile())[0]
 
 
-@pytest.mark.parametrize("build", [with_text_attachment, with_attached_mail, with_inline_image])
+@pytest.mark.parametrize("build", [with_text_attachment, with_attached_mail])
 def test_mail_with_attachment_is_refused(tmp_path: Path, build):
     path = tmp_path / "post.eml"
     path.write_bytes(build().as_bytes())
 
     refused(path, "Anhang")
+
+
+def test_mail_with_inline_image_loses_it(tmp_path: Path):
+    path = tmp_path / "post.eml"
+    path.write_bytes(with_inline_image().as_bytes())
+
+    success, _count, output = service().anonymize_file_with_output(str(path), profile())
+
+    assert success and b"image/png" not in Path(output).read_bytes()
 
 
 def test_msg_with_an_attachment_is_refused(tmp_path: Path, monkeypatch):
