@@ -148,9 +148,11 @@ if [ -n "${SCHED_T:-}" ]; then
   echo "SCHED_OK $("$PY" -c 'import json,importlib.metadata as m; print(json.loads(m.distribution("ellmos-scheduler").read_text("direct_url.json"))["vcs_info"]["commit_id"])')"
 fi
 # anonymizer-modul: immer genau die Version aus requirements.txt
-ANON_T=$(grep -o "anonymizer.git@[0-9a-f]*" "$BACH_ROOT/requirements.txt" | cut -d@ -f2)
-"$PY" -m pip install -q --no-deps --force-reinstall "anonymizer-modul @ $ANON_URL@$ANON_T" 2>&1 | tail -2
-(cd "$BACH_ROOT/system" && "$PY" -c 'import sys; sys.path.pop(0); sys.path += [".", "hub"]; import hub._services.document.anonymizer_service; print("ANONYMIZER_OK")')
+ANON_T=$(grep -o "anonymizer.git@[0-9a-f]*" "$BACH_ROOT/requirements.txt" 2>/dev/null | cut -d@ -f2 || true)
+if [ -n "$ANON_T" ]; then   # ein Stand ohne Pin braucht das Modul nicht
+  "$PY" -m pip install -q --no-deps --force-reinstall "anonymizer-modul @ $ANON_URL@$ANON_T" 2>&1 | tail -2
+  (cd "$BACH_ROOT/system" && "$PY" -c 'import sys; sys.path.pop(0); sys.path += [".", "hub"]; import hub._services.document.anonymizer_service; print("ANONYMIZER_OK")')
+fi
 grep -o "task-master.git@[0-9a-f]*" "$BACH_ROOT/requirements.txt" | sed 's/^/PIN /' || true
 # --- Restart (docs-maintenance runs BACH and scheduler code in-process and needs the restart too) -------------------------
 # Fetch and install took a while; ask again right before the restart. A rerun of the phase is safe from here.

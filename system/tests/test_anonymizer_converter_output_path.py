@@ -1072,7 +1072,7 @@ def test_folder_preserves_foreign_file_created_after_claim_before_copy(tmp_path,
         return actual(self, filepath, profile, **kwargs)
 
     monkeypatch.setattr(DocumentAnonymizer, "anonymize_file_with_output", foreign_then_anonymize)
-    with pytest.raises(ValueError, match="absent or empty"):
+    with pytest.raises(ValueError, match="nicht mehr leer"):
         DocumentAnonymizer().anonymize_folder(str(src), _profile(), "CHANGE-ME-IN-PRODUCTION", output_folder=str(dest))
 
     assert foreign.read_bytes() == sentinel and _tree(dest) == {foreign.name: _sha(foreign)}

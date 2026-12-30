@@ -410,8 +410,11 @@ def test_unreadable_file_is_left_out_and_reported(workflow, filename, write, rea
 
 
 def test_only_unreadable_files_still_abort(workflow):
-    with pytest.raises(RuntimeError, match="Vorab-Scan fehlgeschlagen"):
-        workflow({"Hilfeplan_2025.docx": _empty_docx, "Arztbericht_2022.pdf": _scan_pdf})
+    service, session = workflow({"Hilfeplan_2025.docx": _empty_docx, "Arztbericht_2022.pdf": _scan_pdf})
+    with pytest.raises(RuntimeError, match="Kein Dokument ließ sich lesen"):
+        _prompt(service, session)
+    assert len(session.warnings) == 2
+    assert not list(service._working_dir(session, "data_ano").rglob("*"))
 
 
 def test_folder_run_leaves_out_unreadable_files(tmp_path, ner, monkeypatch):
@@ -598,14 +601,10 @@ def test_every_place_with_text_reaches_the_prompt_under_its_cover_name(workflow,
     assert not [part for part in content if b"linger" in part or b"Petra" in part or b"746112345" in part or b"7675123" in part]
 
 
-def test_pdf_reads_the_same_with_the_optional_library(tmp_path, monkeypatch):
-    pytest.importorskip("fitz")
+def test_pdf_joins_hyphenated_lines(tmp_path):
     _hyphenated_pdf(tmp_path / "Bericht.pdf")
     page = ["Ben Wendlinger lacht. Frau Wendlinger berichtete vom Eltern-", "und Kindgespräch."]
     read = lambda: [line for line in anonymizer._extract_pdf_text(tmp_path / "Bericht.pdf").splitlines() if line]
-    monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", True)
-    assert read() == page
-    monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", False, raising=False)
     assert read() == [*page, "Mutter: Petra Wendlinger"]
 
 
