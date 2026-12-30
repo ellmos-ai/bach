@@ -94,7 +94,7 @@ def test_failed_conversion_has_no_output_and_leaves_no_binary(tmp_path, monkeypa
     ok, count, output = DocumentAnonymizer().anonymize_file_with_output(str(stage), _profile())
 
     assert (ok, count, output) == (False, 0, None)
-    assert not stage.exists() and not (tmp_path / "Mail.txt").exists()
+    assert stage.read_bytes() == b"synthetic-binary" and not (tmp_path / "Mail.txt").exists()
 
 
 def test_msg_without_extract_msg_is_rejected_clearly_and_leaves_no_output(tmp_path, monkeypatch):
@@ -108,7 +108,7 @@ def test_msg_without_extract_msg_is_rejected_clearly_and_leaves_no_output(tmp_pa
     assert "extract-msg" in str(caught.value.__cause__)
 
     assert DocumentAnonymizer().anonymize_file_with_output(str(stage), _profile()) == (False, 0, None)
-    assert not stage.exists() and not (tmp_path / "Mail.txt").exists()
+    assert stage.read_bytes() == b"synthetic-binary" and not (tmp_path / "Mail.txt").exists()
 
 
 def test_in_place_format_reports_its_own_path(tmp_path):
@@ -131,7 +131,7 @@ def test_conversion_never_overwrites_an_existing_txt(tmp_path, monkeypatch, suff
         DocumentAnonymizer().anonymize_file_with_output(str(stage), _profile())
 
     assert _sha(existing) == before          # vorhandene Datei unveraendert
-    assert not stage.exists()                # kein unkonvertierter Rest im Output (fail-closed)
+    assert stage.read_bytes() == b"synthetic-binary"  # Eingabe bleibt; wer sie angelegt hat, entfernt sie
 
 
 def test_filename_anonymization_never_overwrites_an_existing_file(tmp_path):
@@ -719,8 +719,7 @@ def test_converter_removes_its_own_txt_when_the_stage_copy_cannot_be_removed(tmp
     stage.write_bytes(b"synthetic-binary")
     _lock_unlink(monkeypatch, lambda p: p.suffix == ".msg")
 
-    with pytest.raises(PermissionError):
-        DocumentAnonymizer().anonymize_file_with_output(str(stage), _profile())
+    assert DocumentAnonymizer().anonymize_file_with_output(str(stage), _profile()) == (False, 0, None)
 
     assert not (tmp_path / "Mail Max Mustermann.txt").exists()   # kein halbfertiges TXT mit Klarnamen
     assert stage.exists()                                         # Stage bleibt: der Aufrufer entfernt sie
@@ -765,8 +764,7 @@ def test_converter_never_deletes_a_target_that_a_stranger_put_in_place(tmp_path,
 
     monkeypatch.setattr(Path, "unlink", swap_then_fail)
 
-    with pytest.raises(PermissionError):
-        DocumentAnonymizer().anonymize_file_with_output(str(stage), _profile())
+    assert DocumentAnonymizer().anonymize_file_with_output(str(stage), _profile()) == (False, 0, None)
 
     assert txt.read_text(encoding="utf-8") == "fremde Datei"
 

@@ -956,6 +956,7 @@ class BachDocumentAnonymizerPort:
                 target = Path(directory) / ("source" + suffix)
                 target.write_bytes(content)
                 ok, replacement_count, produced = self._anonymize_to_output(target, suffix, profile)
+                # ponytail: die Pruefliste geht hier verloren, der Port-Vertrag hat kein Feld dafuer
                 if ok is not True or type(replacement_count) is not int or replacement_count < 0:
                     return {"status": "unsupported", "reason_code": "anonymization_unsupported", "source_revision": source_revision}
                 # Converters (.doc -> .txt) drop the staged file: extract, scan, store and bind the file that really exists.
@@ -1022,7 +1023,7 @@ class BachDocumentAnonymizerPort:
         """Run the anonymizer and report the file that holds the result (converters drop the staged file)."""
         with_output = getattr(self._service, "anonymize_file_with_output", None)
         if callable(with_output):
-            ok, count, produced = with_output(str(target), profile)
+            ok, count, produced = with_output(str(target), profile, root=target.parent)
             return ok, count, Path(produced) if isinstance(produced, (str, Path)) and produced else None
         if suffix in self._CONVERTED_SUFFIXES:
             return False, 0, None  # fail-closed: this service cannot report where the converted output went

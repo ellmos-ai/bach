@@ -96,7 +96,7 @@ class _FakeService:
         self._residual = residual or {}
         self.extracted: list[Path] = []
 
-    def anonymize_file_with_output(self, filepath, profile):
+    def anonymize_file_with_output(self, filepath, profile, **_):
         return self._produce(Path(filepath))
 
     def extract_text_from_file(self, filepath):

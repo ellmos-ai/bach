@@ -111,19 +111,20 @@ def test_anonymize_eml_with_attachment_is_refused(tmp_path):
         filename="Bericht_Max_Mustermann.pdf",
     )
     path.write_bytes(m.as_bytes())
+    before = path.read_bytes()
 
     assert DocumentAnonymizer().anonymize_file(str(path), _make_profile()) == (False, 0)
-    assert not path.exists(), "Die nicht anonymisierte Arbeitskopie darf nicht liegen bleiben"
+    assert path.read_bytes() == before, "Abgelehnte Eingabe muss unverändert bleiben"
 
 
 def test_anonymize_eml_fail_closed_on_garbage(tmp_path):
-    """Ungueltige Eingabe: Datei entfernen, KEIN Erfolg melden."""
+    """Ungueltige Eingabe: unveraendert lassen, KEIN Erfolg melden."""
     path = tmp_path / "garbage.eml"
     path.write_bytes(b"\x00\x01 kein gueltiges Mailformat")
 
     ok, count = DocumentAnonymizer().anonymize_file(str(path), _make_profile())
     assert not ok
-    assert not path.exists(), "Unanonymisierbarer Muelleingang wurde im Output belassen"
+    assert path.read_bytes() == b"\x00\x01 kein gueltiges Mailformat"
 
 
 def test_anonymize_msg_fail_closed_on_invalid_file(tmp_path):
@@ -133,4 +134,4 @@ def test_anonymize_msg_fail_closed_on_invalid_file(tmp_path):
 
     ok, count = DocumentAnonymizer().anonymize_file(str(path), _make_profile())
     assert not ok
-    assert not path.exists(), "Unlesbare .msg wurde unanonymisiert im Output belassen"
+    assert path.read_bytes() == b"\x00m\x00ull kein OLE"

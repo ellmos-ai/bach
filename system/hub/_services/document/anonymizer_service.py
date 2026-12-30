@@ -22,8 +22,6 @@ _local = (Path(os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))) if os.na
 os.environ.setdefault("ANONYMIZER_KEYS_DIR", str(_local / "BACH" / "keys"))
 os.environ.setdefault("ANONYMIZER_HOME", str(DATA_DIR))
 core.DocumentAnonymizer.clients_dir = KLIENTEN_DIR
-# Wie bisher: eine abgelehnte Arbeitskopie bleibt nicht liegen
-core.DocumentAnonymizer.remove_rejected = True
 # Bestandsschutz: früher angelegte Schlüssel bleiben lesbar, auch unter OneDrive
 core.ALLOW_SYNCED_KEY_READ = True
 

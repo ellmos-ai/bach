@@ -9,6 +9,7 @@
 - Linkziele in `.xlsx` werden ersetzt. Die Rest-Prüfung liest zusätzlich die entkodierte Fassung (URL-Kodierung, HTML-Entities). Das Vorschaubild in `.docx` wird entfernt.
 - Jede Datei, die nicht in den Bericht eingeht (unbekanntes Format, ausgenommener Ordner, außerhalb des Klientenordners, kein lesbarer Text), steht mit Dateiname und Grund in den Hinweisen.
 - Ließ sich keine Datei lesen, bricht der Lauf mit dieser Liste ab und erzeugt keinen Bericht.
+- Die Prüfliste des Moduls (nicht ersetzte, unsichere Namen) steht in den Hinweisen neben dem Bericht und in der Berichts-API, wahrscheinliche Namen zuerst. Jede Datei wird nur noch innerhalb ihres Arbeitsordners bearbeitet. Eine abgelehnte Eingabe bleibt unverändert; die Berichtswege entfernen ihre eigenen Arbeitskopien selbst.
 
 ## Unreleased — Test für den Berichts-Starter läuft wieder und in der CI
 

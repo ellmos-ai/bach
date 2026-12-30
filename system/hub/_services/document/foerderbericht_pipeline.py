@@ -65,6 +65,13 @@ class PipelineResult:
     duration_s: float = 0.0
     steps_completed: List[str] = field(default_factory=list)  # geht im Chat-Werkzeug an das Modell
     warnings: List[str] = field(default_factory=list)  # mit Dateinamen, nur fuer die lokale Ausgabe
+    notes: List[str] = field(default_factory=list)  # verarbeitet, aber bitte pruefen; mit Klarnamen
+
+
+def _hints_text(warnings: List[str], notes: List[str]) -> str:
+    """Inhalt der .hinweise.txt: was fehlt, getrennt von dem, was verarbeitet wurde und geprueft werden sollte."""
+    groups = [("Ausgelassene Dateien", warnings), ("Verarbeitet, aber bitte prüfen", notes)]
+    return "\n\n".join("\n".join([title, *lines]) for title, lines in groups if lines) + "\n"
 
 
 class PipelineError(Exception):
@@ -494,6 +501,7 @@ class FoerderberichtPipeline:
             data_ano = self.base_path / "data_ano"
             ano_count = len(list(data_ano.rglob("*"))) if data_ano.exists() else 0
             result.warnings = list(session.warnings)
+            result.notes = list(session.notes)
             result.steps_completed.append(
                 f"anonymisierung: {ano_count} Dateien, "
                 f"{getattr(anon_result, 'core_count', '?')} CORE"
@@ -537,6 +545,7 @@ class FoerderberichtPipeline:
                 "mappings": profile.mappings,
                 "fake_geburtsdatum": profile.fake_geburtsdatum,
                 "warnings": result.warnings,
+                "notes": result.notes,
             }
             session_file = data_bundled / "session_info.json"
             session_file.write_text(
@@ -617,6 +626,7 @@ class FoerderberichtPipeline:
                 )
             session_info = json.loads(session_file.read_text(encoding="utf-8"))
             result.warnings = result.warnings or session_info.get("warnings", [])
+            result.notes = result.notes or session_info.get("notes", [])
 
             # Session + Profil rekonstruieren
             result.step = "bericht"
@@ -651,10 +661,12 @@ class FoerderberichtPipeline:
             result.output_path = clean_dest
             result.steps_completed.append("bericht: erstellt")
             result.steps_completed.extend(f"bericht: Warnung: {w}" for w in session.warnings)
-            if result.warnings:  # session_info.json verschwindet beim Aufraeumen; Dateinamen nie in die Schritte
-                clean_dest.with_suffix(".hinweise.txt").write_text("\n".join(result.warnings) + "\n", encoding="utf-8")
+            if result.warnings or result.notes:  # session_info.json verschwindet beim Aufraeumen; Namen nie in die Schritte
+                clean_dest.with_suffix(".hinweise.txt").write_text(
+                    _hints_text(result.warnings, result.notes), encoding="utf-8")
                 result.steps_completed.append(
-                    f"hinweise: {len(result.warnings)} ausgelassen, Namen und Gruende neben dem Bericht (.hinweise.txt)")
+                    f"hinweise: {len(result.warnings)} ausgelassen, {len(result.notes)} zu pruefen, "
+                    "Namen und Gruende neben dem Bericht (.hinweise.txt)")
 
             # Cleanup
             if auto_cleanup:

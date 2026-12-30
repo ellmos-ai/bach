@@ -501,7 +501,8 @@ def test_anonymize_docx_handles_word_split_across_multiple_runs(tmp_path):
     result_doc = docx.Document(str(doc_path))
     result_text = "\n".join(p.text for p in result_doc.paragraphs)
 
-    assert success is True
+    # Der eingetragene Name steckt im Kompositum: das Modul lehnt ab, statt still stehen zu lassen
+    assert success is False
     assert "Wahrnehmungsbesonderheiten" in result_text, (
         f"Ueber Runs gesplittetes Kompositum wurde fragmentiert: {result_text!r}"
     )

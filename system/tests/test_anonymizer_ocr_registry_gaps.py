@@ -456,19 +456,20 @@ def test_shared_postscan_rejects_residuals_for_output_formats(tmp_path, suffix):
         "K_TEST", "Lena Beispiel", "15.03.2016", mappings={"misc": {original: original}}
     )
     service = anonymizer.DocumentAnonymizer()
+    before = path.read_bytes()
     success, _count, output = service.anonymize_file_with_output(str(path), profile)
-    assert not success and output is None and not path.exists()
+    assert not success and output is None and path.read_bytes() == before
 
 
 @pytest.mark.parametrize("suffix", [".docx", ".pdf", ".xlsx"])
-def test_unreadable_working_copy_is_removed(tmp_path, suffix):
+def test_unreadable_input_is_refused_and_stays_unchanged(tmp_path, suffix):
     path = tmp_path / ("synthetisch-defekt" + suffix)
     path.write_bytes(b"Lena Beispiel, kein gueltiges Dokument")
     profile = anonymizer.AnonymProfile("K_TEST", "Lena Beispiel", "15.03.2016", mappings={})
 
     success, _count, output = anonymizer.DocumentAnonymizer().anonymize_file_with_output(str(path), profile)
 
-    assert not success and output is None and not path.exists()
+    assert not success and output is None and path.read_bytes() == b"Lena Beispiel, kein gueltiges Dokument"
 
 
 def test_unsupported_input_is_left_untouched(tmp_path):

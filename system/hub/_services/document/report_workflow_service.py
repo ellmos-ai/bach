@@ -569,6 +569,9 @@ class TempAnonymProfile:
             created=self.created,
             whitelist=self.whitelist,
             identity_terms=self.identity_terms,
+            # Hier gibt es keine Schluesseldatei, die neu gespeichert werden muesste: Die Zuordnungen sind
+            # dasselbe dict wie im Sitzungsprofil und wachsen dort mit.
+            key_unsaved=True,
         )
 
 
@@ -583,6 +586,7 @@ class WorkflowSession:
     output_path: Optional[Path] = None
     error_message: str = ""
     warnings: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)  # verarbeitet, aber bitte pruefen; zaehlt nicht als ausgelassen
     created: str = field(default_factory=lambda: datetime.now().isoformat())
     anonymized: bool = False  # data_ano/ in dieser Session mit diesem Profil erzeugt
     workspace: Optional[tempfile.TemporaryDirectory] = field(default=None, repr=False)
@@ -1462,6 +1466,7 @@ Interpersonelle Interaktionen:
                 complete &= self._report_left_out(session, anonymizer, doc.path)
             else:
                 self._report_empty(session, collector, doc, final_path)
+                self._report_review(session, anonymizer, doc.filename)
 
         session.anonymized = complete
         return result
@@ -1559,6 +1564,7 @@ Interpersonelle Interaktionen:
             else:
                 processed += 1
                 self._report_empty(session, collector, doc, final_path)
+                self._report_review(session, anonymizer, doc.filename)
 
         print(f"[DEBUG] {processed} Dateien in data_ano/ verarbeitet")
         session.anonymized = complete
@@ -1567,6 +1573,19 @@ Interpersonelle Interaktionen:
     @staticmethod
     def _add_warnings(session: WorkflowSession, warnings: List[str]) -> None:
         session.warnings.extend(w for w in warnings if w not in session.warnings)
+
+    @staticmethod
+    def _report_review(session: WorkflowSession, anonymizer, filename: str) -> None:
+        """Pruefliste der gerade anonymisierten Datei in die Hinweise, ueber alle Dateien die wahrscheinlichen
+        Namen zuerst. Enthaelt Klarnamen: nur lokale Ausgabe, nie Prompt oder Protokoll.
+        """
+        for entry in getattr(anonymizer, "review_list", []):
+            label = "Wahrscheinlich Name" if entry.likely else "Vermutlich Wort"
+            count = f" ({entry.count}×)" if entry.count > 1 else ""
+            note = f"{label}: „{entry.word}“ in {filename}, {entry.location}: {entry.reason}{count}"
+            if note not in session.notes:
+                session.notes.append(note)
+        session.notes.sort(key=lambda note: not note.startswith("Wahrscheinlich Name"))
 
     def _report_empty(self, session: WorkflowSession, collector, doc, output: Path) -> None:
         """Anonymisiert, aber ohne lesbaren Text: fehlt im Bericht und wird deshalb genannt."""
@@ -1614,7 +1633,7 @@ Interpersonelle Interaktionen:
         try:
             # rename=False: umbenannt wird nur hier, mit Zähler, damit zwei gleiche Namen beide ankommen.
             ok, _count, output_file = anonymizer.anonymize_file_with_output(
-                str(dest_file), anonym_profile, rename=False)
+                str(dest_file), anonym_profile, rename=False, root=ano_dir)
             produced.append(output_file)
             if ok and output_file is not None:
                 return self._anonymize_filename(output_file, profile)
