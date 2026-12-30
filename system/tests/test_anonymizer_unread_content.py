@@ -121,7 +121,7 @@ def test_docx_with_an_unread_part_is_refused(tmp_path: Path, part):
 
 def test_docx_with_a_logo_is_processed_and_loses_its_thumbnail(tmp_path: Path):
     path = tmp_path / "a.docx"
-    make_docx(path, "word/media/logo.png")
+    make_docx(path, "word/media/image1.png")
 
     assert service().anonymize_file(str(path), profile())[0]
     with zipfile.ZipFile(path) as package:

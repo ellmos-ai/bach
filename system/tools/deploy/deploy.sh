@@ -75,6 +75,8 @@ BUSY=$(ctl busy)
 RUNS=$(cd "$BACH_ROOT/system" && "$PY" bach.py scheduler external status --json 2>/dev/null | "$PY" -c 'import sys,json; s=sys.stdin.read(); print(json.loads(s[s.index("{"):])["runs"]["active"])')
 [ "$RUNS" = "0" ] || { echo "SCHEDULER_RUNS_ACTIVE $RUNS -- abort"; exit 1; }
 echo LEASES_FREE
+ANON_URL=git+https://github.com/open201miles/anonymizer.git
+PREV_ANON=$("$PY" -c 'import json,importlib.metadata as m; print(json.loads(m.distribution("anonymizer-modul").read_text("direct_url.json"))["vcs_info"]["commit_id"])' 2>/dev/null || true)
 # --- Rollback, written before anything changes (only what this phase changes) ------------------------------------------
 reset_line() { echo "git -C \"$SERVICES/$1\" reset -q --keep \"\$(cat $D/prev-$1-head)\""; }
 {
@@ -94,6 +96,11 @@ reset_line() { echo "git -C \"$SERVICES/$1\" reset -q --keep \"\$(cat $D/prev-$1
     echo "tar -xzf \"$D/prev-open-ocean-dist.tgz\" -C \"$("$PY" -c 'import os, sys; print(os.path.realpath(sys.prefix))')\""
   fi
   [ -n "${SCHED_T:-}" ] && echo "\"$PY\" -m pip install -q --no-deps --force-reinstall \"ellmos-scheduler @ git+https://github.com/ellmos-ai/ellmos-scheduler.git@$(cat prev-sched-commit)\""
+  if [ -n "$PREV_ANON" ]; then
+    echo "\"$PY\" -m pip install -q --no-deps --force-reinstall \"anonymizer-modul @ $ANON_URL@$PREV_ANON\""
+  else
+    echo "\"$PY\" -m pip uninstall -y anonymizer-modul || true"
+  fi
   for l in $LABELS; do echo "launchctl kickstart -k gui/$UIDN/$l || true"; done
   echo 'sleep 20'
   echo "(cd \"$BACH_ROOT/system\" && \"$PY\" \"$CTL\" restore \"$D/prev-workers.json\") || true"
@@ -140,6 +147,10 @@ if [ -n "${SCHED_T:-}" ]; then
   "$PY" -m pip install -q --no-deps --force-reinstall "ellmos-scheduler @ git+https://github.com/ellmos-ai/ellmos-scheduler.git@$SCHED_T" 2>&1 | tail -2
   echo "SCHED_OK $("$PY" -c 'import json,importlib.metadata as m; print(json.loads(m.distribution("ellmos-scheduler").read_text("direct_url.json"))["vcs_info"]["commit_id"])')"
 fi
+# anonymizer-modul: immer genau die Version aus requirements.txt
+ANON_T=$(grep -o "anonymizer.git@[0-9a-f]*" "$BACH_ROOT/requirements.txt" | cut -d@ -f2)
+"$PY" -m pip install -q --no-deps --force-reinstall "anonymizer-modul @ $ANON_URL@$ANON_T" 2>&1 | tail -2
+(cd "$BACH_ROOT/system" && "$PY" -c 'import sys; sys.path[:0] = [".", "hub"]; import hub._services.document.anonymizer_service; print("ANONYMIZER_OK")')
 grep -o "task-master.git@[0-9a-f]*" "$BACH_ROOT/requirements.txt" | sed 's/^/PIN /' || true
 # --- Restart (docs-maintenance runs BACH and scheduler code in-process and needs the restart too) -------------------------
 # Fetch and install took a while; ask again right before the restart. A rerun of the phase is safe from here.

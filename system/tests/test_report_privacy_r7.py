@@ -45,7 +45,7 @@ def service(tmp_path, monkeypatch):
     monkeypatch.setattr(rws, "WISSENSDATENBANK", tmp_path / "kb")
     monkeypatch.setattr(FoerderberichtPipeline, "_find_onedrive_exe", staticmethod(lambda: None))
     monkeypatch.setattr(anonymizer_service, "ner_ready", lambda: (True, ""))
-    monkeypatch.setattr(anonymizer_service, "detect_person_names_ner", lambda text, whitelist=None: [])
+    monkeypatch.setattr(anonymizer_service, "detect_person_names_ner", lambda text, whitelist=None, **_: [])
     return rws.ReportWorkflowService(base_path=tmp_path)
 
 
@@ -376,7 +376,7 @@ def api(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_report_workflow_service", rws.ReportWorkflowService(base_path=tmp_path / "Berichte"))
     monkeypatch.setattr(rws, "WISSENSDATENBANK", tmp_path / "kb")
     monkeypatch.setattr(anonymizer_service, "ner_ready", lambda: (True, ""))
-    monkeypatch.setattr(anonymizer_service, "detect_person_names_ner", lambda text, whitelist=None: [])
+    monkeypatch.setattr(anonymizer_service, "detect_person_names_ner", lambda text, whitelist=None, **_: [])
     akte = tmp_path / "akte"
     akte.mkdir()
     (akte / "Verlaufsprotokoll_2025.txt").write_text(

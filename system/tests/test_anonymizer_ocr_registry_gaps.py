@@ -19,7 +19,7 @@ from hub._services.document.report_workflow_service import ReportWorkflowService
 
 @pytest.fixture
 def scan(monkeypatch):
-    monkeypatch.setattr(anonymizer, "detect_person_names_ner", lambda text, whitelist=None: [])
+    monkeypatch.setattr(anonymizer, "detect_person_names_ner", lambda text, whitelist=None, **_: [])
     service = anonymizer.DocumentAnonymizer()
 
     def run(text: str, *, whitelist=()):
@@ -482,7 +482,7 @@ def test_unsupported_input_is_left_untouched(tmp_path):
 
 
 def test_temp_profile_maps_new_categories_from_all_files_independent_of_order(tmp_path, monkeypatch):
-    monkeypatch.setattr(anonymizer, "detect_person_names_ner", lambda text, whitelist=None: [])
+    monkeypatch.setattr(anonymizer, "detect_person_names_ner", lambda text, whitelist=None, **_: [])
     monkeypatch.setattr(anonymizer, "ner_ready", lambda: (True, ""))
     scan_dir = tmp_path / "synthetic-input"
     scan_dir.mkdir()
@@ -528,7 +528,7 @@ def test_temp_profile_maps_new_categories_from_all_files_independent_of_order(tm
 
 
 def test_anonymize_folder_enriches_profile_before_first_output(tmp_path, monkeypatch):
-    monkeypatch.setattr(anonymizer, "detect_person_names_ner", lambda text, whitelist=None: [])
+    monkeypatch.setattr(anonymizer, "detect_person_names_ner", lambda text, whitelist=None, **_: [])
     source = tmp_path / "raw"
     source.mkdir()
     (source / "01-register.txt").write_text("Handelsregister: HRB 98765", encoding="utf-8")
@@ -679,7 +679,7 @@ def test_fake_ner_common_words_and_legal_norms_are_discarded(monkeypatch, scan):
     service, _run = scan
     monkeypatch.setattr(
         anonymizer, "detect_person_names_ner",
-        lambda _text, whitelist=None: ["Jugendamt", "SGB VIII", "Grundschule", "Ziele"],
+        lambda _text, whitelist=None, **_: ["Jugendamt", "SGB VIII", "Grundschule", "Ziele"],
     )
     found = service.scan_text_for_sensitive_data("Jugendamt, SGB VIII, Grundschule und Ziele.")
     assert found["ner_person_names"] == []
@@ -698,7 +698,7 @@ def test_partial_whitelist_keeps_other_name_parts_anonymizable(tmp_path, scan, m
     service, _run = scan
     monkeypatch.setattr(
         anonymizer, "detect_person_names_ner",
-        lambda _text, whitelist=None: ["Frau Sandra Behrend", "Sandra Behrend"],
+        lambda _text, whitelist=None, **_: ["Frau Sandra Behrend", "Sandra Behrend"],
     )
     original = "Frau Sandra Behrend"
     found = service.scan_text_for_sensitive_data(original, whitelist=["Behrend"])
@@ -740,7 +740,7 @@ def test_output_gate_uses_replacement_matching_without_heuristic_rescan(monkeypa
 def test_normal_report_passes_gate_and_roundtrips_with_fake_ner(tmp_path, monkeypatch, suffix):
     monkeypatch.setattr(
         anonymizer, "detect_person_names_ner",
-        lambda _text, whitelist=None: ["Jugendamt", "SGB VIII", "Grundschule", "Ziele"],
+        lambda _text, whitelist=None, **_: ["Jugendamt", "SGB VIII", "Grundschule", "Ziele"],
     )
     original = (
         "Berichtszeitraum: 01.04.2025 bis 31.03.2026.\n"
@@ -785,7 +785,7 @@ def test_normal_report_passes_gate_and_roundtrips_with_fake_ner(tmp_path, monkey
 def test_docx_strict_scan_and_replacement_include_headers_textboxes_and_hyperlinks(tmp_path, monkeypatch):
     if not anonymizer.DOCX_AVAILABLE:
         pytest.skip("python-docx ist nicht verfügbar")
-    monkeypatch.setattr(anonymizer, "detect_person_names_ner", lambda _text, whitelist=None: [])
+    monkeypatch.setattr(anonymizer, "detect_person_names_ner", lambda _text, whitelist=None, **_: [])
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.opc.constants import RELATIONSHIP_TYPE

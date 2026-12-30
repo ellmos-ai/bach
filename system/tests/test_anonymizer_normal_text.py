@@ -27,7 +27,7 @@ def ner(monkeypatch):
     """Namenserkennung: echte Anrede-Regel plus die Namen aus `names`, wenn sie im Text stehen."""
     names: list[str] = []
 
-    def detect(text, whitelist=None):
+    def detect(text, whitelist=None, **_):
         return sorted(anonymizer._detect_titled_names(text, whitelist or []) | {n for n in names if n in text})
 
     monkeypatch.setattr(anonymizer, "detect_person_names_ner", detect)
@@ -563,7 +563,7 @@ def _hyphenated_pdf(path, password=None):
 def test_pdf_with_a_password_is_named_as_such(tmp_path, monkeypatch, with_fitz):
     if with_fitz:
         pytest.importorskip("fitz")
-    monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", with_fitz)
+    monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", with_fitz, raising=False)
     _hyphenated_pdf(tmp_path / "Bericht.pdf", password="geheim")
     assert anonymizer.DocumentAnonymizer().unreadable_reason(tmp_path / "Bericht.pdf") == "mit einem Passwort geschützt"
 
@@ -577,7 +577,7 @@ def test_pdf_with_a_password_is_named_as_such(tmp_path, monkeypatch, with_fitz):
                                                "Mutter: {petra}"]),
 ])
 def test_every_place_with_text_reaches_the_prompt_under_its_cover_name(workflow, monkeypatch, filename, write, expected):
-    monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", False)  # wie in der laufenden Installation
+    monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", False, raising=False)  # wie in der laufenden Installation
     service, session = workflow({filename: write})
     service.anonymize_to_bundles(session)
     names = session.profile.mappings["names"]
@@ -603,7 +603,7 @@ def test_pdf_reads_the_same_with_the_optional_library(tmp_path, monkeypatch):
     read = lambda: [line for line in anonymizer._extract_pdf_text(tmp_path / "Bericht.pdf").splitlines() if line]
     monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", True)
     assert read() == page
-    monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", False)
+    monkeypatch.setattr(anonymizer, "FITZ_AVAILABLE", False, raising=False)
     assert read() == [*page, "Mutter: Petra Wendlinger"]
 
 

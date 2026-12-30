@@ -62,7 +62,7 @@ def api(tmp_path, monkeypatch):
     # Namenserkennung ohne Modelle nachgestellt: findet genau die Drittperson, wenn der Text gescannt wird.
     monkeypatch.setattr(anonymizer_service, "ner_ready", lambda: (True, ""))
     monkeypatch.setattr(anonymizer_service, "detect_person_names_ner",
-                        lambda text, whitelist=None: [THIRD_PARTY] if THIRD_PARTY in text else [])
+                        lambda text, whitelist=None, **_: [THIRD_PARTY] if THIRD_PARTY in text else [])
     client = TestClient(server.app, raise_server_exceptions=False,
                         headers={"Authorization": "Bearer report-fixture"})
     _akte(tmp_path)

@@ -104,7 +104,7 @@ def cloud(tmp_path, monkeypatch):
     monkeypatch.setattr(rws, "WISSENSDATENBANK", tmp_path / "kb")
     monkeypatch.setattr(FoerderberichtPipeline, "_find_onedrive_exe", staticmethod(lambda: None))
     monkeypatch.setattr(anonymizer_service, "ner_ready", lambda: (True, ""))
-    monkeypatch.setattr(anonymizer_service, "detect_person_names_ner", lambda text, whitelist=None: [])
+    monkeypatch.setattr(anonymizer_service, "detect_person_names_ner", lambda text, whitelist=None, **_: [])
     return tmp_path
 
 

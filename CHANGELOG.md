@@ -2,6 +2,9 @@
 
 ## Unreleased — Anonymisierer meldet keinen Erfolg mehr, wenn etwas ungelesen blieb
 
+### Geändert
+- Die Anonymisierung kommt aus `anonymizer-modul` (feste Version in `requirements.txt`); `hub/_services/document/anonymizer_service.py` leitet nur noch dorthin weiter. Strenger als bisher: ohne Sprachmodell wird abgelehnt, neue Passwörter brauchen 12 Zeichen, der Ausgabeordner muss leer sein, ein Ordnerlauf gibt alles oder nichts aus. Vorhandene Schlüssel bleiben lesbar.
+
 - `.eml`/`.msg` mit Anhang, eingebettetem Bild oder angehängter Mail, PDF mit eingebetteter Datei und `.docx`/`.xlsx` mit fremden Teilen werden abgelehnt. Die Akte läuft ohne die Datei weiter und nennt sie mit Grund.
 - Linkziele in `.xlsx` werden ersetzt. Die Rest-Prüfung liest zusätzlich die entkodierte Fassung (URL-Kodierung, HTML-Entities). Das Vorschaubild in `.docx` wird entfernt.
 - Jede Datei, die nicht in den Bericht eingeht (unbekanntes Format, ausgenommener Ordner, außerhalb des Klientenordners, kein lesbarer Text), steht mit Dateiname und Grund in den Hinweisen.
