@@ -411,7 +411,7 @@ def test_unreadable_file_is_left_out_and_reported(workflow, filename, write, rea
 
 def test_only_unreadable_files_still_abort(workflow):
     service, session = workflow({"Hilfeplan_2025.docx": _empty_docx, "Arztbericht_2022.pdf": _scan_pdf})
-    with pytest.raises(RuntimeError, match="Kein Dokument ließ sich lesen"):
+    with pytest.raises(rws.PromptPrivacyError, match="Kein Dokument ließ sich lesen"):
         _prompt(service, session)
     assert len(session.warnings) == 2
     assert not list(service._working_dir(session, "data_ano").rglob("*"))
