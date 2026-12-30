@@ -588,13 +588,17 @@ def test_local_mode_names_an_embedded_picture(tmp_path: Path):
 
 @pytest.mark.parametrize("candidate, learned", [
     ("Ottilie Kranewitter\nLogop\u00e4die", "Ottilie Kranewitter"),
-    ("Frau Kranewitter  Danke", "Frau Kranewitter"),
+    ("Frau Kranewitter  Ergotherapie", "Frau Kranewitter"),
     ("Ottilie Kranewitter Logop\u00e4die", "Ottilie Kranewitter"),
-    ("Kranewitter\nDanke", "Kranewitter"),
+    ("Kranewitter\nFeinmotorik", "Kranewitter"),
     ("Ottilie Kranewitter\nKiplagat", "Ottilie Kranewitter\nKiplagat"),
     ("Ottilie von\nKranewitter", "Ottilie von\nKranewitter"),
     ("Ottilie Amara  Kranewitter", "Ottilie Amara  Kranewitter"),
-    ("Anna Gut", "Anna Gut"),
+    # Familiennamen, die zugleich gewoehnliche Woerter sind: zwei Vornamen oder doppeltes Leerzeichen
+    ("Ottilie Brunhild Freitag", "Ottilie Brunhild Freitag"),
+    ("Frau Anna Maria Gut", "Frau Anna Maria Gut"),
+    ("Ottilie  Freitag", "Ottilie  Freitag"),
+    ("Ottilie  Ziel", "Ottilie  Ziel"),
 ])
 def test_only_report_words_are_cut_from_a_match(candidate, learned):
     """Ein unbekanntes Wort neben dem Namen bleibt am Treffer: Es koennte selbst ein Name sein."""

@@ -1944,13 +1944,11 @@ def ner_ready() -> Tuple[bool, str]:
     return True, ""
 
 
-# Uebliche Woerter aus Foerderberichten; nur sie werden neben einem Namen nie mitgelernt
+# Eindeutige Fachwoerter aus Foerderberichten. Nichts aufnehmen, was ein Familienname sein kann (auch keine
+# Wochentage, Monate oder Alltagswoerter wie "Gut", "Ziel", "Bericht"): Der Name bliebe unbemerkt stehen.
 _REPORT_WORDS = frozenset("""
-anamnese beobachtung bericht danke diagnose diagnostik einzelförderung elterngespräch empfehlung entwicklungsbericht
-ergotherapie fazit feinmotorik förderziel förderziele frühförderung grobmotorik gruppe gut heilpädagogik hilfeplan
-kindergarten kommunikation konzentration logopädie motorik pause physiotherapie schule selbstständigkeit sprache
-sprachverständnis teilhabe unterricht verhalten verlauf wahrnehmung ziel
-montag dienstag mittwoch donnerstag freitag samstag sonntag
+anamnese diagnostik einzelförderung elterngespräch entwicklungsbericht ergotherapie feinmotorik förderziel förderziele
+frühförderung grobmotorik heilpädagogik hilfeplan logopädie physiotherapie sprachverständnis
 """.split())
 
 
@@ -1958,8 +1956,7 @@ def _without_report_words(candidate: str) -> str:
     """Schneidet Berichtswoerter von den Raendern eines Treffers ("Ottilie Kranewitter  Logopaedie").
 
     Alles andere bleibt: Zu viel Ersetztes holt der Ruecktausch zurueck, ein stehen gebliebener Name bleibt
-    unbemerkt. Steht nur ein Wort daneben und nur ein Leerzeichen dazwischen ("Anna Gut"), kann es der
-    Nachname sein und bleibt.
+    unbemerkt. Steht nur ein Wort daneben und nur ein Leerzeichen dazwischen, bleibt es ebenfalls am Treffer.
     """
     tokens = re.split(r"(\s+)", candidate.strip())
     names = [i for i in range(0, len(tokens), 2)
