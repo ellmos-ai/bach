@@ -173,7 +173,6 @@ class AnonymProfile:
     # Ephemeral identities from the pre-scan. These are used only by the
     # strict output gate and are deliberately not persisted in the key file.
     identity_terms: List[str] = field(default_factory=list)
-    word_names: List[str] = field(default_factory=list)  # wortgleiche Teilnamen, nur als Name ersetzen
     skipped_officials: int = 0  # von der Titel-Ausnahme uebersprungene Eintraege; nur beim Anlegen gesetzt
 
 
@@ -618,40 +617,15 @@ def add_person_parts(names: Dict[str, str], name: str, fake: str, skip: Iterable
     return [word for word in (*given[1:], *surname[:-1], *halves) if word not in skip]
 
 
-# Namen, die auch gewoehnliche Woerter sind. ponytail: feste Liste; fehlt ein Wort, wird der Name ueberall ersetzt.
-_WORD_NAMES = frozenset("""alt april august bach berg braun busch ernst fest fischer frank frei freitag frieden froh
-    am an bauer lange müller neu schneider weber frühling fuchs gross groß gut hahn herbst horn jung juni juli kaiser klein koch könig kraft kurz lang liebe
-    bald dorn engel herrlich profit richter
-    mai mann may montag roth sauer schwarz sommer sonne sonntag stark stein stern vogel weiss weiß winter wolf""".split())
 # Anreden und Titel, auch hintereinander ("Frau Dr. med.", "Dipl.-Psych.").
 _TITLE_START = (r"(?:Frau(?!\w)|Herrn?(?!\w)|Fr\.|Hr\.|Dr\.(?:-Ing\.)?|Prof\.|PD(?!\w)"
                 r"|Dipl\.-[A-ZÄÖÜ][a-zäöü]+\.?(?:-[A-ZÄÖÜa-zäöü]+\.?)?)")
 _TITLE = rf"(?:{_TITLE_START}|(?:med|phil|jur|dent|rer|nat|habil)\.)"
 _TITLE_CHAIN = rf"(?:{_TITLE}\s+)+"
-_PERSON_TITLES = frozenset("frau herr herrn fr hr dr prof pd familie fam med phil jur dent nat habil dr.-ing".split())
-# Nach diesen Woertern ist ein wortgleicher Name das gewoehnliche Wort ("der Bauer", "im Sommer").
+# Artikel und Fürwörter: kein Vorname ("Ein Fuchs").
 _DETERMINERS = frozenset("""der die das den dem des ein eine einen einem einer eines kein keine keinen keinem im am
     zum zur beim vom ins ans dieser diese dieses diesen diesem jeder jede jedes jeden jedem sein seine seinen seinem
     ihr ihre ihren ihrem mein meine meinen meinem unser unsere unseren unserem""".split())
-
-
-def _is_word_name(word: str) -> bool:
-    return len(word) <= 2 or word.casefold() in _WORD_NAMES
-
-
-class _WordName(str):
-    """Suchbegriff, der nicht am Satzanfang und nicht nach einem Artikel als Name zaehlt, ausser nach einer Anrede."""
-
-
-def _names_a_person(match: "re.Match") -> bool:
-    previous = re.search(r"([^\s<>]+)[ \t]+$", match.string[max(0, match.start() - 40):match.start()])
-    word = previous.group(1).lstrip("([\"'„“") if previous else ""
-    word = re.sub(r"^.*[.!?](?=[A-ZÄÖÜ])", "", word)  # "angerufen.Der": HTML-Lesart ohne Tags
-    title = word.casefold().rstrip(".")
-    if title in _PERSON_TITLES or title.startswith("dipl.-"):
-        return True
-    # Im Zweifel ersetzen: mitten im Satz und ohne Artikel davor.
-    return bool(word) and (word[-1].isalpha() or word[-1] in ",)") and title not in _DETERMINERS
 
 
 def _generate_relative_tarnname(name: str, names: Dict[str, str], **options) -> str:
@@ -854,8 +828,6 @@ def _replace_word_boundary(text: str, old: str, new: str, hold=str) -> Tuple[str
 
     def replace(match):
         nonlocal count
-        if isinstance(old, _WordName) and not _names_a_person(match):
-            return match.group(0)
         if any(start <= match.start() and match.end() <= end for start, end in email_spans):
             return match.group(0)
         count += 1
@@ -2231,7 +2203,6 @@ def encrypt_key_file(profile: AnonymProfile, output_path: str, password: str) ->
         "tarnname": profile.tarnname,
         "fake_geburtsdatum": profile.fake_geburtsdatum,
         "mappings": profile.mappings,
-        "word_names": profile.word_names,
         "created": profile.created or datetime.now().isoformat(),
         # Task #801: Amtspersonen-Whitelist mitspeichern, damit Decrypt +
         # spaetere Anonymisierungen mit demselben Schluessel sie kennen.
@@ -2294,7 +2265,6 @@ def decrypt_key_file(key_path: str, password: str) -> AnonymProfile:
         created=data.get("created", ""),
         version=data.get("version", 1),
         whitelist=data.get("whitelist", []),
-        word_names=data.get("word_names", []),
     )
 
 
@@ -3461,7 +3431,6 @@ class DocumentAnonymizer:
             mappings["names"][real_parts[-1]] = tarn_parts[-1]  # Nachname
 
         # Weitere Namen (nur wenn nicht auf Whitelist und keine Amtsperson)
-        own_keys = set(mappings["names"])
         extra_words: List[str] = []
         skipped_officials = 0
         if weitere_namen:
@@ -3505,9 +3474,6 @@ class DocumentAnonymizer:
         for name, fake in list(mappings["names"].items()):  # Überschriften: "WENDLINGER, BEN"
             mappings["names"].setdefault(name.upper(), fake.upper())
 
-        word_names = sorted(word for word in set(mappings["names"]) - own_keys - set(weitere_namen or [])
-                            if _is_word_name(word))
-
         # Geburtsdatum
         mappings["dates"][geburtsdatum] = fake_geb
 
@@ -3530,7 +3496,6 @@ class DocumentAnonymizer:
             self._add_scanned_mappings(mappings, scanned_data, excluded_name_parts, whitelist_set)
 
         return AnonymProfile(
-            word_names=word_names,
             skipped_officials=skipped_officials,
             client_id=client_id,
             tarnname=tarnname,
@@ -3833,10 +3798,6 @@ class DocumentAnonymizer:
             self._scan_identity_terms(scanned, profile.whitelist, text)
         ))
 
-        left = [word for word in profile.word_names
-                if any(not _names_a_person(m) for m in _term_pattern(word, ignore_case=False).finditer(text))]
-        if left:
-            print(f"[WARN] {len(left)} wortgleiche Namen stehen auch ohne Namensbezug im Text und bleiben dort stehen.")
         result = self._apply_profile_to_file_with_output(filepath, profile)
         if not result[0]:
             self.rejection_reason = _rejection_category(text, profile)
@@ -4197,8 +4158,7 @@ class DocumentAnonymizer:
                 if variant.strip().lower() not in wl_lower:
                     all_replacements.setdefault(variant, value)
         ordered = sorted(all_replacements.items(), key=lambda x: len(x[0]), reverse=True)
-        guarded = set(profile.word_names)
-        return [(_WordName(old) if old in guarded else old, new) for old, new in ordered]
+        return ordered
 
     def _anonymize_eml(self, path: Path, profile: AnonymProfile) -> Tuple[bool, int]:
         """
@@ -4473,7 +4433,6 @@ class DocumentAnonymizer:
             term for mapping in profile.mappings.values() for term in mapping if term
         }
         identity_terms.update(getattr(profile, "identity_terms", []) or [])
-        word_names = {word.casefold() for word in profile.word_names}
         for url in re.findall(r"(?i)\b(?:https?|mailto|file):[^\s)>\]\"'\u241e]+", text):
             joined = re.sub(r"[\W_]", "", url).casefold()
             if any(len(t.split()) > 1 and re.sub(r"[\W_]", "", t).casefold() in joined for t in identity_terms):
@@ -4488,10 +4447,6 @@ class DocumentAnonymizer:
                     if any(start <= match.start() and match.end() <= end for start, end in safe_email_spans):
                         continue
                     if _is_everyday_word(match, term, profile):
-                        continue
-                    # Ein wortgleicher Name in Kleinschreibung ist das Wort ("wir warten lange"); auch in
-                    # entkodierten Fassungen und Linkzielen zaehlt dort nur der volle Name.
-                    if term.casefold() in word_names and (match.group(0)[:1].islower() or not _names_a_person(match)):
                         continue
                     return True
 

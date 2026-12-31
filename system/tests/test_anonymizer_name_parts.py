@@ -1,5 +1,6 @@
 """Von weiteren Personen wird jeder Namensbestandteil erkannt, auch wenn er allein steht."""
 
+import re
 import sys
 from email import policy
 from email.message import EmailMessage
@@ -59,21 +60,25 @@ def test_shared_parts_stay_distinct_on_the_way_back(tmp_path: Path):
     assert restore(path, profile) == text
 
 
-def test_word_like_name_is_replaced_only_as_a_name(tmp_path: Path, capsys):
-    text = "Frau Sommer kam. Der Sommer war heiß."
-    profile, path, out = run(tmp_path, ["Ottilie Sommer"], text)
+@pytest.mark.parametrize("client, others, text", [
+    ("Ottilie Koch", [], "KOCH"),
+    ("Ottilie Koch", [], "Name: KOCH"),
+    ("Ottilie Koch", [], "KOCH, Ottilie"),
+    ("Ottilie Koch", [], "KOCH holt ihn ab."),
+    ("Ottilie Koch", [], "Die KOCH Familie."),
+    ("Ottilie Koch", [], "Ottilie KOCH"),
+    ("Quirin Zwetschgenbaum", ["Frau Koch"], "KOCH, Ottilie"),
+    ("Quirin Zwetschgenbaum", ["Frau Koch"], "Koch holt ihn ab."),
+    ("Quirin Zwetschgenbaum", ["Frau Koch"], "Am Ende ging er. Koch blieb."),
+    ("Quirin Zwetschgenbaum", ["Herr Li"], "LI, Wei"),
+    ("Wei Li", [], "LI, Wei"),
+])
+def test_surname_that_is_also_a_word_never_stays(tmp_path: Path, client, others, text):
+    profile = service().create_profile(client, "01.01.2015", weitere_namen=others)
+    _, path, out = run(tmp_path, others, text, profile)
 
-    assert "Frau Sommer" not in out and "Der Sommer war heiß." in out
-    assert "ohne Namensbezug" in capsys.readouterr().out
+    assert not {"koch", "li"} & set(re.findall(r"\w+", out.casefold())), out
     assert restore(path, profile) == text
-
-
-def test_word_like_names_survive_the_key_file(tmp_path: Path):
-    profile = service().create_profile("Quirin Zwetschgenbaum", "01.01.2015", weitere_namen=["Ottilie Sommer"])
-    key = tmp_path / "k.enc"
-    core.encrypt_key_file(profile, str(key), PHRASE)
-
-    assert "Sommer" in core.decrypt_key_file(str(key), PHRASE).word_names
 
 
 @pytest.mark.parametrize("link", [
@@ -89,18 +94,6 @@ def test_joined_or_doubly_encoded_name_in_a_link_fails_closed(tmp_path: Path, li
     assert not service().anonymize_file(str(path), profile)[0]
 
 
-@pytest.mark.parametrize("title", [
-    "Frau Dr.", "Dr. med.", "Herr Prof. Dr. phil.", "Dipl.-Psych.", "Frau Dipl.-Päd.", "Fr. Dr. med.",
-])
-def test_word_like_name_after_a_chain_of_titles(tmp_path: Path, title):
-    text = f"Es kam {title} Sommer. Der Sommer war heiß."
-    profile, path, out = run(tmp_path, ["Ottilie Sommer"], text)
-
-    assert f"{title} Sommer" not in out and "Der Sommer war heiß." in out
-    assert out.startswith(f"Es kam {title} "), out
-    assert restore(path, profile) == text
-
-
 @pytest.mark.parametrize("entry", ["Frau Dr. Ottilie Sommer", "Dipl.-Psych. Ottilie Sommer"])
 def test_titles_of_an_entry_are_not_names(entry):
     names = service().create_profile("Quirin Zwetschgenbaum", "01.01.2015", weitere_namen=[entry]).mappings["names"]
@@ -114,16 +107,9 @@ def test_short_or_word_like_surname(tmp_path: Path, surname):
     text = f"{surname} war schon da. Dann kam {surname} dazu. Frau {surname} blieb."
     profile, path, out = run(tmp_path, [f"Ottilie {surname}"], text)
 
-    assert out.startswith(f"{surname} war")
+    assert not out.startswith(f"{surname} war")
     assert f"kam {surname}" not in out and f"Frau {surname}" not in out
     assert restore(path, profile) == text
-
-
-def test_article_keeps_the_ordinary_word(tmp_path: Path):
-    text = "Sie ging zum Bauer und sah den Bauer."
-    _, _, out = run(tmp_path, ["Ottilie Bauer"], text)
-
-    assert out == text
 
 
 def test_skipped_officials_are_reported_without_names(capsys):
@@ -164,7 +150,7 @@ SURNAMES = {
 
 @pytest.mark.parametrize("surname, ordinary", SURNAMES.items())
 @pytest.mark.parametrize("suffix", [".txt", ".eml"])
-def test_surname_is_replaced_and_its_word_never_blocks(tmp_path: Path, surname: str, ordinary: str, suffix: str):
+def test_surname_is_replaced_or_the_file_is_refused(tmp_path: Path, surname: str, ordinary: str, suffix: str):
     text = f"Frau {surname} kam heute.\nGestern hat {surname} angerufen.\n{ordinary}\n"
     profile = service().create_profile("Quirin Zwetschgenbaum", "01.01.2015", weitere_namen=[f"Ottilie {surname}"])
     path = tmp_path / f"a{suffix}"
@@ -177,9 +163,12 @@ def test_surname_is_replaced_and_its_word_never_blocks(tmp_path: Path, surname: 
         message.add_alternative("".join(f"<p>{line}</p>" for line in text.splitlines()), subtype="html")
         path.write_bytes(message.as_bytes())
 
-    assert service().anonymize_file(str(path), profile)[0]
+    accepted = service().anonymize_file(str(path), profile)[0]
+    if surname.lower() in ordinary.replace(".", "").split():  # "lange" neben Frau Lange: lieber ablehnen
+        assert not accepted
+        return
+    assert accepted
     out = path.read_text(encoding="utf-8") if suffix == ".txt" else "".join(
         part.get_content() for part in BytesParser(policy=policy.default).parsebytes(path.read_bytes()).walk()
         if part.get_content_maintype() == "text")
     assert f"Frau {surname}" not in out and f"hat {surname} angerufen" not in out, out
-    assert ordinary in out, out

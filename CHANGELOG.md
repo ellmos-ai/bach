@@ -2,7 +2,7 @@
 
 ## Unreleased — Anonymisierer: einzelne Namensteile, Signatur-Logos, ungelesene Mail-Reste
 
-- Von weiteren Personen (`weitere_namen`) werden Vor- und Nachname auch allein ersetzt; wortgleiche Namen nur als Name. Titelketten werden nie als Name ersetzt. Von der Titel-Ausnahme übersprungene Einträge werden gezählt gemeldet.
+- Von weiteren Personen (`weitere_namen`) werden Vor- und Nachname auch allein ersetzt, auch wenn sie zugleich gewöhnliche Wörter sind; der Rücktausch stellt den Text wieder her. Steht dasselbe Wort zusätzlich klein geschrieben im Text („wir warten lange“ neben „Frau Lange“), wird die Datei abgelehnt. Titelketten werden nie als Name ersetzt. Von der Titel-Ausnahme übersprungene Einträge werden gezählt gemeldet.
 - `.eml`: Eingebettete Bilder werden samt Verweis entfernt und gezählt, statt die Mail abzulehnen. Ungelesene Kopfzeilen, Vor- und Nachspann werden entfernt; ein durch HTML-Tags geteilter Name lässt die Datei scheitern. `data:`-Bilder werden mit entfernt, der Fließtext bleibt unverändert. Titel brauchen eine Wortgrenze (Herrmann, Frauke); kleingeschriebene wortgleiche Namen lehnen keine Datei ab.
 - Eindeutige Fachwörter (z. B. „Logopädie“, „Ergotherapie“, „Frühförderung“) neben einem erkannten Namen werden nicht mehr mit ihm gelernt und verschwinden deshalb nicht mehr aus der Akte. Jedes andere Wort bleibt am Treffer, denn es kann selbst ein Name sein. Ohne Anonymisierung wird ein eingebettetes Bild in einer Mail genannt.
 - Die Namenserkennung greift nie über eine HTML-Tag-Grenze (vorher konnte sie das Markup zerstören). Aus dem Textteil verschwinden nur Klammern, die zu einem entfernten Bild gehören; `<object data=…>` zählt mit. Eine abgelehnte Datei nennt ihren Grund als Kategorie ohne den Namen.
